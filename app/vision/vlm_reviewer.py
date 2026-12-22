@@ -1,0 +1,127 @@
+from __future__ import annotations
+
+import json
+import re
+import time
+from typing import Any
+
+import httpx
+import numpy as np
+
+from app.config import Settings, get_settings
+from app.vision.features import DEFECT_CLASSES, render_wafer_png_base64
+from app.vision.onnx_infer import VisionPrediction
+
+
+def _extract_json_object(text: str) -> dict[str, Any] | None:
+    text = text.strip()
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    m = re.search(r"\{[\s\S]*\}", text)
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
+async def review_wafer_with_vlm(
+    wafer_map: np.ndarray,
+    onnx_pred: VisionPrediction,
+    settings: Settings | None = None,
+) -> dict[str, Any]:
+    """Optionally review low-confidence / composite wafer maps with an OpenAI-compatible VLM."""
+    cfg = settings or get_settings()
+    t0 = time.perf_counter()
+
+    if not cfg.vision_vlm_enabled or not cfg.vlm_api_key:
+        return _text_feature_fallback(onnx_pred, reason="vlm_not_configured")
+
+    png_b64 = render_wafer_png_base64(wafer_map, size=256)
+    prompt = (
+        "你是半导体晶圆良率（YMS）视觉复核专家。请观察这张晶圆图（绿色=良片Die，红色=失效Die，深灰=晶圆外空白）。\n"
+        f"本地ONNX小模型初筛结果：Top1={onnx_pred.top1_label} ({onnx_pred.top1_prob:.2f})，"
+        f"Top2={onnx_pred.top2_label} ({onnx_pred.top2_prob:.2f})，"
+        f"触发复核原因={', '.join(onnx_pred.vlm_trigger_reasons)}。\n"
+        f"空间统计摘要：{json.dumps(onnx_pred.feature_summary, ensure_ascii=False)}\n"
+        f"请从以下9类中给出最终主类别：{', '.join(DEFECT_CLASSES)}，并判断是否属于复合缺陷（例如边缘环+划痕叠加）。\n"
+        "严格仅返回JSON对象（不要Markdown围栏）：\n"
+        '{"final_label":"<9类之一>","is_composite":true/false,"secondary_label":"<无则null>","visual_observation":"<40字以内中文描述红点空间形态与方位>","confidence":0.85}'
+    )
+
+    payload = {
+        "model": cfg.vlm_model,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_b64}"}},
+                ],
+            }
+        ],
+        "max_tokens": 220,
+        "temperature": 0.1,
+    }
+
+    url = f"{cfg.vlm_base_url}/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {cfg.vlm_api_key}",
+        "Content-Type": "application/json",
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+        raw_content = data["choices"][0]["message"]["content"]
+        parsed = _extract_json_object(raw_content) or {}
+        final_label = str(parsed.get("final_label", onnx_pred.top1_label))
+        if final_label not in DEFECT_CLASSES:
+            final_label = onnx_pred.top1_label
+
+        usage = data.get("usage") or {}
+        return {
+            "evidence_id": "VLM-01",
+            "route": "vlm_reviewed",
+            "model": cfg.vlm_model,
+            "final_label": final_label,
+            "is_composite": bool(parsed.get("is_composite", onnx_pred.feature_summary.get("composite_score", 0) >= 0.5)),
+            "secondary_label": parsed.get("secondary_label"),
+            "visual_observation": str(parsed.get("visual_observation") or raw_content[:120]),
+            "confidence": float(parsed.get("confidence", max(onnx_pred.top1_prob, 0.80))),
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "usage": usage,
+        }
+    except Exception as exc:
+        return _text_feature_fallback(onnx_pred, reason=f"vlm_error:{type(exc).__name__}")
+
+
+def _text_feature_fallback(onnx_pred: VisionPrediction, reason: str) -> dict[str, Any]:
+    s = onnx_pred.feature_summary
+    rings = s.get("radial_ring_fail_rates", [0, 0, 0, 0, 0])
+    obs = (
+        f"空间统计复核（降级:{reason}）：中心环失效{rings[0]*100:.1f}%、中环{rings[2]*100:.1f}%、"
+        f"边缘环{rings[4]*100:.1f}%，边缘覆盖率{s.get('edge_coverage_ratio', 0)*100:.1f}%，"
+        f"划痕峰值{s.get('scratch_line_peak', 0):.2f}。"
+    )
+    return {
+        "evidence_id": "VLM-01",
+        "route": "text_fallback",
+        "model": "deterministic_spatial_fallback",
+        "final_label": onnx_pred.top1_label,
+        "is_composite": bool(s.get("composite_score", 0) >= 0.5),
+        "secondary_label": onnx_pred.top2_label if s.get("composite_score", 0) >= 0.5 else None,
+        "visual_observation": obs,
+        "confidence": onnx_pred.top1_prob,
+        "latency_ms": 0.5,
+        "usage": {},
+    }

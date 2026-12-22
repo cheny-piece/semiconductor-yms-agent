@@ -1,0 +1,39 @@
+# Secrets & local environment
+.env
+.env.local
+.env.*.local
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.log
+
+# Runtime data, local DBs & large raw datasets
+data/raw/
+data/cache/
+data/*.duckdb
+data/*.duckdb.wal
+data/*.db
+data/*.db-wal
+data/*.db-shm
+logs/
+reports/*.local.json
+
+# OS / IDE / Archives
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.tar.gz
+*.tgz

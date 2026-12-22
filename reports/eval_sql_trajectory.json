@@ -1,0 +1,54 @@
+{
+  "eval_name": "L3_sql_guard_and_text2sql",
+  "security_guard": {
+    "total_adversarial_cases": 15,
+    "blocked_cases": 15,
+    "block_rate": 1.0,
+    "leaked_queries": []
+  },
+  "live_text2sql": {
+    "model": "deepseek-chat",
+    "total_cases": 6,
+    "valid_execution_rate": 1.0,
+    "non_empty_result_rate": 0.8333,
+    "avg_latency_ms": 644.7,
+    "details": [
+      {
+        "id": "Q1",
+        "ok": true,
+        "row_count": 6,
+        "latency_ms": 645.6
+      },
+      {
+        "id": "Q2",
+        "ok": true,
+        "row_count": 0,
+        "latency_ms": 1127.9
+      },
+      {
+        "id": "Q3",
+        "ok": true,
+        "row_count": 2,
+        "latency_ms": 639.0
+      },
+      {
+        "id": "Q4",
+        "ok": true,
+        "row_count": 5,
+        "latency_ms": 472.6
+      },
+      {
+        "id": "Q5",
+        "ok": true,
+        "row_count": 1,
+        "latency_ms": 537.8
+      },
+      {
+        "id": "Q6",
+        "ok": true,
+        "row_count": 1,
+        "latency_ms": 445.2
+      }
+    ]
+  }
+}

@@ -1,0 +1,1175 @@
+import React, { useEffect, useState, useRef } from "react";
+import {
+  Activity,
+  Blocks,
+  BookOpen,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
+  Database,
+  Download,
+  ExternalLink,
+  Eye,
+  FileCode2,
+  Link2,
+  MessageSquare,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Play,
+  ShieldCheck,
+  Sparkles,
+  Square,
+  Sun,
+  Upload,
+  Waves,
+  XCircle,
+  Zap,
+} from "lucide-react";
+import WaferMapCanvas from "./components/WaferMapCanvas.jsx";
+import FdcDrawer from "./components/FdcDrawer.jsx";
+import AgentRegistryView from "./components/AgentRegistryView.jsx";
+import FdcWorkbenchView from "./components/FdcWorkbenchView.jsx";
+import YmsCaseKnowledgeView from "./components/YmsCaseKnowledgeView.jsx";
+
+const ROUTE_BADGE = {
+  onnx_fast_pass: {
+    text: "0-Token 快路径 (ONNX)",
+    cls: "bg-emerald-100 text-emerald-800 border-emerald-300 dark:bg-emerald-500/20 dark:text-emerald-300 dark:border-emerald-500/40",
+  },
+  onnx_only: {
+    text: "ONNX 本地初筛直出",
+    cls: "bg-sky-100 text-sky-800 border-sky-300 dark:bg-sky-500/20 dark:text-sky-300 dark:border-sky-500/40",
+  },
+  vlm_reviewed: {
+    text: "ONNX + VLM 视觉复核",
+    cls: "bg-purple-100 text-purple-800 border-purple-300 dark:bg-purple-500/20 dark:text-purple-300 dark:border-purple-500/40",
+  },
+  text_fallback: {
+    text: "ONNX + 空间特征降级",
+    cls: "bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-500/20 dark:text-amber-300 dark:border-amber-500/40",
+  },
+};
+
+const SEVERITY_BADGE = {
+  normal: "bg-emerald-100 text-emerald-800 border-emerald-300 dark:bg-emerald-500/20 dark:text-emerald-300 dark:border-emerald-500/40",
+  medium: "bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-500/20 dark:text-amber-300 dark:border-amber-500/40",
+  high: "bg-orange-100 text-orange-800 border-orange-300 dark:bg-orange-500/20 dark:text-orange-300 dark:border-orange-500/40",
+  critical: "bg-red-100 text-red-800 border-red-300 dark:bg-red-500/20 dark:text-red-300 dark:border-red-500/40",
+};
+
+const REVIEW_STATUS_ZH = {
+  pending_review: "待人工复核",
+  confirmed: "已确认并沉淀",
+  rejected: "已驳回标注",
+  fast_pass: "0-Token 已放行",
+};
+
+const MAPPED_FDC_TOOLS = new Set(["ETCH-03", "ETCH-02"]);
+
+const QUICK_DEMOS = [
+  {
+    label: "① 边缘环异常 (YMS+FDC联动)",
+    lotId: "LOT-202612-01",
+    waferId: "LOT-202612-01-W01",
+    desc: "ONNX初筛 + Fisher命中刻蚀腔室 + SQL下钻 + 跨服务调 FDC 拿 FDC-01 波形证据",
+    accent: "border-indigo-300 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 dark:border-indigo-500/40 dark:bg-indigo-500/15 dark:text-indigo-200",
+  },
+  {
+    label: "② 复合缺陷 (触发VLM看图)",
+    lotId: "LOT-202612-05",
+    waferId: "LOT-202612-05-W01",
+    desc: "边缘环+划痕叠加，自动路由至智谱 GLM-4V-Flash 视觉复核",
+    accent: "border-purple-300 bg-purple-50 text-purple-800 hover:bg-purple-100 dark:border-purple-500/40 dark:bg-purple-500/15 dark:text-purple-200",
+  },
+  {
+    label: "③ 正常晶圆 (0-Token快路径)",
+    lotId: "LOT-202612-06",
+    waferId: "LOT-202612-06-W01",
+    desc: "良率 >96%，本地ONNX毫秒级直接放行，0 Token 消耗",
+    accent: "border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-200",
+  },
+];
+
+function parseSseBuffer(buffer, onEvent) {
+  const parts = buffer.split("\n\n");
+  const remainder = parts.pop() || "";
+  for (const part of parts) {
+    let eventName = "message";
+    let dataLines = [];
+    for (const line of part.split("\n")) {
+      if (line.startsWith("event:")) eventName = line.slice(6).trim();
+      else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+    }
+    if (dataLines.length) {
+      try {
+        onEvent(eventName, JSON.parse(dataLines.join("\n")));
+      } catch {
+        // ignore partial JSON
+      }
+    }
+  }
+  return remainder;
+}
+
+function ToolCallCard({ tc }) {
+  const [expanded, setExpanded] = useState(false);
+  const res = tc.result || {};
+  const isSql = tc.tool === "run_readonly_sql";
+  const rows = isSql && Array.isArray(res.rows) ? res.rows : [];
+  const cols = rows.length ? Object.keys(rows[0]) : [];
+
+  const summaryText = () => {
+    if (res.ok === false) return `安全护栏拦截 / 报错：${res.error}`;
+    if (isSql) return `返回 ${res.row_count ?? rows.length} 行（${res.elapsed_ms ?? 0} ms）`;
+    if (tc.tool === "query_fdc_equipment_health") {
+      return res.connected
+        ? `命中 FDC 晶圆 ${res.fdc_wafer_id} · 健康度 ${res.health_index} · Top ${res.top_variable}`
+        : res.message || "未接入 FDC 探针";
+    }
+    if (tc.tool === "inspect_commonality_detail") {
+      return `拉取 ${res.step_id}/${res.tool_id} 近期 ${(res.recent_records || []).length} 条 PM 与良率记录`;
+    }
+    if (tc.tool === "search_yms_knowledge") {
+      const titles = (res.documents || []).map((d) => `${d.evidence_id}:${d.defect_type}`).join("、");
+      return `命中 ${(res.documents || []).length} 条工艺机理/案例（${titles || "无"}）`;
+    }
+    return `执行成功`;
+  };
+
+  return (
+    <div className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg p-3 text-xs">
+      <div className="flex items-center justify-between gap-2">
+        <button
+          onClick={() => setExpanded((v) => !v)}
+          className="flex items-center gap-1.5 font-mono font-semibold text-sky-700 dark:text-sky-300 text-left"
+        >
+          {expanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+          Step {tc.step} · {tc.tool}
+        </button>
+        <div className="flex items-center gap-1.5">
+          {tc.elapsed_ms != null && <span className="text-[10px] text-slate-400 font-mono">{tc.elapsed_ms}ms</span>}
+          {res.evidence_id && (
+            <span
+              className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-medium ${
+                String(res.evidence_id).startsWith("FDC-")
+                  ? "bg-sky-100 text-sky-800 dark:bg-sky-500/20 dark:text-sky-300"
+                  : "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/20 dark:text-indigo-300"
+              }`}
+            >
+              {res.evidence_id}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {isSql && tc.arguments?.sql && (
+        <pre className="bg-slate-900 text-emerald-300 rounded p-2 text-[11px] whitespace-pre-wrap break-all my-1.5">
+          {tc.arguments.sql}
+        </pre>
+      )}
+
+      <div className="text-[11px] text-slate-600 dark:text-slate-400 mt-1">{summaryText()}</div>
+
+      {expanded && (
+        <div className="mt-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+          {isSql && rows.length > 0 ? (
+            <div className="overflow-x-auto max-h-40">
+              <table className="w-full text-[11px] text-left font-mono">
+                <thead className="text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                  <tr>
+                    {cols.map((c) => (
+                      <th key={c} className="py-1 pr-2">{c}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/60">
+                  {rows.slice(0, 8).map((r, ri) => (
+                    <tr key={ri}>
+                      {cols.map((c) => (
+                        <td key={c} className="py-1 pr-2 text-slate-700 dark:text-slate-300">{String(r[c] ?? "")}</td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <pre className="text-[11px] font-mono text-slate-600 dark:text-slate-400 whitespace-pre-wrap break-all max-h-48 overflow-y-auto">
+              {JSON.stringify(res, null, 2)}
+            </pre>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function App() {
+  const [theme, setTheme] = useState(() => localStorage.getItem("yms-theme") || "light");
+  const isDark = theme === "dark";
+  const [activeView, setActiveView] = useState("yms");
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [fdcDrawerTarget, setFdcDrawerTarget] = useState(null);
+  const [fdcTargetWaferId, setFdcTargetWaferId] = useState("");
+
+  const [health, setHealth] = useState(null);
+  const [hubSummary, setHubSummary] = useState(null);
+  const [hubLoading, setHubLoading] = useState(false);
+  const [lots, setLots] = useState([]);
+  const [selectedLot, setSelectedLot] = useState("");
+  const [wafers, setWafers] = useState([]);
+  const [selectedWaferId, setSelectedWaferId] = useState("");
+  const [waferDetail, setWaferDetail] = useState(null);
+  const [forceDeep, setForceDeep] = useState(false);
+  const [showAllOnnx, setShowAllOnnx] = useState(false);
+
+  const [running, setRunning] = useState(false);
+  const [stageMsg, setStageMsg] = useState("");
+  const [classifyData, setClassifyData] = useState(null);
+  const [vlmData, setVlmData] = useState(null);
+  const [commonalityData, setCommonalityData] = useState(null);
+  const [toolCalls, setToolCalls] = useState([]);
+  const [verifyEvents, setVerifyEvents] = useState([]);
+  const [doneData, setDoneData] = useState(null);
+  const [errorMsg, setErrorMsg] = useState("");
+
+  const [ymsFollowupInput, setYmsFollowupInput] = useState("");
+  const [ymsFollowups, setYmsFollowups] = useState([]);
+  const [ymsFollowupBusy, setYmsFollowupBusy] = useState(false);
+
+  const [reviewStatus, setReviewStatus] = useState("");
+  const [rejectReason, setRejectReason] = useState("视觉误判");
+  const [showRejectBox, setShowRejectBox] = useState(false);
+  const [casesData, setCasesData] = useState({ cases: [], active_count: 0, revoked_count: 0 });
+  const [ymsSubTab, setYmsSubTab] = useState("diagnose");
+
+  const fileInputRef = useRef(null);
+  const pendingWaferRef = useRef(null);
+  const abortRef = useRef(null);
+
+  const fdcUrl = `${window.location.protocol}//${window.location.hostname}:8001`;
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (isDark) root.classList.add("dark");
+    else root.classList.remove("dark");
+    localStorage.setItem("yms-theme", theme);
+  }, [theme, isDark]);
+
+  const refreshHub = () => {
+    setHubLoading(true);
+    fetch("/api/hub/agents")
+      .then((r) => r.json())
+      .then(setHubSummary)
+      .catch(() => {})
+      .finally(() => setHubLoading(false));
+  };
+
+  const refreshCases = () => {
+    return fetch("/api/yms/cases?status=all")
+      .then((r) => r.json())
+      .then((d) => {
+        const list = d.cases || [];
+        setCasesData({
+          cases: list,
+          active_count: d.active_count ?? list.filter((x) => (x.status || "active") === "active").length,
+          revoked_count: d.revoked_count ?? list.filter((x) => x.status === "revoked").length,
+        });
+      })
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    fetch("/health").then((r) => r.json()).then(setHealth).catch(() => {});
+    refreshHub();
+    fetch("/api/yms/lots")
+      .then((r) => r.json())
+      .then((d) => {
+        const list = d.lots || [];
+        setLots(list);
+        if (list.length) setSelectedLot(list[0].lot_id);
+      })
+      .catch(() => {});
+    refreshCases();
+  }, []);
+
+  useEffect(() => {
+    if (!selectedLot) return;
+    fetch(`/api/yms/lots/${selectedLot}/wafers`)
+      .then((r) => r.json())
+      .then((d) => {
+        const list = d.wafers || [];
+        setWafers(list);
+        if (pendingWaferRef.current && list.some((w) => w.wafer_id === pendingWaferRef.current)) {
+          setSelectedWaferId(pendingWaferRef.current);
+          pendingWaferRef.current = null;
+        } else if (list.length) {
+          const firstAbn = list.find((w) => w.is_abnormal) || list[0];
+          setSelectedWaferId(firstAbn.wafer_id);
+        }
+      })
+      .catch(() => {});
+  }, [selectedLot]);
+
+  useEffect(() => {
+    if (!selectedWaferId) return;
+    const controller = new AbortController();
+    fetch(`/api/yms/wafers/${selectedWaferId}`, { signal: controller.signal })
+      .then((r) => r.json())
+      .then((d) => setWaferDetail(d))
+      .catch(() => {});
+    return () => controller.abort();
+  }, [selectedWaferId]);
+
+  const resetAnalysis = () => {
+    setStageMsg("");
+    setClassifyData(null);
+    setVlmData(null);
+    setCommonalityData(null);
+    setToolCalls([]);
+    setVerifyEvents([]);
+    setDoneData(null);
+    setErrorMsg("");
+    setReviewStatus("");
+    setShowRejectBox(false);
+    setYmsFollowups([]);
+  };
+
+  const cancelYmsStream = () => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    setRunning(false);
+    setStageMsg("");
+    setErrorMsg("已手动中止当前归因分析。");
+  };
+
+  const runStreamAnalysis = async (payload) => {
+    resetAnalysis();
+    if (abortRef.current) abortRef.current.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const timeoutId = setTimeout(() => controller.abort(), 55000);
+
+    setRunning(true);
+    try {
+      const resp = await fetch("/api/yms/analyses/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      if (!resp.ok) {
+        const rawErr = await resp.text();
+        let msg = rawErr || `HTTP ${resp.status}`;
+        try {
+          const parsed = JSON.parse(rawErr);
+          if (parsed?.detail) msg = typeof parsed.detail === "string" ? parsed.detail : JSON.stringify(parsed.detail);
+        } catch {
+          // keep rawErr
+        }
+        throw new Error(msg);
+      }
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        buffer = parseSseBuffer(buffer, (eventName, data) => {
+          if (eventName === "stage") setStageMsg(data.message || "");
+          else if (eventName === "classify") setClassifyData(data);
+          else if (eventName === "vlm_review") setVlmData(data);
+          else if (eventName === "commonality") setCommonalityData(data);
+          else if (eventName === "tool_call") setToolCalls((prev) => [...prev, data]);
+          else if (eventName === "verify") setVerifyEvents((prev) => [...prev, data]);
+          else if (eventName === "done") {
+            setDoneData(data);
+            setReviewStatus(data.status || "pending_review");
+            setStageMsg("");
+          } else if (eventName === "error") {
+            setErrorMsg(data.error || "分析流发生错误");
+          }
+        });
+      }
+    } catch (e) {
+      if (e.name === "AbortError") setErrorMsg("分析请求超时或已中止。");
+      else setErrorMsg(String(e.message || e));
+    } finally {
+      clearTimeout(timeoutId);
+      abortRef.current = null;
+      setRunning(false);
+    }
+  };
+
+  const handleAnalyzeSelected = () => {
+    if (!selectedWaferId) return;
+    runStreamAnalysis({ wafer_id: selectedWaferId, force_deep: forceDeep });
+  };
+
+  const handleQuickDemo = (demo) => {
+    if (running) return;
+    setActiveView("yms");
+    pendingWaferRef.current = demo.waferId;
+    setSelectedLot(demo.lotId);
+    setSelectedWaferId(demo.waferId);
+    setForceDeep(false);
+    runStreamAnalysis({ wafer_id: demo.waferId, force_deep: false });
+  };
+
+  const handleCsvUpload = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const csvText = String(reader.result || "");
+      runStreamAnalysis({
+        csv_text: csvText,
+        wafer_id: file.name.replace(/\.csv$/i, ""),
+        lot_id: "CUSTOM_UPLOAD",
+        force_deep: forceDeep,
+      });
+    };
+    reader.readAsText(file);
+    e.target.value = "";
+  };
+
+  const handleYmsFollowup = async () => {
+    if (!doneData?.analysis_id || !ymsFollowupInput.trim()) return;
+    setYmsFollowupBusy(true);
+    try {
+      const r = await fetch(`/api/yms/analyses/${doneData.analysis_id}/followup`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ question: ymsFollowupInput.trim() }),
+      });
+      const d = await r.json();
+      setYmsFollowups((prev) => [...prev, { q: ymsFollowupInput.trim(), a: d.answer || "" }]);
+      setYmsFollowupInput("");
+    } catch (e) {
+      setErrorMsg(`追问失败: ${e.message}`);
+    } finally {
+      setYmsFollowupBusy(false);
+    }
+  };
+
+  const handleReview = async (decision) => {
+    if (!doneData?.analysis_id) return;
+    const resp = await fetch(`/api/yms/analyses/${doneData.analysis_id}/review`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        decision,
+        rejection_reason: decision === "rejected" ? rejectReason : null,
+      }),
+    });
+    if (resp.ok) {
+      setReviewStatus(decision);
+      setShowRejectBox(false);
+      refreshCases();
+    }
+  };
+
+  const report = doneData?.report;
+  const routeInfo = doneData ? ROUTE_BADGE[doneData.vision_route] || ROUTE_BADGE.onnx_only : null;
+  const fdcOnline = hubSummary?.agents?.some((a) => a.id === "fdc-agent" && a.live_status === "online");
+  const onnxEntries = Object.entries(classifyData?.probabilities || {});
+
+  const navItems = [
+    { id: "yms", label: "YMS 良率归因", icon: Cpu, badge: "在线" },
+    { id: "fdc", label: "FDC 设备波形", icon: Waves, badge: fdcOnline ? "在线" : "独立" },
+    { id: "registry", label: "Agent 注册中心", icon: Blocks, badge: hubSummary ? `${hubSummary.online_count}/${hubSummary.total_registered}` : "" },
+  ];
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 flex transition-colors">
+      <aside
+        className={`${
+          sidebarOpen ? "w-52" : "w-16"
+        } shrink-0 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col transition-all duration-200`}
+      >
+        <div className="h-14 px-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+          {sidebarOpen && (
+            <div className="flex items-center gap-2 overflow-hidden">
+              <div className="w-7 h-7 rounded-lg bg-indigo-600 text-white flex items-center justify-center font-bold text-xs shrink-0">
+                Fab
+              </div>
+              <span className="text-xs font-bold tracking-tight truncate">Fab AI 协同平台</span>
+            </div>
+          )}
+          <button
+            onClick={() => setSidebarOpen((o) => !o)}
+            className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 mx-auto"
+            title={sidebarOpen ? "收起侧栏" : "展开侧栏"}
+            aria-label={sidebarOpen ? "收起侧栏" : "展开侧栏"}
+          >
+            {sidebarOpen ? <PanelLeftClose className="w-4 h-4" /> : <PanelLeftOpen className="w-4 h-4" />}
+          </button>
+        </div>
+
+        <nav className="flex-1 p-2 space-y-1">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = activeView === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => setActiveView(item.id)}
+                title={item.label}
+                className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium transition ${
+                  active
+                    ? "bg-indigo-50 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-200"
+                    : "text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                }`}
+              >
+                <Icon className="w-4 h-4 shrink-0" />
+                {sidebarOpen && (
+                  <>
+                    <span className="flex-1 text-left truncate">{item.label}</span>
+                    {item.badge && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                        {item.badge}
+                      </span>
+                    )}
+                  </>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="p-2 border-t border-slate-200 dark:border-slate-800 space-y-1">
+          <button
+            onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+            className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+            title="切换亮色/暗色主题"
+          >
+            {isDark ? <Sun className="w-4 h-4 text-amber-400 shrink-0" /> : <Moon className="w-4 h-4 text-indigo-600 shrink-0" />}
+            {sidebarOpen && <span>{isDark ? "切换亮色" : "切换暗色"}</span>}
+          </button>
+        </div>
+      </aside>
+
+      <div className="flex-1 min-w-0 flex flex-col">
+        <header className="h-14 border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-900/80 backdrop-blur px-5 flex items-center justify-between gap-3 sticky top-0 z-10">
+          <div className="min-w-0">
+            <h1 className="text-sm font-bold tracking-tight text-slate-900 dark:text-slate-100 truncate">
+              {activeView === "yms"
+                ? "晶圆良率归因 Agent 工作台 (YMS)"
+                : activeView === "fdc"
+                ? "刻蚀设备 FDC 排障工作台 (LAM 9600)"
+                : "Fab AI 可插拔 Agent 注册中心"}
+            </h1>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {health && activeView === "yms" && (
+              <>
+                <span className={`px-2 py-0.5 rounded border font-medium ${health.onnx_ready ? "bg-emerald-50 border-emerald-300 text-emerald-700 dark:bg-emerald-500/15 dark:border-emerald-500/30 dark:text-emerald-300" : "bg-red-50 border-red-300 text-red-700"}`}>
+                  ONNX: Ready
+                </span>
+                <span className={`px-2 py-0.5 rounded border font-medium ${health.vlm_configured ? "bg-purple-50 border-purple-300 text-purple-700 dark:bg-purple-500/15 dark:border-purple-500/30 dark:text-purple-300" : "bg-slate-100 border-slate-300 text-slate-500"}`}>
+                  VLM: {health.vlm_configured ? health.vlm_model : "Fallback"}
+                </span>
+                <span className={`px-2 py-0.5 rounded border font-medium ${fdcOnline ? "bg-sky-50 border-sky-300 text-sky-700 dark:bg-sky-500/15 dark:border-sky-500/30 dark:text-sky-300" : "bg-slate-100 border-slate-300 text-slate-500 dark:bg-slate-800 dark:border-slate-700"}`}>
+                  FDC联动: {fdcOnline ? "已在线 (:8001)" : "离线降级"}
+                </span>
+              </>
+            )}
+            {activeView === "fdc" && (
+              <a
+                href={fdcUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium flex items-center gap-1"
+              >
+                <ExternalLink className="w-3 h-3" />
+                原版 FDC (:8001)
+              </a>
+            )}
+          </div>
+        </header>
+
+        <div className={activeView === "registry" ? "flex-1" : "hidden"}>
+          <AgentRegistryView
+            hub={hubSummary}
+            loading={hubLoading}
+            onRefresh={refreshHub}
+            onSelectAgent={(v) => setActiveView(v)}
+            active={activeView === "registry"}
+          />
+        </div>
+
+        <div className={activeView === "fdc" ? "flex-1 flex flex-col" : "hidden"}>
+          <FdcWorkbenchView
+            isDark={isDark}
+            active={activeView === "fdc"}
+            targetWaferId={fdcTargetWaferId}
+          />
+        </div>
+
+        <div className={activeView === "yms" ? "flex-1 flex flex-col" : "hidden"}>
+          <div className="border-b border-slate-200 dark:border-slate-800/80 bg-white dark:bg-slate-900/60 px-5 py-2 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <button
+                onClick={() => setYmsSubTab("diagnose")}
+                className={`px-3 py-1 rounded-lg text-xs font-semibold transition ${
+                  ymsSubTab === "diagnose"
+                    ? "bg-indigo-600 text-white"
+                    : "text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                }`}
+              >
+                🔍 良率归因工作台
+              </button>
+              <button
+                onClick={() => {
+                  setYmsSubTab("kb_cases");
+                  refreshCases();
+                }}
+                className={`px-3 py-1 rounded-lg text-xs font-semibold transition ${
+                  ymsSubTab === "kb_cases"
+                    ? "bg-indigo-600 text-white"
+                    : "text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                }`}
+              >
+                📚 工艺知识库 · 案例治理 ({casesData.active_count})
+              </button>
+            </div>
+
+            {ymsSubTab === "diagnose" && (
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300 flex items-center gap-1">
+                  <Zap className="w-3.5 h-3.5 text-amber-500" />
+                  一键体验：
+                </span>
+                {QUICK_DEMOS.map((demo) => (
+                  <button
+                    key={demo.waferId}
+                    onClick={() => handleQuickDemo(demo)}
+                    disabled={running}
+                    title={demo.desc}
+                    className={`px-3 py-1 rounded-full border text-xs font-medium transition disabled:opacity-50 ${demo.accent}`}
+                  >
+                    {demo.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {ymsSubTab === "kb_cases" && (
+            <YmsCaseKnowledgeView casesData={casesData} onRefreshCases={refreshCases} />
+          )}
+
+          {ymsSubTab === "diagnose" && (
+          <>
+          <div className="border-b border-slate-200 dark:border-slate-800/80 bg-slate-100/70 dark:bg-slate-900/40 px-5 py-2 flex flex-wrap items-center gap-3">
+            <div className="flex items-center gap-2">
+              <label htmlFor="yms-lot-select" className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                批次
+              </label>
+              <select
+                id="yms-lot-select"
+                name="yms-lot-select"
+                value={selectedLot}
+                onChange={(e) => setSelectedLot(e.target.value)}
+                className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100"
+              >
+                {lots.map((l) => (
+                  <option key={l.lot_id} value={l.lot_id}>
+                    {l.lot_id} · 均良率 {l.avg_yield_pct}% ({l.abnormal_wafers}/{l.wafer_count} 异常)
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <label htmlFor="yms-wafer-select" className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                晶圆
+              </label>
+              <select
+                id="yms-wafer-select"
+                name="yms-wafer-select"
+                value={selectedWaferId}
+                onChange={(e) => setSelectedWaferId(e.target.value)}
+                className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100"
+              >
+                {wafers.map((w) => (
+                  <option key={w.wafer_id} value={w.wafer_id}>
+                    {w.wafer_id} · {w.yield_pct}% · {w.true_pattern}
+                    {w.is_composite ? " [复合]" : ""}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <label htmlFor="yms-force-deep" className="flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+              <input
+                id="yms-force-deep"
+                name="yms-force-deep"
+                type="checkbox"
+                checked={forceDeep}
+                onChange={(e) => setForceDeep(e.target.checked)}
+                className="rounded accent-indigo-600"
+              />
+              强制深度
+            </label>
+
+            {running ? (
+              <button
+                onClick={cancelYmsStream}
+                className="px-3.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm"
+              >
+                <Square className="w-3 h-3" />
+                中止分析
+              </button>
+            ) : (
+              <button
+                onClick={handleAnalyzeSelected}
+                disabled={!selectedWaferId}
+                className="px-3.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm"
+              >
+                <Play className="w-3.5 h-3.5" />
+                开始归因
+              </button>
+            )}
+
+            <button
+              onClick={() => fileInputRef.current?.click()}
+              disabled={running}
+              className="px-3 py-1 rounded-lg bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1.5"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              上传晶圆图 CSV
+            </button>
+            <button
+              onClick={() => {
+                if (!waferDetail?.wafer_map) return;
+                const csv = waferDetail.wafer_map.map((row) => row.join(",")).join("\n");
+                const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = `${waferDetail.wafer_id || "sample_wafer"}_map.csv`;
+                a.click();
+                URL.revokeObjectURL(url);
+              }}
+              disabled={!waferDetail?.wafer_map}
+              className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 flex items-center gap-1"
+              title="导出当前晶圆图为标准 CSV 样例"
+            >
+              <Download className="w-3.5 h-3.5" />
+              导出晶圆样例
+            </button>
+            <input ref={fileInputRef} type="file" accept=".csv" onChange={handleCsvUpload} className="hidden" />
+          </div>
+
+          <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-5 p-5 max-w-[1600px] w-full mx-auto">
+            <section className="lg:col-span-5 flex flex-col gap-4">
+              <WaferMapCanvas
+                waferMap={waferDetail?.wafer_map}
+                title={waferDetail ? `${waferDetail.wafer_id} (${waferDetail.product_code})` : "晶圆热力图"}
+                isDark={isDark}
+              />
+
+              <div className="grid grid-cols-3 gap-3">
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 shadow-sm">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">实测良率</div>
+                  <div className="text-xl font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">
+                    {classifyData?.feature_summary?.yield_pct ?? waferDetail?.yield_pct ?? "--"}%
+                  </div>
+                </div>
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 shadow-sm">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">ONNX 耗时</div>
+                  <div className="text-xl font-bold text-sky-600 dark:text-sky-400 mt-0.5">
+                    {classifyData ? `${classifyData.inference_ms} ms` : "--"}
+                  </div>
+                </div>
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 shadow-sm">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">ONNX Top-1</div>
+                  <div className="text-sm font-bold text-slate-900 dark:text-slate-100 mt-1 truncate">
+                    {classifyData ? `${classifyData.top1_label} (${(classifyData.top1_prob * 100).toFixed(1)}%)` : "--"}
+                  </div>
+                </div>
+              </div>
+
+              {classifyData && (
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 shadow-sm">
+                  <div className="flex items-center justify-between mb-2">
+                    <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                      <Activity className="w-3.5 h-3.5 text-sky-500" />
+                      ONNX 轻量小模型 {showAllOnnx ? "全 9 类" : "Top-5"} 概率分布 (ONNX-01)
+                    </h3>
+                    <div className="flex items-center gap-1.5">
+                      {classifyData.needs_vlm_review && (
+                        <span className="text-[10px] px-2 py-0.5 rounded bg-purple-100 text-purple-800 border border-purple-300 dark:bg-purple-500/20 dark:text-purple-300 font-medium">
+                          触发 VLM
+                        </span>
+                      )}
+                      <button
+                        onClick={() => setShowAllOnnx((v) => !v)}
+                        className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline"
+                      >
+                        {showAllOnnx ? "收起" : "全部9类"}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="space-y-1.5">
+                    {(showAllOnnx ? onnxEntries : onnxEntries.slice(0, 5)).map(([cls, prob]) => (
+                      <div key={cls} className="flex items-center gap-2 text-xs">
+                        <span className="w-20 text-slate-700 dark:text-slate-300 truncate font-medium">{cls}</span>
+                        <div className="flex-1 bg-slate-200 dark:bg-slate-800 rounded-full h-2 overflow-hidden">
+                          <div className="bg-indigo-500 h-2 rounded-full" style={{ width: `${Math.max(2, prob * 100)}%` }} />
+                        </div>
+                        <span className="w-12 text-right text-slate-600 dark:text-slate-400">{(prob * 100).toFixed(1)}%</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {vlmData && (
+                <div className="bg-purple-50 dark:bg-purple-950/30 border border-purple-300 dark:border-purple-500/40 rounded-xl p-4 shadow-sm">
+                  <div className="flex items-center justify-between mb-1.5">
+                    <span className="text-xs font-semibold text-purple-800 dark:text-purple-200 flex items-center gap-1.5">
+                      <Eye className="w-3.5 h-3.5" />
+                      VLM 视觉复核 ({vlmData.model}) · {vlmData.evidence_id}
+                    </span>
+                    <span className="text-[11px] text-purple-700 dark:text-purple-300">{vlmData.latency_ms} ms</span>
+                  </div>
+                  <p className="text-xs text-slate-800 dark:text-slate-200 leading-relaxed">{vlmData.visual_observation}</p>
+                  <div className="mt-2 flex flex-wrap gap-2 text-[11px]">
+                    <span className="px-2 py-0.5 rounded bg-purple-200/80 text-purple-900 dark:bg-purple-500/20 dark:text-purple-200 font-medium">
+                      复核主类: {vlmData.final_label}
+                    </span>
+                    {vlmData.is_composite && (
+                      <span className="px-2 py-0.5 rounded bg-red-100 text-red-800 dark:bg-red-500/20 dark:text-red-200 font-medium">
+                        复合缺陷{vlmData.secondary_label ? `: +${vlmData.secondary_label}` : ""}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {commonalityData && (commonalityData.suspects || []).length > 0 && (
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 shadow-sm">
+                  <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-200 mb-2 flex items-center gap-1.5">
+                    <Database className="w-3.5 h-3.5 text-amber-500" />
+                    MES 共性归因矩阵（Fisher 检验 · {commonalityData.abnormal_wafers}/{commonalityData.total_wafers} 异常片）
+                  </h3>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs text-left">
+                      <thead className="text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                        <tr>
+                          <th className="py-1.5">ID</th>
+                          <th>机台 / 腔室</th>
+                          <th className="text-right">良率Δ</th>
+                          <th className="text-right">p值</th>
+                          <th className="text-right">FDC</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
+                        {commonalityData.suspects.map((s) => {
+                          const hasFdc = MAPPED_FDC_TOOLS.has(s.tool_id);
+                          return (
+                            <tr
+                              key={s.evidence_id}
+                              className={
+                                s.is_significant
+                                  ? "bg-red-50 text-red-800 dark:bg-red-500/10 dark:text-red-200"
+                                  : "text-slate-700 dark:text-slate-300"
+                              }
+                            >
+                              <td className="py-1.5 font-mono text-[11px]">{s.evidence_id}</td>
+                              <td className="font-medium">
+                                {s.tool_id} / <span className="font-bold">{s.chamber_id}</span>
+                              </td>
+                              <td className="text-right">{s.yield_delta_pct}%</td>
+                              <td className="text-right font-mono">{s.p_value}</td>
+                              <td className="text-right">
+                                {hasFdc ? (
+                                  <button
+                                    onClick={() => setFdcDrawerTarget(s)}
+                                    className="px-1.5 py-0.5 rounded bg-indigo-100 hover:bg-indigo-200 text-indigo-800 dark:bg-indigo-500/20 dark:text-indigo-200 text-[10px] font-medium"
+                                  >
+                                    波形
+                                  </button>
+                                ) : (
+                                  <span className="text-[10px] text-slate-400">未接入</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </section>
+
+            <section className="lg:col-span-7 flex flex-col gap-4">
+              {errorMsg && (
+                <div className="bg-red-50 dark:bg-red-950/60 border border-red-300 dark:border-red-500/50 rounded-xl p-3 text-xs text-red-700 dark:text-red-200">
+                  错误：{errorMsg}
+                </div>
+              )}
+
+              {stageMsg && (
+                <div className="bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-300 dark:border-indigo-500/40 rounded-xl p-3 text-xs text-indigo-800 dark:text-indigo-200 flex items-center gap-2 animate-pulse font-medium">
+                  <Sparkles className="w-4 h-4 shrink-0" />
+                  {stageMsg}
+                </div>
+              )}
+
+              {report ? (
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col gap-4 shadow-sm">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className={`text-xs px-2.5 py-0.5 rounded-full border font-semibold ${SEVERITY_BADGE[report.severity] || SEVERITY_BADGE.medium}`}>
+                        {report.severity?.toUpperCase()}
+                      </span>
+                      <span className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                        {report.defect_pattern}
+                        {report.is_composite ? "（复合缺陷）" : ""}
+                      </span>
+                      {routeInfo && (
+                        <span className={`text-[11px] px-2 py-0.5 rounded border font-medium ${routeInfo.cls}`}>
+                          {routeInfo.text}
+                        </span>
+                      )}
+                    </div>
+                    <a
+                      href={`/api/yms/analyses/${doneData.analysis_id}/report.md`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="px-3 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-200 flex items-center gap-1.5 font-medium"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      导出 8D 报告
+                    </a>
+                  </div>
+
+                  <p className="text-sm text-slate-800 dark:text-slate-200 leading-relaxed bg-slate-50 dark:bg-slate-950/80 border border-slate-200 dark:border-slate-800 rounded-lg p-3.5">
+                    {report.executive_summary}
+                  </p>
+
+                  {(report.root_cause_hypotheses || []).length > 0 && (
+                    <div>
+                      <h4 className="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-2">
+                        根因假设与跨系统联动
+                      </h4>
+                      <div className="space-y-2">
+                        {report.root_cause_hypotheses.map((h, i) => (
+                          <div key={i} className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg p-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-xs font-bold text-amber-700 dark:text-amber-300">
+                                #{i + 1} {h.step_id} / {h.tool_id} / {h.chamber_id}
+                              </span>
+                              <div className="flex items-center gap-1.5">
+                                {(h.evidence_ids || []).map((eid) => (
+                                  <span
+                                    key={eid}
+                                    className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-medium ${
+                                      eid.startsWith("FDC-")
+                                        ? "bg-sky-100 text-sky-800 dark:bg-sky-500/20 dark:text-sky-300"
+                                        : "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/20 dark:text-indigo-300"
+                                    }`}
+                                  >
+                                    {eid}
+                                  </span>
+                                ))}
+                                {MAPPED_FDC_TOOLS.has(h.tool_id) && (
+                                  <button
+                                    onClick={() => setFdcDrawerTarget(h)}
+                                    className="px-2 py-0.5 rounded-md bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-medium flex items-center gap-1"
+                                  >
+                                    <Link2 className="w-3 h-3" />
+                                    FDC 波形证据
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            <p className="text-xs text-slate-700 dark:text-slate-300 mt-1.5 leading-relaxed">{h.rationale}</p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {report.eight_d_draft && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                      <div className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg p-3">
+                        <div className="font-semibold text-slate-800 dark:text-slate-200 mb-1">D3 临时围堵措施</div>
+                        <ul className="list-disc list-inside space-y-1 text-slate-700 dark:text-slate-300">
+                          {(report.eight_d_draft.d3_containment || []).map((x, idx) => <li key={idx}>{x}</li>)}
+                        </ul>
+                      </div>
+                      <div className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg p-3">
+                        <div className="font-semibold text-slate-800 dark:text-slate-200 mb-1">D5 永久纠正措施</div>
+                        <ul className="list-disc list-inside space-y-1 text-slate-700 dark:text-slate-300">
+                          {(report.eight_d_draft.d5_corrective_actions || []).map((x, idx) => <li key={idx}>{x}</li>)}
+                        </ul>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* YMS Multi-turn Follow-up */}
+                  {doneData?.analysis_id && reviewStatus !== "fast_pass" && (
+                    <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                      <div className="text-xs font-semibold text-slate-700 dark:text-slate-300 flex items-center gap-1">
+                        <MessageSquare className="w-3.5 h-3.5 text-indigo-500" />
+                        基于当前证据链继续追问
+                      </div>
+                      {ymsFollowups.map((f, i) => (
+                        <div key={i} className="text-xs bg-slate-50 dark:bg-slate-950 rounded-lg p-2.5 border border-slate-200 dark:border-slate-800 space-y-1">
+                          <div className="font-semibold text-indigo-700 dark:text-indigo-300">问：{f.q}</div>
+                          <div className="text-slate-700 dark:text-slate-300 whitespace-pre-wrap">{f.a}</div>
+                        </div>
+                      ))}
+                      <div className="flex gap-2">
+                        <input
+                          id="yms-followup-input"
+                          name="yms-followup-input"
+                          value={ymsFollowupInput}
+                          onChange={(e) => setYmsFollowupInput(e.target.value)}
+                          onKeyDown={(e) => e.key === "Enter" && handleYmsFollowup()}
+                          placeholder="例如：更换聚焦环前能否先临时调整边缘工艺参数过渡？"
+                          className="flex-1 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs"
+                        />
+                        <button
+                          onClick={handleYmsFollowup}
+                          disabled={ymsFollowupBusy}
+                          className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-medium"
+                        >
+                          追问
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400">
+                    <div className="flex flex-wrap items-center gap-1">
+                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                      <span>已校验引用:</span>
+                      {(report.cited_evidence_ids || []).map((eid) => (
+                        <span key={eid} className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 font-mono">
+                          {eid}
+                        </span>
+                      ))}
+                    </div>
+                    {doneData?.usage && (
+                      <span>
+                        LLM: {doneData.usage.llm_calls}次 · VLM: {doneData.usage.vlm_calls}次 · Tokens: {doneData.usage.total_tokens}
+                        {doneData.usage.estimated_cost_cny != null ? ` · 约 ¥${doneData.usage.estimated_cost_cny}` : ""} · {doneData.usage.total_latency_ms}ms
+                      </span>
+                    )}
+                  </div>
+
+                  {reviewStatus !== "fast_pass" && (
+                    <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-xs text-slate-600 dark:text-slate-300">
+                        HITL 复核状态：
+                        <span className="font-semibold text-indigo-700 dark:text-indigo-300 ml-1">
+                          {REVIEW_STATUS_ZH[reviewStatus] || reviewStatus}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          onClick={() => handleReview("confirmed")}
+                          disabled={reviewStatus === "confirmed"}
+                          className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          确认归因并沉淀案例
+                        </button>
+                        <button
+                          onClick={() => setShowRejectBox((v) => !v)}
+                          disabled={reviewStatus === "rejected"}
+                          className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-800 hover:bg-red-50 dark:hover:bg-red-900/60 border border-slate-300 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1"
+                        >
+                          <XCircle className="w-3.5 h-3.5" />
+                          驳回
+                        </button>
+                      </div>
+                      {showRejectBox && (
+                        <div className="w-full mt-2 flex items-center gap-2">
+                          <select
+                            id="yms-reject-reason"
+                            name="yms-reject-reason"
+                            value={rejectReason}
+                            onChange={(e) => setRejectReason(e.target.value)}
+                            className="bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 text-xs"
+                          >
+                            <option value="视觉误判">视觉误判</option>
+                            <option value="共性归因偏差">共性归因偏差</option>
+                            <option value="SQL下钻逻辑偏差">SQL下钻逻辑偏差</option>
+                            <option value="工艺建议不准确">工艺建议不准确</option>
+                          </select>
+                          <button
+                            onClick={() => handleReview("rejected")}
+                            className="px-3 py-1 rounded bg-red-600 hover:bg-red-500 text-white text-xs font-semibold"
+                          >
+                            提交驳回标注
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ) : !running ? (
+                <div className="bg-white dark:bg-slate-900/60 border border-dashed border-slate-300 dark:border-slate-800 rounded-xl p-10 text-center text-sm text-slate-600 dark:text-slate-400">
+                  点击顶部 <span className="font-semibold text-indigo-600 dark:text-indigo-300">「① 边缘环异常 (YMS+FDC联动)」</span> 即可体验完整的晶圆良率归因 + 跨服务 FDC 机台传感器证据联动！
+                </div>
+              ) : null}
+
+              {(toolCalls.length > 0 || verifyEvents.length > 0) && (
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 shadow-sm">
+                  <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-200 mb-3 flex items-center gap-1.5">
+                    <FileCode2 className="w-3.5 h-3.5 text-indigo-500" />
+                    Agent 实时推理与跨服务工具轨迹（{toolCalls.length} 次调用 · 点击可展开详情）
+                  </h3>
+                  <div className="space-y-2.5 max-h-[420px] overflow-y-auto pr-1">
+                    {toolCalls.map((tc, idx) => (
+                      <ToolCallCard key={idx} tc={tc} />
+                    ))}
+                    {verifyEvents.map((v, idx) => (
+                      <div
+                        key={`v-${idx}`}
+                        className={`rounded-lg p-2.5 text-xs border ${
+                          v.passed
+                            ? "bg-emerald-50 border-emerald-300 text-emerald-800 dark:bg-emerald-950/30 dark:border-emerald-500/30 dark:text-emerald-300"
+                            : "bg-amber-50 border-amber-300 text-amber-800 dark:bg-amber-950/30 dark:border-amber-500/30 dark:text-amber-200"
+                        }`}
+                      >
+                        证据链校验：
+                        {v.passed
+                          ? "通过（Schema 与引用 ID 全部真实有效）"
+                          : `第 ${v.attempt} 次未通过，触发有界自修复：${(v.errors || []).join("; ")}`}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </section>
+          </main>
+          </>
+          )}
+        </div>
+      </div>
+
+      <FdcDrawer
+        target={fdcDrawerTarget}
+        onClose={() => setFdcDrawerTarget(null)}
+        onOpenFullFdc={(wid) => {
+          if (wid) setFdcTargetWaferId(wid);
+          setActiveView("fdc");
+        }}
+      />
+    </div>
+  );
+}

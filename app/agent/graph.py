@@ -1,0 +1,535 @@
+from __future__ import annotations
+
+import json
+import re
+import time
+import uuid
+from typing import Any, AsyncGenerator, Optional, TypedDict
+
+import httpx
+import numpy as np
+from langgraph.graph import END, StateGraph
+
+from app.agent.knowledge import search_knowledge_and_cases
+from app.agent.tools import DUCKDB_SCHEMA_HINT, TOOL_SCHEMAS, YmsToolExecutor
+from app.agent.verifier import build_deterministic_fallback_report, verify_report
+from app.analytics.commonality import run_lot_commonality_analysis
+from app.analytics.duckdb_store import YmsDuckDBStore
+from app.config import Settings, get_settings
+from app.db.sqlite_store import YmsSqliteStore
+from app.vision.onnx_infer import VisionPrediction, WaferOnnxClassifier
+from app.vision.vlm_reviewer import review_wafer_with_vlm
+
+
+class YmsAgentState(TypedDict, total=False):
+    analysis_id: str
+    wafer_id: str
+    lot_id: str
+    wafer_map: Any
+    force_deep: bool
+    vision_route: str
+    onnx_pred: dict[str, Any]
+    vlm_review: Optional[dict[str, Any]]
+    final_pattern: str
+    is_composite: bool
+    yield_pct: float
+    commonality: dict[str, Any]
+    tool_trace: list[dict[str, Any]]
+    raw_llm_report: Optional[dict[str, Any]]
+    verified_report: Optional[dict[str, Any]]
+    validation_errors: list[str]
+    retry_count: int
+    status: str
+    usage: dict[str, Any]
+
+
+def _extract_json_obj(text: str) -> dict[str, Any] | None:
+    text = text.strip()
+    # Strip markdown code fences if present
+    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE)
+    if fence:
+        text = fence.group(1).strip()
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    m = re.search(r"\{[\s\S]*\}", text)
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
+SYSTEM_PROMPT = f"""你是半导体晶圆厂资深 YMS（良率管理系统）首席归因分析师。
+你的职责是基于：
+1) 本地 ONNX 视觉小模型初筛结果（证据 ID: ONNX-01）与可选 VLM 视觉复核结果（VLM-01），
+2) 确定性 Fisher 精确检验共性归因结果（STAT-01..），
+3) 你自己调用只读工具（DuckDB SQL 下钻、机台历史趋势、相似晶圆、工艺知识库）拿到的硬证据，
+做出严谨、可追溯、零幻觉的晶圆良率归因，并起草 8D 报告。
+
+{DUCKDB_SCHEMA_HINT}
+
+严格规则：
+- 最多调用 3~4 次只读工具来交叉验证嫌疑机台（比如查嫌疑腔室 vs 其他腔室的 WAT 指标差异、查该机台近期 RF 时长与 PM 记录、查对应缺陷机理手册；若嫌疑工序为刻蚀 ETCH_MAIN，请调用 `query_fdc_equipment_health` 联动 FDC 设备波形服务拉取底层传感器异常证据 `FDC-01`）。
+- **绝对禁止编造任何未出现在工具返回中的 `evidence_id`、机台名或数字**。
+- 当收集够证据后，直接输出**严格 JSON 对象**（不要 Markdown 代码块，不要多余解释），字段结构如下：
+{{
+  "defect_pattern": "<最终缺陷模式>",
+  "is_composite": true/false,
+  "severity": "normal|medium|high|critical",
+  "executive_summary": "<80字以内中文核心结论>",
+  "root_cause_hypotheses": [
+    {{
+      "step_id": "<工序>",
+      "tool_id": "<机台>",
+      "chamber_id": "<腔室>",
+      "confidence": 0.92,
+      "rationale": "<结合统计p值、SQL/WAT/PM数据与工艺机理的精简说明>",
+      "evidence_ids": ["STAT-01", "SQL-01", "KB-01"]
+    }}
+  ],
+  "cited_evidence_ids": ["ONNX-01", "STAT-01", "SQL-01", "KB-01"],
+  "eight_d_draft": {{
+    "d2_problem": "<问题描述>",
+    "d3_containment": ["<临时围堵1>", "<临时围堵2>"],
+    "d4_root_cause": "<根因分析>",
+    "d5_corrective_actions": ["<纠正措施1>", "<纠正措施2>"],
+    "d6_verification": ["<验证计划1>", "<验证计划2>"]
+  }}
+}}
+"""
+
+
+async def _call_deepseek_chat(
+    messages: list[dict[str, Any]],
+    settings: Settings,
+    with_tools: bool = True,
+    json_mode: bool = False,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "model": settings.deepseek_model,
+        "messages": messages,
+        "temperature": 0.1,
+        "max_tokens": 1500,
+    }
+    if with_tools:
+        payload["tools"] = TOOL_SCHEMAS
+        payload["tool_choice"] = "auto"
+    elif json_mode:
+        payload["response_format"] = {"type": "json_object"}
+
+    headers = {
+        "Authorization": f"Bearer {settings.deepseek_api_key}",
+        "Content-Type": "application/json",
+    }
+    async with httpx.AsyncClient(timeout=40.0) as client:
+        resp = await client.post(
+            f"{settings.deepseek_base_url}/chat/completions",
+            headers=headers,
+            json=payload,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+
+def build_yms_state_graph() -> Any:
+    """Build a compiled LangGraph StateGraph documenting the deterministic-first YMS workflow."""
+    graph = StateGraph(YmsAgentState)
+    graph.add_node("ingest_and_classify", lambda s: s)
+    graph.add_node("fast_pass", lambda s: s)
+    graph.add_node("vlm_review", lambda s: s)
+    graph.add_node("commonality_engine", lambda s: s)
+    graph.add_node("investigator_agent", lambda s: s)
+    graph.add_node("verify_grounding", lambda s: s)
+    graph.add_node("reflect_retry", lambda s: s)
+    graph.add_node("safe_fallback", lambda s: s)
+
+    graph.set_entry_point("ingest_and_classify")
+    graph.add_conditional_edges(
+        "ingest_and_classify",
+        lambda s: (
+            "fast_pass"
+            if (s.get("status") == "fast_pass")
+            else ("vlm_review" if s.get("vision_route") == "vlm_pending" else "commonality_engine")
+        ),
+        {
+            "fast_pass": "fast_pass",
+            "vlm_review": "vlm_review",
+            "commonality_engine": "commonality_engine",
+        },
+    )
+    graph.add_edge("fast_pass", END)
+    graph.add_edge("vlm_review", "commonality_engine")
+    graph.add_edge("commonality_engine", "investigator_agent")
+    graph.add_edge("investigator_agent", "verify_grounding")
+    graph.add_conditional_edges(
+        "verify_grounding",
+        lambda s: (
+            "done"
+            if s.get("verified_report")
+            else ("reflect_retry" if int(s.get("retry_count", 0)) < 1 else "safe_fallback")
+        ),
+        {"done": END, "reflect_retry": "reflect_retry", "safe_fallback": "safe_fallback"},
+    )
+    graph.add_edge("reflect_retry", "verify_grounding")
+    graph.add_edge("safe_fallback", END)
+    return graph.compile()
+
+
+COMPILED_YMS_GRAPH = build_yms_state_graph()
+
+
+async def stream_yms_analysis(
+    wafer_map: np.ndarray,
+    wafer_id: str,
+    lot_id: str,
+    force_deep: bool = False,
+    settings: Settings | None = None,
+    duckdb_store: YmsDuckDBStore | None = None,
+    sqlite_store: YmsSqliteStore | None = None,
+) -> AsyncGenerator[dict[str, Any], None]:
+    """Execute the full YMS LangGraph pipeline while streaming real-time SSE events."""
+    cfg = settings or get_settings()
+    ddb = duckdb_store or YmsDuckDBStore.from_settings(cfg)
+    sdb = sqlite_store or YmsSqliteStore.from_settings(cfg)
+    analysis_id = f"YMS-{uuid.uuid4().hex[:8].upper()}"
+    t_start = time.perf_counter()
+
+    trace: list[dict[str, Any]] = []
+    usage_totals = {"llm_calls": 0, "vlm_calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+    # --- Node 1: Deterministic Feature Extraction + ONNX Classification ---
+    yield {"event": "stage", "data": {"analysis_id": analysis_id, "node": "ingest_and_classify", "message": "正在提取 28 维晶圆空间特征并运行本地 ONNX 小模型..."}}
+    clf = WaferOnnxClassifier.get_instance(cfg)
+    pred: VisionPrediction = clf.predict(wafer_map, settings=cfg)
+    yield_pct = float(pred.feature_summary["yield_pct"])
+
+    onnx_payload = {
+        "evidence_id": "ONNX-01",
+        "top1_label": pred.top1_label,
+        "top1_prob": pred.top1_prob,
+        "top2_label": pred.top2_label,
+        "top2_prob": pred.top2_prob,
+        "margin": pred.margin,
+        "probabilities": pred.probabilities,
+        "needs_vlm_review": pred.needs_vlm_review,
+        "vlm_trigger_reasons": pred.vlm_trigger_reasons,
+        "inference_ms": pred.inference_ms,
+        "feature_summary": pred.feature_summary,
+    }
+    trace.append({"node": "ingest_and_classify", "data": onnx_payload})
+    yield {"event": "classify", "data": onnx_payload}
+
+    # --- 0-Token Fast Path for clearly normal wafers ---
+    if (
+        not force_deep
+        and pred.top1_label == "none"
+        and not pred.needs_vlm_review
+        and yield_pct >= cfg.normal_yield_fast_pass_threshold
+    ):
+        report = {
+            "defect_pattern": "none",
+            "is_composite": False,
+            "severity": "normal",
+            "executive_summary": (
+                f"[0-Token 快速放行] 晶圆 {wafer_id} 实测良率 {yield_pct:.2f}%（>= {cfg.normal_yield_fast_pass_threshold}%），"
+                f"本地 ONNX 模型高置信度判定为正常（none, p={pred.top1_prob:.2f}），无需调用大模型。"
+            ),
+            "root_cause_hypotheses": [],
+            "cited_evidence_ids": ["ONNX-01"],
+            "eight_d_draft": {
+                "d2_problem": f"晶圆 {wafer_id} 良率 {yield_pct:.2f}%，处于正常控制线内。",
+                "d3_containment": ["无需围堵，正常放行流片。"],
+                "d4_root_cause": "未检出系统性空间缺陷模式。",
+                "d5_corrective_actions": ["保持当前机台监控基线。"],
+                "d6_verification": ["按常规 SPC 抽检频率持续监控。"],
+            },
+            "generation_mode": "zero_token_fast_pass",
+        }
+        usage_totals["total_latency_ms"] = round((time.perf_counter() - t_start) * 1000.0, 1)
+        usage_totals["estimated_cost_cny"] = 0.0
+        sdb.save_analysis(
+            analysis_id=analysis_id,
+            wafer_id=wafer_id,
+            lot_id=lot_id,
+            vision_route="onnx_fast_pass",
+            final_pattern="none",
+            yield_pct=yield_pct,
+            status="fast_pass",
+            report=report,
+            trace=trace,
+            usage=usage_totals,
+        )
+        yield {
+            "event": "done",
+            "data": {
+                "analysis_id": analysis_id,
+                "wafer_id": wafer_id,
+                "lot_id": lot_id,
+                "vision_route": "onnx_fast_pass",
+                "status": "fast_pass",
+                "report": report,
+                "commonality": None,
+                "usage": usage_totals,
+            },
+        }
+        return
+
+    # --- Node 2: Optional VLM Review for Low-Confidence / Composite Wafers ---
+    vlm_result: dict[str, Any] | None = None
+    vision_route = "onnx_only"
+    final_pattern = pred.top1_label
+    is_composite = bool(pred.feature_summary.get("composite_score", 0.0) >= 0.5)
+
+    if pred.needs_vlm_review:
+        yield {
+            "event": "stage",
+            "data": {
+                "analysis_id": analysis_id,
+                "node": "vlm_review",
+                "message": f"触发视觉复核（{', '.join(pred.vlm_trigger_reasons)}），正在路由至 {cfg.vlm_model}...",
+            },
+        }
+        allow_vlm = sdb.check_and_increment_usage("vlm", cfg.max_daily_vlm_calls) if cfg.vlm_api_key else False
+        if allow_vlm:
+            vlm_result = await review_wafer_with_vlm(wafer_map, pred, settings=cfg)
+            if vlm_result.get("route") == "vlm_reviewed":
+                usage_totals["vlm_calls"] += 1
+                v_usage = vlm_result.get("usage") or {}
+                t_tok = int(v_usage.get("total_tokens") or 0)
+                usage_totals["total_tokens"] += t_tok
+                sdb.add_tokens(t_tok)
+        else:
+            vlm_result = await review_wafer_with_vlm(
+                wafer_map,
+                pred,
+                settings=Settings(**{**cfg.__dict__, "vision_vlm_enabled": False}),
+            )
+
+        vision_route = str(vlm_result["route"])
+        final_pattern = str(vlm_result["final_label"])
+        is_composite = bool(vlm_result.get("is_composite", is_composite))
+        if is_composite and vlm_result.get("secondary_label") and "+" not in final_pattern:
+            sec = str(vlm_result["secondary_label"])
+            if sec and sec.lower() not in {"null", "none", final_pattern.lower()}:
+                final_pattern = f"{final_pattern}+{sec}"
+        trace.append({"node": "vlm_review", "data": vlm_result})
+        yield {"event": "vlm_review", "data": vlm_result}
+
+    # --- Node 3: Deterministic MES Commonality Analysis ---
+    yield {"event": "stage", "data": {"analysis_id": analysis_id, "node": "commonality_engine", "message": f"正在对批次 {lot_id} 执行 Fisher 精确检验共性归因..."}}
+    commonality = run_lot_commonality_analysis(ddb, lot_id=lot_id, top_k=6) if lot_id and lot_id != "CUSTOM_UPLOAD" else {
+        "lot_id": lot_id,
+        "total_wafers": 1,
+        "abnormal_wafers": 1,
+        "normal_wafers": 0,
+        "suspects": [],
+    }
+    trace.append({"node": "commonality_engine", "data": commonality})
+    yield {"event": "commonality", "data": commonality}
+
+    # --- Prepare Tool Executor & Evidence Registry ---
+    executor = YmsToolExecutor(
+        duckdb_store=ddb,
+        sqlite_store=sdb,
+        current_wafer_id=wafer_id,
+        current_feature_vec=pred.feature_vector,
+    )
+    executor.register_evidence("ONNX-01", onnx_payload)
+    if vlm_result:
+        executor.register_evidence(str(vlm_result.get("evidence_id", "VLM-01")), vlm_result)
+    for s in commonality.get("suspects") or []:
+        executor.register_evidence(str(s["evidence_id"]), s)
+
+    # Pre-fetch KB for fallback safety
+    kb_docs = search_knowledge_and_cases(query=final_pattern, defect_type=final_pattern, sqlite_store=sdb, top_k=3)
+    for d in kb_docs:
+        executor.register_evidence(d["evidence_id"], d)
+
+    # --- Node 4: Bounded Investigator Agent (DeepSeek + Read-Only Tools) ---
+    verified_dict: dict[str, Any] | None = None
+    fallback_reason = ""
+
+    if not cfg.deepseek_api_key:
+        fallback_reason = "no_deepseek_api_key"
+    elif not sdb.check_and_increment_usage("llm", cfg.max_daily_llm_calls):
+        fallback_reason = "daily_llm_circuit_breaker"
+    else:
+        yield {"event": "stage", "data": {"analysis_id": analysis_id, "node": "investigator_agent", "message": f"DeepSeek Agent ({cfg.deepseek_model}) 正在自主调用只读 SQL 与知识工具求证..."}}
+        user_context = {
+            "wafer_id": wafer_id,
+            "lot_id": lot_id,
+            "yield_pct": yield_pct,
+            "vision_route": vision_route,
+            "final_pattern": final_pattern,
+            "is_composite": is_composite,
+            "onnx_evidence": {
+                "evidence_id": "ONNX-01",
+                "top1": pred.top1_label,
+                "prob": pred.top1_prob,
+                "summary": pred.feature_summary,
+            },
+            "vlm_evidence": vlm_result,
+            "commonality_top_suspects": (commonality.get("suspects") or [])[:4],
+        }
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": (
+                    "请基于以下确定性初筛与共性统计证据，自主调用只读工具（如 run_readonly_sql 查 WAT/良率差异、"
+                    "inspect_commonality_detail 查嫌疑机台 RF 时长与 PM 趋势、search_yms_knowledge 查机理手册）完成深度求证，"
+                    "最后输出严格 JSON 归因报告：\n"
+                    + json.dumps(user_context, ensure_ascii=False)
+                ),
+            },
+        ]
+
+        raw_report_obj: dict[str, Any] | None = None
+        try:
+            for step in range(cfg.max_agent_steps + 1):
+                allow_tools = step < cfg.max_agent_steps
+                resp = await _call_deepseek_chat(
+                    messages,
+                    settings=cfg,
+                    with_tools=allow_tools,
+                    json_mode=not allow_tools,
+                )
+                usage_totals["llm_calls"] += 1
+                u = resp.get("usage") or {}
+                usage_totals["prompt_tokens"] += int(u.get("prompt_tokens") or 0)
+                usage_totals["completion_tokens"] += int(u.get("completion_tokens") or 0)
+                t_tok = int(u.get("total_tokens") or 0)
+                usage_totals["total_tokens"] += t_tok
+                sdb.add_tokens(t_tok)
+
+                msg = resp["choices"][0]["message"]
+                tool_calls = msg.get("tool_calls") or []
+                if tool_calls and allow_tools:
+                    messages.append(msg)
+                    for tc in tool_calls:
+                        fn_name = tc["function"]["name"]
+                        try:
+                            fn_args = json.loads(tc["function"].get("arguments") or "{}")
+                        except json.JSONDecodeError:
+                            fn_args = {}
+                        t_tool = time.perf_counter()
+                        tool_res = executor.execute(fn_name, fn_args)
+                        tool_ms = round((time.perf_counter() - t_tool) * 1000.0, 1)
+                        call_record = {
+                            "step": step + 1,
+                            "tool": fn_name,
+                            "arguments": fn_args,
+                            "result": tool_res,
+                            "elapsed_ms": tool_ms,
+                        }
+                        trace.append({"node": "tool_call", "data": call_record})
+                        yield {"event": "tool_call", "data": call_record}
+                        # Trim bulky sparkline/list payloads before feeding LLM to prevent token bloat
+                        llm_tool_res = {
+                            k: v for k, v in tool_res.items() if k not in {"sparklines"}
+                        }
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc["id"],
+                                "content": json.dumps(llm_tool_res, ensure_ascii=False)[:1600],
+                            }
+                        )
+                    continue
+
+                raw_text = msg.get("content") or ""
+                raw_report_obj = _extract_json_obj(raw_text)
+                break
+
+            # --- Node 5: Deterministic Verification + Bounded Reflection Retry (<=1) ---
+            yield {"event": "stage", "data": {"analysis_id": analysis_id, "node": "verify_grounding", "message": "正在校验报告 Schema 与引用证据 ID 真实性..."}}
+            parsed, errors = verify_report(raw_report_obj, executor.valid_evidence_ids)
+            if parsed is None and errors:
+                yield {"event": "verify", "data": {"passed": False, "attempt": 1, "errors": errors}}
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "你的 JSON 报告未通过后端证据校验，错误如下：\n"
+                            + "\n".join(f"- {e}" for e in errors)
+                            + f"\n请严格仅输出合法 JSON 对象（可用 evidence_ids: {sorted(executor.valid_evidence_ids)}）。"
+                        ),
+                    }
+                )
+                retry_resp = await _call_deepseek_chat(
+                    messages, settings=cfg, with_tools=False, json_mode=True
+                )
+                usage_totals["llm_calls"] += 1
+                u = retry_resp.get("usage") or {}
+                usage_totals["prompt_tokens"] += int(u.get("prompt_tokens") or 0)
+                usage_totals["completion_tokens"] += int(u.get("completion_tokens") or 0)
+                t_tok = int(u.get("total_tokens") or 0)
+                usage_totals["total_tokens"] += t_tok
+                sdb.add_tokens(t_tok)
+                retry_obj = _extract_json_obj(retry_resp["choices"][0]["message"].get("content") or "")
+                parsed, errors = verify_report(retry_obj, executor.valid_evidence_ids)
+
+            if parsed is not None:
+                verified_dict = parsed.model_dump()
+                verified_dict["generation_mode"] = f"deepseek_verified:{cfg.deepseek_model}"
+                yield {"event": "verify", "data": {"passed": True, "errors": []}}
+            else:
+                fallback_reason = f"verification_failed:{'; '.join(errors[:2])}"
+                yield {"event": "verify", "data": {"passed": False, "attempt": 2, "errors": errors}}
+        except Exception as exc:
+            fallback_reason = f"llm_runtime_error:{type(exc).__name__}"
+
+    if verified_dict is None:
+        verified_dict = build_deterministic_fallback_report(
+            wafer_id=wafer_id,
+            lot_id=lot_id,
+            final_pattern=final_pattern,
+            is_composite=is_composite,
+            yield_pct=yield_pct,
+            commonality=commonality,
+            kb_docs=kb_docs,
+            vlm_result=vlm_result,
+            fallback_reason=fallback_reason or "fallback",
+        )
+
+    usage_totals["total_latency_ms"] = round((time.perf_counter() - t_start) * 1000.0, 1)
+    # DeepSeek-chat ref pricing: ~¥0.002/1K prompt, ~¥0.008/1K completion; glm-4v-flash: free
+    est_cny = (
+        usage_totals["prompt_tokens"] * 0.000002
+        + usage_totals["completion_tokens"] * 0.000008
+    )
+    usage_totals["estimated_cost_cny"] = round(est_cny, 4)
+    sdb.save_analysis(
+        analysis_id=analysis_id,
+        wafer_id=wafer_id,
+        lot_id=lot_id,
+        vision_route=vision_route,
+        final_pattern=verified_dict.get("defect_pattern", final_pattern),
+        yield_pct=yield_pct,
+        status="pending_review",
+        report=verified_dict,
+        trace=trace,
+        usage=usage_totals,
+    )
+
+    yield {
+        "event": "done",
+        "data": {
+            "analysis_id": analysis_id,
+            "wafer_id": wafer_id,
+            "lot_id": lot_id,
+            "vision_route": vision_route,
+            "status": "pending_review",
+            "report": verified_dict,
+            "commonality": commonality,
+            "evidence_catalog": executor.evidence_catalog,
+            "usage": usage_totals,
+        },
+    }

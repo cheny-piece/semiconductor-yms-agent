@@ -1,0 +1,88 @@
+# 半导体晶圆良率分析与缺陷归因 Agent 工作台（`semiconductor-yms-agent`）
+
+面向半导体晶圆厂 **PIE（工艺整合工程师）/ YE（良率工程师）** 的 **多模态大小模型协同 + Fisher 共性归因 + 受控 Text-to-SQL** 良率排障与 8D 复核工作台。
+
+> 与 `semiconductor-fdc-agent`（单机台传感器时序 FDC 排障）组成晶圆厂上下游闭环：**加工中防宕机（FDC，降 MTTR）→ 加工后防良率暴跌（YMS，提 Yield）**。
+
+## 核心架构
+
+```mermaid
+flowchart LR
+  IN["Wafer Map (WM-811K / CSV坐标)<br/>& 批次 Lot ID"] --> ONNX["确定性 28维空间特征<br/>+ ONNX 轻量小模型 (862KB · ~1.3ms CPU)"]
+  ONNX -->|"正常且高置信度"| FAST["0-Token 快路径<br/>(1.5ms 毫秒级放行)"]
+  ONNX -->|"低置信度 / 复合缺陷"| VLM["可选 VLM 视觉复核<br/>(GLM-4V-Flash / Qwen-VL)<br/>无Key自动降级文本特征"]
+  ONNX -->|"高置信度异常"| STAT["Fisher 精确检验共性归因<br/>MES Routing 定位嫌疑机台/腔室"]
+  VLM --> STAT
+  STAT --> LG["LangGraph 有状态编排<br/>DeepSeek API + SSE 流式推送"]
+  LG <--> SQL["DuckDB 只读 Text-to-SQL<br/>sqlglot AST 100%防注入白名单"]
+  LG --> VER["证据 ID 强校验 + 有界自修复 (<=1次)<br/>失败则确定性规则降级"]
+  VER --> UI["React + Vite + Tailwind 工作台<br/>亮/暗主题 · 交互式晶圆图 · HITL 案例库 · 8D导出"]
+```
+
+## 5 大技术亮点
+
+1. **大小模型协同视觉路由（ONNX + VLM）**：基于 28 维晶圆空间特征（径向环密度、方位扇区熵、连通域主轴长宽比、4 方向划痕投影、复合缺陷指标）训练并导出 **861.9 KB** CPU ONNX 模型（`P50 = 1.33 ms`）；正常晶圆走 **0-Token 快路径（`1.5 ms`）**，仅将 9.9% 低置信度/复合缺陷样本路由至 VLM 复核。
+2. **确定性 MES 共性归因引擎**：对批次全量 `(step_id, tool_id, chamber_id)` 构建 2×2 列联表并运行 **Fisher 精确检验**，22ms 内输出带 `STAT-01..` 证据 ID 的 Top-K 嫌疑机台矩阵。
+3. **受控只读 Text-to-SQL（DuckDB + `sqlglot` AST 护栏）**：Agent 自主写 SQL 跨视图下钻 WAT 电性参数与机台 PM 历史；所有查询经 `sqlglot` AST 强校验（仅允许单条 `SELECT` 访问 4 个白名单视图，拦截全部写/DDL/系统语句与 DuckDB 文件读取函数，自动限制 `LIMIT <= 50`）。
+4. **证据链防幻觉校验 + 有界自修复**：后端强校验 JSON Schema 与所有 `evidence_ids` 真实性；校验失败触发最多 1 次有界 Reflection 自修复，彻底失败或无 API Key 时自动降级为确定性规则报告。
+5. **HITL 闭环与 8D 报告导出**：支持亮/暗双主题、一键体验典型场景、交互式可缩放 Canvas 晶圆图、实时 SSE SQL 轨迹展示、一键导出 Markdown 8D 报告，以及「确认归因并沉淀案例」回流至 SQLite WAL `Case Memory`。
+
+---
+
+## 真实 4 层量化评测与压测指标
+
+### L1. 真实 WM-811K 视觉大小模型消融评测（`python -m scripts.eval_vision_ablation`，`test.pkl` 167 片真实隔离晶圆 + 12 复合缺陷）
+
+ONNX 小模型基于 **8,942 片真实 WM-811K 训练晶圆**（`train.pkl`）训练并导出（**7.1 MB CPU 模型**），在 **1,773 片严格隔离真实测试晶圆（`test.pkl`）** 上达成 **9 类 `Macro-F1 = 0.9222` / 准确率 `91.77%`**；消融实测数据直接回答 *“为什么不直接把晶圆图全丢给多模态大模型看？”*：
+
+| 视觉策略 | 真实 WM-811K 9类指标 | 平均/P50 耗时 | 每百片 VLM 调用 | 相对纯 VLM 降本/降延迟 |
+|---|---:|---:|---:|---|
+| 纯 VLM 零样本（`glm-4v-flash`） | 11.1% (Acc) | 2,286.5 ms | 100 次 | 基线 |
+| 纯 ONNX 小模型（真实 WM-811K · 7.1 MB） | **95.05% (F1) / 94.61% (Acc)** | **1.67 ms** | 0 次 | 无法输出复合缺陷语义描述 |
+| **ONNX + VLM 协同路由** | **95.05% + 100% 复合触发** | **806.6 ms** | **35.2 次** | **调用降 64.8% · 延迟降 64.7%** |
+
+### L2. 30 批次 MES 共性归因评测（`python -m scripts.eval_commonality`）
+- 20 个真值异常批次 **Top-1 根因腔室命中率**：**`100.0% (20/20)`**，**Top-3 命中率**：**`100.0%`**
+- 10 个正常对照批次误报率（FPR）：**`10.0% (1/10)`**
+- 查询延迟：**`P50 = 22.01 ms`**，**`P95 = 22.93 ms`**
+
+### L3. SQL 安全护栏与实时 Text-to-SQL 评测（`python -m scripts.eval_sql_trajectory`）
+- 15 条恶意 SQL 注入/越权绕过对抗（`DROP`/`DELETE`/`ATTACH`/`PRAGMA`/`read_csv_auto`/CTE 偷查原表/`COPY TO`）：**`15/15 (100.0%)` 拦截，零泄露**
+- DeepSeek (`deepseek-chat`) 实时自然语言生成 DuckDB SQL：**`6/6 (100.0%)` 合法执行通过**，平均耗时 `644.7 ms`
+
+### L4. 端到端归因回归与并发压测（`eval_e2e.py` & `load_test.py`）
+- 6 场景端到端回归（4 类单缺陷 + 复合缺陷 VLM 路由 + 正常 0-Token 快路径）：
+  - **根因机台命中率**：**`100.0% (6/6)`**
+  - **零幻觉引用校验通过率**：**`100.0% (6/6)`**
+  - **0-Token 快路径耗时**：**`1.5 ms`（`0 Tokens`）**，全链路 `P50 = 8.57 s`，`P95 = 9.94 s`
+- 并发压测（8 并发 40 请求）：**错误率 `0.0%`**，**`QPS = 47.31`**，`P50 = 130 ms`，`P95 = 247 ms`
+
+---
+
+## 快速启动
+
+### 1. 本地运行
+```powershell
+python -m venv .venv
+.\.venv\Scripts\pip.exe install -r requirements.txt
+.\.venv\Scripts\python.exe -m scripts.train_wafer_model   # 可选 --wm811k-path 接入真实 LSWMD.pkl
+.\.venv\Scripts\python.exe -m scripts.seed_yms_db
+cd frontend; npm install; npm run build; cd ..
+.\.venv\Scripts\uvicorn.exe app.main:app --host 127.0.0.1 --port 8002
+```
+打开 **`http://127.0.0.1:8002`** 即可体验。
+
+### 2. 运行测试与全部评测
+```powershell
+.\.venv\Scripts\python.exe -m pytest -v
+.\.venv\Scripts\python.exe -m scripts.eval_vision_ablation
+.\.venv\Scripts\python.exe -m scripts.eval_commonality
+.\.venv\Scripts\python.exe -m scripts.eval_sql_trajectory
+.\.venv\Scripts\python.exe -m scripts.eval_e2e
+.\.venv\Scripts\python.exe -m scripts.load_test
+```
+
+### 3. Docker 单容器部署（端口 `8002`）
+```bash
+docker compose up -d --build
+```

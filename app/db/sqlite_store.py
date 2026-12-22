@@ -1,0 +1,402 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from app.config import Settings, get_settings
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class YmsSqliteStore:
+    """SQLite WAL store for analysis persistence, HITL review, verified cases, and daily API circuit breakers."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    @classmethod
+    def from_settings(cls, settings: Settings | None = None) -> YmsSqliteStore:
+        cfg = settings or get_settings()
+        return cls(cfg.sqlite_path)
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS analyses (
+                    analysis_id TEXT PRIMARY KEY,
+                    wafer_id TEXT,
+                    lot_id TEXT,
+                    vision_route TEXT,
+                    final_pattern TEXT,
+                    yield_pct REAL,
+                    status TEXT NOT NULL DEFAULT 'pending_review',
+                    rejection_reason TEXT,
+                    reviewer_note TEXT,
+                    report_json TEXT NOT NULL,
+                    trace_json TEXT NOT NULL,
+                    usage_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS verified_cases (
+                    case_id TEXT PRIMARY KEY,
+                    analysis_id TEXT NOT NULL,
+                    defect_pattern TEXT NOT NULL,
+                    root_step TEXT,
+                    root_tool TEXT,
+                    root_chamber TEXT,
+                    summary TEXT NOT NULL,
+                    corrective_action TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    revoked_reason TEXT,
+                    revoked_at TEXT,
+                    hit_count INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS fdc_case_archive (
+                    chunk_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    subsystem TEXT NOT NULL DEFAULT 'vacuum_pressure',
+                    body TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'revoked',
+                    revoked_reason TEXT,
+                    revoked_at TEXT,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS daily_usage (
+                    usage_date TEXT PRIMARY KEY,
+                    llm_calls INTEGER NOT NULL DEFAULT 0,
+                    vlm_calls INTEGER NOT NULL DEFAULT 0,
+                    total_tokens INTEGER NOT NULL DEFAULT 0
+                );
+                """
+            )
+            # Idempotent schema migration for existing SQLite databases
+            for col_sql in (
+                "ALTER TABLE verified_cases ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
+                "ALTER TABLE verified_cases ADD COLUMN revoked_reason TEXT",
+                "ALTER TABLE verified_cases ADD COLUMN revoked_at TEXT",
+                "ALTER TABLE verified_cases ADD COLUMN hit_count INTEGER NOT NULL DEFAULT 1",
+            ):
+                try:
+                    conn.execute(col_sql)
+                except sqlite3.OperationalError:
+                    pass
+
+    def is_ready(self) -> bool:
+        try:
+            with self._connect() as conn:
+                conn.execute("SELECT 1").fetchone()
+            return True
+        except Exception:
+            return False
+
+    def check_and_increment_usage(
+        self,
+        kind: str,
+        max_limit: int,
+        tokens: int = 0,
+    ) -> bool:
+        """Return True if under daily limit and increment counter; False if circuit breaker tripped."""
+        today = date.today().isoformat()
+        col = "llm_calls" if kind == "llm" else "vlm_calls"
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO daily_usage (usage_date, llm_calls, vlm_calls, total_tokens) VALUES (?, 0, 0, 0)",
+                (today,),
+            )
+            row = conn.execute(
+                f"SELECT {col} FROM daily_usage WHERE usage_date = ?", (today,)
+            ).fetchone()
+            current = int(row[0]) if row else 0
+            if current >= max_limit:
+                return False
+            conn.execute(
+                f"UPDATE daily_usage SET {col} = {col} + 1, total_tokens = total_tokens + ? WHERE usage_date = ?",
+                (int(tokens), today),
+            )
+        return True
+
+    def add_tokens(self, tokens: int) -> None:
+        if tokens <= 0:
+            return
+        today = date.today().isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO daily_usage (usage_date, llm_calls, vlm_calls, total_tokens) VALUES (?, 0, 0, 0)",
+                (today,),
+            )
+            conn.execute(
+                "UPDATE daily_usage SET total_tokens = total_tokens + ? WHERE usage_date = ?",
+                (int(tokens), today),
+            )
+
+    def save_analysis(
+        self,
+        analysis_id: str,
+        wafer_id: str,
+        lot_id: str,
+        vision_route: str,
+        final_pattern: str,
+        yield_pct: float,
+        status: str,
+        report: dict[str, Any],
+        trace: list[dict[str, Any]],
+        usage: dict[str, Any],
+    ) -> None:
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO analyses (
+                    analysis_id, wafer_id, lot_id, vision_route, final_pattern,
+                    yield_pct, status, report_json, trace_json, usage_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    analysis_id,
+                    wafer_id,
+                    lot_id,
+                    vision_route,
+                    final_pattern,
+                    float(yield_pct),
+                    status,
+                    json.dumps(report, ensure_ascii=False),
+                    json.dumps(trace, ensure_ascii=False),
+                    json.dumps(usage, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+
+    def get_analysis(self, analysis_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM analyses WHERE analysis_id = ?", (analysis_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            rec = dict(row)
+            rec["report"] = json.loads(rec.pop("report_json"))
+            rec["trace"] = json.loads(rec.pop("trace_json"))
+            rec["usage"] = json.loads(rec.pop("usage_json"))
+            return rec
+
+    def list_recent_analyses(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT analysis_id, wafer_id, lot_id, vision_route, final_pattern,
+                       yield_pct, status, created_at
+                FROM analyses
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def submit_review(
+        self,
+        analysis_id: str,
+        decision: str,
+        rejection_reason: str | None = None,
+        reviewer_note: str | None = None,
+    ) -> dict[str, Any]:
+        rec = self.get_analysis(analysis_id)
+        if rec is None:
+            raise KeyError(f"Analysis {analysis_id} not found.")
+        if decision not in {"confirmed", "rejected"}:
+            raise ValueError("decision must be 'confirmed' or 'rejected'.")
+
+        now = _utc_now()
+        case_id: str | None = None
+        merged = False
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE analyses
+                SET status = ?, rejection_reason = ?, reviewer_note = ?, updated_at = ?
+                WHERE analysis_id = ?
+                """,
+                (decision, rejection_reason, reviewer_note, now, analysis_id),
+            )
+            if decision == "confirmed":
+                report = rec["report"]
+                hyps = report.get("root_cause_hypotheses") or []
+                top_h = hyps[0] if hyps else {}
+                eight_d = report.get("eight_d_draft") or {}
+                actions = eight_d.get("d5_corrective_actions") or []
+                action_text = "; ".join(actions) if isinstance(actions, list) else str(actions)
+                defect_pat = str(report.get("defect_pattern") or rec["final_pattern"])
+                r_step = str(top_h.get("step_id") or "")
+                r_tool = str(top_h.get("tool_id") or "")
+                r_chamber = str(top_h.get("chamber_id") or "")
+                summary_txt = str(report.get("executive_summary") or "")
+                corr_txt = action_text or "按工艺 SOP 执行腔室点检与验证。"
+
+                existing = conn.execute(
+                    """
+                    SELECT case_id, hit_count FROM verified_cases
+                    WHERE status = 'active'
+                      AND defect_pattern = ?
+                      AND COALESCE(root_step, '') = ?
+                      AND COALESCE(root_tool, '') = ?
+                      AND COALESCE(root_chamber, '') = ?
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (defect_pat, r_step, r_tool, r_chamber),
+                ).fetchone()
+
+                if existing is not None:
+                    case_id = str(existing["case_id"])
+                    merged = True
+                    conn.execute(
+                        """
+                        UPDATE verified_cases
+                        SET hit_count = COALESCE(hit_count, 1) + 1,
+                            summary = ?,
+                            corrective_action = ?,
+                            analysis_id = ?
+                        WHERE case_id = ?
+                        """,
+                        (summary_txt, corr_txt, analysis_id, case_id),
+                    )
+                else:
+                    case_id = f"CASE-{uuid.uuid4().hex[:6].upper()}"
+                    conn.execute(
+                        """
+                        INSERT INTO verified_cases (
+                            case_id, analysis_id, defect_pattern, root_step, root_tool,
+                            root_chamber, summary, corrective_action, status, hit_count, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?)
+                        """,
+                        (
+                            case_id,
+                            analysis_id,
+                            defect_pat,
+                            r_step,
+                            r_tool,
+                            r_chamber,
+                            summary_txt,
+                            corr_txt,
+                            now,
+                        ),
+                    )
+
+        return {
+            "analysis_id": analysis_id,
+            "status": decision,
+            "case_id": case_id,
+            "merged": merged,
+            "updated_at": now,
+        }
+
+    def list_verified_cases(self, limit: int = 30, status: str = "active") -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if status == "all":
+                rows = conn.execute(
+                    "SELECT * FROM verified_cases ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END, created_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM verified_cases WHERE status = ? ORDER BY hit_count DESC, created_at DESC LIMIT ?",
+                    (status, limit),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def revoke_verified_case(self, case_id: str, reason: str = "误操作或结论已过时") -> dict[str, Any]:
+        now = _utc_now()
+        with self._connect() as conn:
+            row = conn.execute("SELECT case_id FROM verified_cases WHERE case_id = ?", (case_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Case '{case_id}' not found.")
+            conn.execute(
+                """
+                UPDATE verified_cases
+                SET status = 'revoked', revoked_reason = ?, revoked_at = ?
+                WHERE case_id = ?
+                """,
+                (reason.strip() or "误操作或结论已过时", now, case_id),
+            )
+            updated = conn.execute("SELECT * FROM verified_cases WHERE case_id = ?", (case_id,)).fetchone()
+            return dict(updated)
+
+    def restore_verified_case(self, case_id: str) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT case_id FROM verified_cases WHERE case_id = ?", (case_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Case '{case_id}' not found.")
+            conn.execute(
+                """
+                UPDATE verified_cases
+                SET status = 'active', revoked_reason = NULL, revoked_at = NULL
+                WHERE case_id = ?
+                """,
+                (case_id,),
+            )
+            updated = conn.execute("SELECT * FROM verified_cases WHERE case_id = ?", (case_id,)).fetchone()
+            return dict(updated)
+
+    def archive_fdc_case(
+        self,
+        chunk_id: str,
+        title: str,
+        subsystem: str,
+        body: str,
+        reason: str = "误操作或结论已过时",
+    ) -> dict[str, Any]:
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO fdc_case_archive (
+                    chunk_id, title, subsystem, body, status, revoked_reason, revoked_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'revoked', ?, ?, ?)
+                """,
+                (chunk_id, title, subsystem or "vacuum_pressure", body, reason.strip() or "误操作或结论已过时", now, now),
+            )
+            row = conn.execute("SELECT * FROM fdc_case_archive WHERE chunk_id = ?", (chunk_id,)).fetchone()
+            return dict(row)
+
+    def list_revoked_fdc_cases(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM fdc_case_archive WHERE status = 'revoked' ORDER BY updated_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_archived_fdc_case(self, chunk_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM fdc_case_archive WHERE chunk_id = ?", (chunk_id,)).fetchone()
+            return dict(row) if row is not None else None
+
+    def mark_fdc_case_restored(self, chunk_id: str) -> None:
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE fdc_case_archive SET status = 'active', revoked_reason = NULL, revoked_at = NULL, updated_at = ? WHERE chunk_id = ?",
+                (now, chunk_id),
+            )

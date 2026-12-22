@@ -1,0 +1,152 @@
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+import sqlglot
+from sqlglot import exp
+
+ALLOWED_VIEWS: frozenset[str] = frozenset(
+    {
+        "v_wafer_summary",
+        "v_lot_routing",
+        "v_tool_history",
+        "v_wat_metrics",
+    }
+)
+
+FORBIDDEN_NODES = (
+    exp.Drop,
+    exp.Delete,
+    exp.Update,
+    exp.Insert,
+    exp.Create,
+    exp.Alter,
+    exp.Command,
+    exp.Copy,
+    exp.Pragma,
+    exp.Grant,
+    exp.Revoke,
+    exp.Transaction,
+    exp.Commit,
+    exp.Rollback,
+    exp.LoadData,
+)
+
+FORBIDDEN_FUNCTIONS: frozenset[str] = frozenset(
+    {
+        "read_csv",
+        "read_csv_auto",
+        "read_parquet",
+        "read_json",
+        "read_json_auto",
+        "read_text",
+        "read_blob",
+        "glob",
+        "duckdb_settings",
+        "duckdb_databases",
+        "duckdb_extensions",
+        "pragma_database_list",
+        "pragma_table_info",
+        "current_setting",
+        "set_config",
+        "http_get",
+        "load_extension",
+        "install_extension",
+    }
+)
+
+DANGEROUS_KEYWORD_RE = re.compile(
+    r"\b(ATTACH|DETACH|COPY|EXPORT|IMPORT|PRAGMA|INSTALL|LOAD|CALL|EXECUTE|PREPARE|VACUUM|CHECKPOINT|DROP|DELETE|UPDATE|INSERT|ALTER|CREATE|TRUNCATE|MERGE)\b",
+    re.IGNORECASE,
+)
+
+
+class SqlGuardError(ValueError):
+    """Raised when a SQL query violates read-only AST or view allowlist rules."""
+
+
+@dataclass(frozen=True)
+class ValidatedSql:
+    sql: str
+    referenced_views: list[str]
+    enforced_limit: int
+
+
+def validate_and_rewrite_sql(raw_sql: str, max_limit: int = 50) -> ValidatedSql:
+    """Strictly validate a DuckDB SQL string via sqlglot AST and enforce view allowlist + LIMIT."""
+    if not raw_sql or not raw_sql.strip():
+        raise SqlGuardError("SQL query is empty.")
+
+    cleaned = raw_sql.strip().rstrip(";").strip()
+    if len(cleaned) > 4000:
+        raise SqlGuardError("SQL query exceeds maximum length (4000 chars).")
+
+    if DANGEROUS_KEYWORD_RE.search(cleaned):
+        raise SqlGuardError("SQL contains forbidden write/DDL/system keywords.")
+
+    try:
+        statements = sqlglot.parse(cleaned, read="duckdb")
+    except Exception as exc:
+        raise SqlGuardError(f"SQL syntax parse error: {exc}") from exc
+
+    statements = [s for s in statements if s is not None]
+    if len(statements) != 1:
+        raise SqlGuardError("Only a single SELECT statement is allowed.")
+
+    tree = statements[0]
+    if not isinstance(tree, (exp.Select, exp.Union)):
+        raise SqlGuardError(f"Only SELECT queries are permitted, got {type(tree).__name__}.")
+
+    for node in tree.walk():
+        if isinstance(node, FORBIDDEN_NODES):
+            raise SqlGuardError(f"Forbidden SQL AST node: {type(node).__name__}.")
+        if isinstance(node, exp.Anonymous):
+            fn_name = (node.name or "").lower()
+            if fn_name in FORBIDDEN_FUNCTIONS:
+                raise SqlGuardError(f"Forbidden DuckDB function: {fn_name}.")
+        if isinstance(node, exp.Func):
+            fn_name = node.sql_name().lower()
+            if fn_name in FORBIDDEN_FUNCTIONS:
+                raise SqlGuardError(f"Forbidden SQL function: {fn_name}.")
+
+    cte_names = {
+        cte.alias_or_name.lower()
+        for cte in tree.find_all(exp.CTE)
+        if cte.alias_or_name
+    }
+
+    referenced: list[str] = []
+    for tbl in tree.find_all(exp.Table):
+        if tbl.db or tbl.catalog:
+            raise SqlGuardError("Cross-schema or cross-database table references are forbidden.")
+        name = (tbl.name or "").lower()
+        if not name or name in cte_names:
+            continue
+        if name not in ALLOWED_VIEWS:
+            raise SqlGuardError(
+                f"Table/view '{name}' is not in allowlist. Allowed views: {sorted(ALLOWED_VIEWS)}."
+            )
+        if name not in referenced:
+            referenced.append(name)
+
+    if not referenced:
+        raise SqlGuardError(f"Query must reference at least one allowed view: {sorted(ALLOWED_VIEWS)}.")
+
+    # Enforce row limit
+    existing_limit = tree.args.get("limit")
+    enforced_limit = max_limit
+    if existing_limit is not None and isinstance(existing_limit.expression, exp.Literal):
+        try:
+            lim_val = int(existing_limit.expression.this)
+            if 1 <= lim_val <= max_limit:
+                enforced_limit = lim_val
+            else:
+                tree = tree.limit(max_limit)
+        except ValueError:
+            tree = tree.limit(max_limit)
+    else:
+        tree = tree.limit(max_limit)
+
+    safe_sql = tree.sql(dialect="duckdb")
+    return ValidatedSql(sql=safe_sql, referenced_views=referenced, enforced_limit=enforced_limit)

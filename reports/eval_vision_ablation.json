@@ -1,0 +1,35 @@
+{
+  "eval_name": "L1_vision_ablation",
+  "dataset": {
+    "source": "real_wm811k_test_pkl",
+    "single_defect_wafers": 167,
+    "composite_wafers": 12,
+    "classes": 9
+  },
+  "onnx_only": {
+    "macro_f1": 0.9505,
+    "accuracy": 0.9461,
+    "p50_latency_ms": 1.67,
+    "p95_latency_ms": 2.95,
+    "vlm_calls_per_100_wafers": 0,
+    "composite_detection_capability": "single_label_only"
+  },
+  "pure_vlm_live_sample": {
+    "model": "glm-4v-flash",
+    "tested_wafers": 9,
+    "accuracy": 0.1111,
+    "avg_latency_ms": 2286.5,
+    "avg_tokens_per_wafer": 528.8,
+    "vlm_calls_per_100_wafers": 100
+  },
+  "hybrid_onnx_plus_vlm": {
+    "single_defect_routing_rate": 0.3054,
+    "composite_trigger_rate": 1.0,
+    "overall_vlm_routing_rate": 0.352,
+    "vlm_call_reduction_pct": 64.8,
+    "expected_avg_latency_ms": 806.6,
+    "latency_reduction_vs_pure_vlm_pct": 64.7,
+    "composite_live_vlm_checked": 4,
+    "composite_live_vlm_confirmed": 0
+  }
+}

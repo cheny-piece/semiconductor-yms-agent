@@ -1,0 +1,10 @@
+.venv
+.git
+.env
+frontend/node_modules
+__pycache__
+.pytest_cache
+logs
+data/*.db-wal
+data/*.db-shm
+data/raw

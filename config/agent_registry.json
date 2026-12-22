@@ -1,0 +1,93 @@
+{
+  "platform_name": "Fab AI 半导体智能制造 Agent 协同平台",
+  "schema_version": "a2a-fab-v1",
+  "agents": [
+    {
+      "id": "yms-agent",
+      "name": "晶圆良率归因 Agent (YMS)",
+      "role": "PIE / YE",
+      "stage": "后段 CP 测试 · 良率归因",
+      "kind": "builtin",
+      "description": "ONNX 轻量小模型 + VLM 多模态协同识别晶圆图缺陷，Fisher 精确检验定位跨工序嫌疑腔室，DuckDB 只读 Text-to-SQL 取证并生成 8D 报告。",
+      "capabilities": [
+        "wafer_map_vision_onnx",
+        "vlm_composite_review",
+        "fisher_commonality",
+        "readonly_text2sql",
+        "8d_report_hitl"
+      ],
+      "endpoints": {
+        "health": "/health",
+        "invoke": "/api/yms/analyses/stream"
+      }
+    },
+    {
+      "id": "fdc-agent",
+      "name": "刻蚀设备 FDC 排障 Agent (LAM 9600)",
+      "role": "EE / PE",
+      "stage": "制程加工中 · 设备监控",
+      "kind": "external_service",
+      "env_base_url_key": "FDC_BASE_URL",
+      "default_base_url": "http://127.0.0.1:8001",
+      "default_public_port": 8001,
+      "description": "面向刻蚀机台 72 维传感器时序波形，提供滑窗 Z-Score、PCA T²/SPE、物理因果拓扑剪枝与 5 工具自主求证 + 混合 RAG 维修手册检索。",
+      "capabilities": [
+        "sensor_waveform_fdc",
+        "pca_t2_spe",
+        "causal_topology",
+        "manual_hybrid_rag",
+        "case_memory"
+      ],
+      "endpoints": {
+        "health": "/api/health",
+        "alarms": "/api/alarms",
+        "wafer_detail": "/api/wafers/{wafer_id}",
+        "cases": "/api/knowledge/cases"
+      }
+    },
+    {
+      "id": "ate-stdf-agent",
+      "name": "封测 ATE / STDF 异常诊断 Agent",
+      "role": "TE / 产品工程师",
+      "stage": "封测 FT/CP · 测试良率",
+      "kind": "pluggable_slot",
+      "description": "预留标准扩展槽位：解析行业标准 STDF 二进制测试日志，自动分析 Hard/Soft Bin 分布、Site-to-Site 探针卡接触差异与 CPK 漂移。",
+      "capabilities": [
+        "stdf_binary_parser",
+        "site_to_site_diagnosis",
+        "bin_pareto_analysis"
+      ],
+      "endpoints": {}
+    },
+    {
+      "id": "ecn-recipe-agent",
+      "name": "工艺变更评审与 DOE 实验 Agent",
+      "role": "PE / CCRB",
+      "stage": "工艺变更 · 配方调优",
+      "kind": "pluggable_slot",
+      "description": "预留标准扩展槽位：多角色会审工艺参数/配方微调风险，结合 SPC 趋势与历史异常库输出 ECN 评审单与推荐 DOE 方案。",
+      "capabilities": [
+        "ecn_risk_review",
+        "spc_drift_check",
+        "doe_recommendation"
+      ],
+      "endpoints": {}
+    }
+  ],
+  "fdc_equipment_bridge": {
+    "ETCH_MAIN": {
+      "ETCH-03": {
+        "profile_id": "lam9600",
+        "machine_model": "LAM 9600 Plasma Etcher",
+        "preferred_experiment": "l29",
+        "chambers": ["CH-A", "CH-B"]
+      },
+      "ETCH-02": {
+        "profile_id": "lam9600",
+        "machine_model": "LAM 9600 Plasma Etcher",
+        "preferred_experiment": "l31",
+        "chambers": ["CH-A", "CH-B"]
+      }
+    }
+  }
+}

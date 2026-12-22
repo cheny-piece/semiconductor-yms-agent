@@ -1,0 +1,15 @@
+services:
+  yms-agent:
+    build: .
+    container_name: semiconductor-yms-agent
+    ports:
+      - "8002:8002"
+    env_file:
+      - .env
+    environment:
+      - APP_HOST=0.0.0.0
+      - APP_PORT=8002
+    volumes:
+      - ./data:/app/data
+      - ./reports:/app/reports
+    restart: unless-stopped

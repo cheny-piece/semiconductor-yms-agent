@@ -1,0 +1,11 @@
+{
+  "base_url": "http://127.0.0.1:8002",
+  "concurrency": 8,
+  "total_requests": 40,
+  "errors": 0,
+  "error_rate": 0.0,
+  "qps": 47.31,
+  "p50_ms": 130.01,
+  "p95_ms": 246.73,
+  "p99_ms": 267.71
+}

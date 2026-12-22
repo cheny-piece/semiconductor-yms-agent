@@ -1,0 +1,266 @@
+import React, { useEffect, useState } from "react";
+import { Activity, AlertTriangle, ExternalLink, Layers, Link2, Waves, X } from "lucide-react";
+
+const SUBSYSTEM_ZH = {
+  vacuum_pressure: "真空压力子系统",
+  bottom_rf: "底部射频子系统",
+  top_rf: "顶部射频子系统",
+  gas_mfc: "气体流量子系统",
+  rf_match: "射频匹配器",
+  temperature: "腔室控温子系统",
+};
+
+const SHAPE_ZH = {
+  transient_spike: "瞬态尖峰",
+  step_shift: "台阶突变",
+  linear_ramp: "线性爬坡",
+  normal_flat: "平稳正常",
+  oscillation: "高频振荡",
+};
+
+function MiniSparkline({ name, points }) {
+  if (!points || points.length < 2) return null;
+  const W = 380;
+  const H = 82;
+  const pad = { l: 8, r: 8, t: 8, b: 8 };
+  const vals = [];
+  points.forEach((p) => {
+    vals.push(p.value, p.ref + 2 * (p.ref_std || 0), p.ref - 2 * (p.ref_std || 0));
+  });
+  let minY = Math.min(...vals);
+  let maxY = Math.max(...vals);
+  if (maxY - minY < 1e-6) {
+    minY -= 1;
+    maxY += 1;
+  }
+  const sx = (i) => pad.l + (i / (points.length - 1)) * (W - pad.l - pad.r);
+  const sy = (v) => pad.t + ((maxY - v) / (maxY - minY)) * (H - pad.t - pad.b);
+  const upper = points.map((p, i) => `${sx(i).toFixed(1)},${sy(p.ref + 2 * (p.ref_std || 0)).toFixed(1)}`);
+  const lower = [...points]
+    .reverse()
+    .map((p, ri) => `${sx(points.length - 1 - ri).toFixed(1)},${sy(p.ref - 2 * (p.ref_std || 0)).toFixed(1)}`);
+  const bandPath = `M ${upper.join(" L ")} L ${lower.join(" L ")} Z`;
+  const refPath = points.map((p, i) => `${i === 0 ? "M" : "L"} ${sx(i).toFixed(1)},${sy(p.ref).toFixed(1)}`).join(" ");
+  const valPath = points.map((p, i) => `${i === 0 ? "M" : "L"} ${sx(i).toFixed(1)},${sy(p.value).toFixed(1)}`).join(" ");
+
+  return (
+    <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+      <div className="flex items-center justify-between text-[11px] mb-1">
+        <span className="font-mono font-bold text-slate-800 dark:text-slate-100">{name}</span>
+        <span className="text-slate-400">红=异常 · 绿带=±2σ基线</span>
+      </div>
+      <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-20">
+        <path d={bandPath} fill="rgba(16,185,129,0.18)" />
+        <path d={refPath} fill="none" stroke="#10b981" strokeWidth="1.2" strokeDasharray="3 2" />
+        <path d={valPath} fill="none" stroke="#ef4444" strokeWidth="1.8" />
+      </svg>
+    </div>
+  );
+}
+
+export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
+  const [loading, setLoading] = useState(false);
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState("");
+
+  useEffect(() => {
+    if (!target) return;
+    const onKey = (e) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [target, onClose]);
+
+  useEffect(() => {
+    if (!target) return;
+    setLoading(true);
+    setErr("");
+    setData(null);
+    const params = new URLSearchParams({
+      step_id: target.step_id || "",
+      tool_id: target.tool_id || "",
+      chamber_id: target.chamber_id || "",
+    });
+    fetch(`/api/hub/fdc/diagnostics?${params.toString()}`)
+      .then((r) => r.json())
+      .then((d) => setData(d))
+      .catch((e) => setErr(String(e.message || e)))
+      .finally(() => setLoading(false));
+  }, [target]);
+
+  if (!target) return null;
+
+  return (
+    <div className="fixed inset-0 z-40 flex justify-end bg-slate-950/40 backdrop-blur-[1px]" onClick={onClose}>
+      <div
+        className="w-full max-w-lg bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 h-full flex flex-col shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+          <div>
+            <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-slate-100">
+              <Link2 className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+              FDC 跨服务机台波形与因果证据
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono">
+              {target.step_id} / {target.tool_id} / {target.chamber_id || "-"}
+            </p>
+          </div>
+          <button
+            onClick={onClose}
+            aria-label="关闭 FDC 抽屉"
+            className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+          {loading && (
+            <div className="p-6 text-center text-slate-500 animate-pulse">
+              正在实时调用 FDC 服务（:8001）拉取传感器波形与因果拓扑...
+            </div>
+          )}
+
+          {err && (
+            <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-300 dark:border-red-500/40 text-red-700 dark:text-red-200">
+              查询失败：{err}
+            </div>
+          )}
+
+          {data && !data.connected && (
+            <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-500/40 text-amber-900 dark:text-amber-200 space-y-2">
+              <div className="font-semibold flex items-center gap-1.5">
+                <AlertTriangle className="w-4 h-4" />
+                {data.status === "not_connected" ? "该工序暂未接入 FDC 探针（可插拔扩展）" : "FDC 服务当前不可达"}
+              </div>
+              <p className="leading-relaxed opacity-90">{data.message}</p>
+            </div>
+          )}
+
+          {data && data.connected && (
+            <>
+              <div className="grid grid-cols-3 gap-2.5">
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">关联 FDC 晶圆</div>
+                  <div className="text-sm font-bold font-mono text-indigo-700 dark:text-indigo-300 mt-0.5">
+                    {data.fdc_wafer_id || "-"}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">机台健康指数</div>
+                  <div className="text-sm font-bold text-red-600 dark:text-red-400 mt-0.5">
+                    {data.health_index != null ? Number(data.health_index).toFixed(1) : "--"}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">跨服务延迟</div>
+                  <div className="text-sm font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">
+                    {data.latency_ms} ms
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                    <Activity className="w-3.5 h-3.5 text-red-500" />
+                    设备型号与首要异常子系统
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-red-100 text-red-800 dark:bg-red-500/20 dark:text-red-300 font-medium">
+                    {SUBSYSTEM_ZH[data.primary_subsystem] || data.primary_subsystem || "刻蚀子系统"}
+                  </span>
+                </div>
+                <div className="text-slate-600 dark:text-slate-400">
+                  {data.machine_model} · Top 异常通道：
+                  <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 ml-1">
+                    {data.top_variable || "-"}
+                  </span>
+                  {data.pca?.t2 != null && (
+                    <span className="ml-2 font-mono text-[11px] text-indigo-600 dark:text-indigo-300">
+                      (PCA T²={Number(data.pca.t2).toFixed(1)} / SPE={Number(data.pca.spe).toFixed(1)})
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {(data.sparklines || []).length > 0 && (
+                <div className="space-y-2">
+                  <div className="font-semibold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                    <Waves className="w-3.5 h-3.5 text-indigo-500" />
+                    关键异常传感器波形速览（±2σ）
+                  </div>
+                  {data.sparklines.map((sp) => (
+                    <MiniSparkline key={sp.name} name={sp.name} points={sp.points} />
+                  ))}
+                </div>
+              )}
+
+              {(data.root_cause_sensors || []).length > 0 && (
+                <div>
+                  <div className="font-semibold text-slate-700 dark:text-slate-300 mb-2 flex items-center gap-1.5">
+                    <Layers className="w-3.5 h-3.5 text-amber-500" />
+                    上游因果根因传感器（FDC 拓扑剪枝）
+                  </div>
+                  <div className="space-y-1.5">
+                    {data.root_cause_sensors.map((s, i) => (
+                      <div key={i} className="p-2.5 rounded-lg bg-red-50/70 dark:bg-red-950/20 border border-red-200 dark:border-red-500/30 flex items-center justify-between">
+                        <div>
+                          <span className="font-mono font-bold text-red-800 dark:text-red-300">{s.variable}</span>
+                          {s.subsystem && (
+                            <span className="ml-2 text-slate-500">{SUBSYSTEM_ZH[s.subsystem] || s.subsystem}</span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 font-mono text-[11px]">
+                          {(s.shape_label || s.shape) && (
+                            <span className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                              {s.shape_label || SHAPE_ZH[s.shape] || s.shape}
+                            </span>
+                          )}
+                          {s.max_z != null && (
+                            <span className="text-red-700 dark:text-red-300 font-semibold">
+                              Z={Number(s.max_z).toFixed(1)}σ
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {(data.downstream_sensors || []).length > 0 && (
+                <div>
+                  <div className="font-semibold text-slate-700 dark:text-slate-300 mb-1.5">下游伴随异常传感器</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {data.downstream_sensors.map((s, i) => (
+                      <span key={i} className="px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-mono text-[11px]">
+                        {s.variable} {s.max_z != null ? `(${Number(s.max_z).toFixed(1)}σ)` : ""}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50 dark:bg-slate-950">
+          <span className="text-[11px] text-slate-500">证据契约：FDC-01 · 按 Esc 关闭</span>
+          <button
+            onClick={() => {
+              const targetWid = data?.fdc_wafer_id || "";
+              onClose();
+              onOpenFullFdc(targetWid);
+            }}
+            className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5"
+          >
+            <ExternalLink className="w-3.5 h-3.5" />
+            带 {data?.fdc_wafer_id || "该晶圆"} 切入完整 FDC 工作台
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

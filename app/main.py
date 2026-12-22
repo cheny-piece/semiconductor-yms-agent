@@ -1,0 +1,591 @@
+from __future__ import annotations
+
+import json
+from typing import Any, Literal, Optional
+
+import numpy as np
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+import httpx
+from pydantic import BaseModel, Field
+
+from app.agent.graph import stream_yms_analysis
+from app.agent.knowledge import YMS_KNOWLEDGE_DOCS, search_knowledge_and_cases
+from app.agent.verifier import render_8d_markdown
+from app.analytics.duckdb_store import YmsDuckDBStore
+from app.config import get_settings
+from app.db.sqlite_store import YmsSqliteStore
+from app.hub.fdc_client import query_fdc_equipment_sync
+from app.hub.registry import get_hub_agents_status
+from app.vision.features import parse_wafer_csv
+from app.vision.onnx_infer import WaferOnnxClassifier
+
+app = FastAPI(
+    title="Semiconductor YMS Agent Workbench",
+    version="0.1.0",
+    description="Wafer Map ONNX + VLM Vision Triage, Fisher Commonality Analysis & Read-Only DuckDB SQL Agent",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class AnalyzeRequest(BaseModel):
+    wafer_id: Optional[str] = Field(default=None, description="Existing wafer_id in DuckDB")
+    csv_text: Optional[str] = Field(default=None, description="Optional uploaded CSV wafer map (2D matrix or x,y,status)")
+    lot_id: Optional[str] = Field(default=None, description="Optional lot_id override for CSV uploads")
+    force_deep: bool = Field(default=False, description="Bypass 0-token normal fast pass")
+
+
+class ReviewRequest(BaseModel):
+    decision: Literal["confirmed", "rejected"]
+    rejection_reason: Optional[str] = None
+    reviewer_note: Optional[str] = None
+
+
+class FollowupRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=1000)
+
+
+class CaseRevokeRequest(BaseModel):
+    reason: Optional[str] = "误操作或结论已过时"
+
+
+_FAVICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+    '<rect width="32" height="32" rx="7" fill="#4f46e5"/>'
+    '<circle cx="16" cy="16" r="10" fill="none" stroke="#a5b4fc" stroke-width="2"/>'
+    '<circle cx="16" cy="16" r="4" fill="#34d399"/>'
+    '</svg>'
+)
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon() -> Response:
+    return Response(content=_FAVICON_SVG, media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/health")
+def health_check() -> dict[str, Any]:
+    cfg = get_settings()
+    ddb = YmsDuckDBStore.from_settings(cfg)
+    sdb = YmsSqliteStore.from_settings(cfg)
+    onnx_ready = False
+    try:
+        WaferOnnxClassifier.get_instance(cfg)
+        onnx_ready = True
+    except Exception:
+        onnx_ready = False
+
+    return {
+        "status": "ok" if (ddb.is_ready() and sdb.is_ready() and onnx_ready) else "degraded",
+        "duckdb_ready": ddb.is_ready(),
+        "sqlite_ready": sdb.is_ready(),
+        "onnx_ready": onnx_ready,
+        "deepseek_configured": bool(cfg.deepseek_api_key),
+        "vlm_configured": bool(cfg.vlm_api_key and cfg.vision_vlm_enabled),
+        "vlm_model": cfg.vlm_model if cfg.vlm_api_key else None,
+        "deepseek_model": cfg.deepseek_model,
+    }
+
+
+@app.get("/api/yms/lots")
+def list_lots() -> dict[str, Any]:
+    ddb = YmsDuckDBStore.from_settings()
+    return {"lots": ddb.list_lots()}
+
+
+@app.get("/api/yms/lots/{lot_id}/wafers")
+def list_lot_wafers(lot_id: str) -> dict[str, Any]:
+    ddb = YmsDuckDBStore.from_settings()
+    wafers = ddb.list_wafers(lot_id)
+    if not wafers:
+        raise HTTPException(status_code=404, detail=f"Lot '{lot_id}' not found.")
+    return {"lot_id": lot_id, "wafers": wafers}
+
+
+@app.get("/api/yms/wafers/{wafer_id}")
+def get_wafer_detail(wafer_id: str) -> dict[str, Any]:
+    ddb = YmsDuckDBStore.from_settings()
+    rec = ddb.get_wafer_record(wafer_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail=f"Wafer '{wafer_id}' not found.")
+    rec["routing"] = ddb.get_wafer_routing(wafer_id)
+    return rec
+
+
+@app.post("/api/yms/analyses/stream")
+async def analyze_wafer_stream(req: AnalyzeRequest) -> StreamingResponse:
+    cfg = get_settings()
+    ddb = YmsDuckDBStore.from_settings(cfg)
+    sdb = YmsSqliteStore.from_settings(cfg)
+
+    if req.csv_text:
+        if len(req.csv_text.encode("utf-8")) > 2 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="CSV file exceeds 2MB limit.")
+        try:
+            wafer_map = parse_wafer_csv(req.csv_text)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        wafer_id = req.wafer_id or "CUSTOM-WAFER"
+        lot_id = req.lot_id or "CUSTOM_UPLOAD"
+    elif req.wafer_id:
+        rec = ddb.get_wafer_record(req.wafer_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail=f"Wafer '{req.wafer_id}' not found.")
+        wafer_map = np.asarray(rec["wafer_map"], dtype=np.uint8)
+        wafer_id = rec["wafer_id"]
+        lot_id = rec["lot_id"]
+    else:
+        raise HTTPException(status_code=400, detail="Either 'wafer_id' or 'csv_text' must be provided.")
+
+    async def event_generator():
+        try:
+            async for evt in stream_yms_analysis(
+                wafer_map=wafer_map,
+                wafer_id=wafer_id,
+                lot_id=lot_id,
+                force_deep=req.force_deep,
+                settings=cfg,
+                duckdb_store=ddb,
+                sqlite_store=sdb,
+            ):
+                event_name = evt["event"]
+                payload = json.dumps(evt["data"], ensure_ascii=False)
+                yield f"event: {event_name}\ndata: {payload}\n\n"
+        except Exception as exc:
+            err_payload = json.dumps({"error": str(exc)}, ensure_ascii=False)
+            yield f"event: error\ndata: {err_payload}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/api/yms/analyses")
+def list_analyses(limit: int = 20) -> dict[str, Any]:
+    sdb = YmsSqliteStore.from_settings()
+    return {"analyses": sdb.list_recent_analyses(limit=min(limit, 50))}
+
+
+@app.get("/api/yms/analyses/{analysis_id}")
+def get_analysis(analysis_id: str) -> dict[str, Any]:
+    sdb = YmsSqliteStore.from_settings()
+    rec = sdb.get_analysis(analysis_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail=f"Analysis '{analysis_id}' not found.")
+    return rec
+
+
+@app.post("/api/yms/analyses/{analysis_id}/review")
+def review_analysis(analysis_id: str, req: ReviewRequest) -> dict[str, Any]:
+    sdb = YmsSqliteStore.from_settings()
+    try:
+        return sdb.submit_review(
+            analysis_id=analysis_id,
+            decision=req.decision,
+            rejection_reason=req.rejection_reason,
+            reviewer_note=req.reviewer_note,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/api/yms/analyses/{analysis_id}/report.md", response_class=PlainTextResponse)
+def export_8d_report(analysis_id: str) -> PlainTextResponse:
+    sdb = YmsSqliteStore.from_settings()
+    rec = sdb.get_analysis(analysis_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail=f"Analysis '{analysis_id}' not found.")
+    md = render_8d_markdown(rec)
+    return PlainTextResponse(
+        content=md,
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{analysis_id}_8D_report.md"'},
+    )
+
+
+@app.get("/api/yms/cases")
+def list_cases(status: str = "all") -> dict[str, Any]:
+    sdb = YmsSqliteStore.from_settings()
+    allowed = status if status in {"active", "revoked", "all"} else "all"
+    cases = sdb.list_verified_cases(limit=50, status=allowed)
+    active_cnt = len(sdb.list_verified_cases(limit=200, status="active"))
+    revoked_cnt = len(sdb.list_verified_cases(limit=200, status="revoked"))
+    return {
+        "cases": cases,
+        "active_count": active_cnt,
+        "revoked_count": revoked_cnt,
+    }
+
+
+@app.post("/api/yms/cases/{case_id}/revoke")
+def revoke_yms_case(case_id: str, req: CaseRevokeRequest) -> dict[str, Any]:
+    sdb = YmsSqliteStore.from_settings()
+    try:
+        updated = sdb.revoke_verified_case(case_id, reason=req.reason or "误操作或结论已过时")
+        return {"case": updated}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/yms/cases/{case_id}/restore")
+def restore_yms_case(case_id: str) -> dict[str, Any]:
+    sdb = YmsSqliteStore.from_settings()
+    try:
+        updated = sdb.restore_verified_case(case_id)
+        return {"case": updated}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/yms/knowledge/search")
+def yms_knowledge_search(q: str = "", defect_type: str = "", top_k: int = 6) -> dict[str, Any]:
+    sdb = YmsSqliteStore.from_settings()
+    if not q.strip() and not defect_type.strip():
+        docs = [
+            {
+                "evidence_id": d["doc_id"],
+                "source": "yms_process_kb",
+                "defect_type": d["defect_type"],
+                "title": d["title"],
+                "mechanism": d["mechanism"],
+                "wat_signature": d["wat_signature"],
+                "recommended_actions": d["recommended_actions"],
+                "score": 1.0,
+            }
+            for d in YMS_KNOWLEDGE_DOCS[: min(top_k, 12)]
+        ]
+        return {"results": docs}
+    hits = search_knowledge_and_cases(
+        query=q.strip() or defect_type.strip(),
+        defect_type=defect_type.strip(),
+        sqlite_store=sdb,
+        top_k=min(top_k, 12),
+    )
+    return {"results": hits}
+
+
+@app.get("/api/hub/fdc/cases")
+async def hub_fdc_cases() -> dict[str, Any]:
+    cfg = get_settings()
+    sdb = YmsSqliteStore.from_settings(cfg)
+    active_cases: list[dict[str, Any]] = []
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=3.0)) as client:
+            resp = await client.get(f"{cfg.fdc_base_url.rstrip('/')}/api/knowledge/chunks")
+            if resp.status_code == 200:
+                chunks = resp.json()
+                if isinstance(chunks, list):
+                    for ch in chunks:
+                        cid = str(ch.get("chunk_id") or "")
+                        if cid.startswith("case-"):
+                            body = str(ch.get("text") or ch.get("body") or "")
+                            active_cases.append(
+                                {
+                                    "chunk_id": cid,
+                                    "title": str(ch.get("title") or cid),
+                                    "subsystem": str(ch.get("subsystem") or "vacuum_pressure"),
+                                    "body": body,
+                                    "text": body,
+                                    "status": "active",
+                                }
+                            )
+    except Exception:
+        pass
+    revoked_cases = sdb.list_revoked_fdc_cases(limit=50)
+    return {
+        "active": active_cases,
+        "revoked": revoked_cases,
+        "active_count": len(active_cases),
+        "revoked_count": len(revoked_cases),
+    }
+
+
+@app.post("/api/hub/fdc/cases/{chunk_id}/revoke")
+async def hub_fdc_revoke_case(chunk_id: str, req: CaseRevokeRequest) -> dict[str, Any]:
+    if not chunk_id.startswith("case-"):
+        raise HTTPException(status_code=400, detail="仅允许作废沉淀案例（case-*），不允许删除内置设备手册。")
+    cfg = get_settings()
+    sdb = YmsSqliteStore.from_settings(cfg)
+    base = cfg.fdc_base_url.rstrip("/")
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=3.0)) as client:
+            list_resp = await client.get(f"{base}/api/knowledge/chunks")
+            if list_resp.status_code != 200:
+                raise HTTPException(status_code=502, detail="无法从 FDC 服务读取案例内容。")
+            target = next((c for c in list_resp.json() if str(c.get("chunk_id")) == chunk_id), None)
+            if target is None:
+                raise HTTPException(status_code=404, detail=f"未找到 FDC 案例 {chunk_id}。")
+
+            body = str(target.get("text") or target.get("body") or "")
+            archived = sdb.archive_fdc_case(
+                chunk_id=chunk_id,
+                title=str(target.get("title") or chunk_id),
+                subsystem=str(target.get("subsystem") or "vacuum_pressure"),
+                body=body,
+                reason=req.reason or "误操作或结论已过时",
+            )
+            del_headers = {"X-API-Key": cfg.fdc_admin_api_key} if cfg.fdc_admin_api_key else {}
+            del_resp = await client.delete(f"{base}/api/knowledge/chunks/{chunk_id}", headers=del_headers)
+            if del_resp.status_code not in (200, 204):
+                raise HTTPException(
+                    status_code=del_resp.status_code,
+                    detail=f"FDC 索引摘除失败：{del_resp.text[:200]}",
+                )
+            return {"case": archived}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"FDC 案例作废失败：{exc}") from exc
+
+
+@app.post("/api/hub/fdc/cases/{chunk_id}/restore")
+async def hub_fdc_restore_case(chunk_id: str) -> dict[str, Any]:
+    cfg = get_settings()
+    sdb = YmsSqliteStore.from_settings(cfg)
+    archived = sdb.get_archived_fdc_case(chunk_id)
+    if archived is None:
+        raise HTTPException(status_code=404, detail=f"归档库中未找到 FDC 案例 {chunk_id}。")
+    base = cfg.fdc_base_url.rstrip("/")
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=3.0)) as client:
+            post_headers = {"X-API-Key": cfg.fdc_admin_api_key} if cfg.fdc_admin_api_key else {}
+            resp = await client.post(
+                f"{base}/api/knowledge/chunks",
+                headers=post_headers,
+                json={
+                    "chunk_id": archived["chunk_id"],
+                    "title": archived["title"],
+                    "subsystem": archived["subsystem"] or "vacuum_pressure",
+                    "body": archived["body"],
+                },
+            )
+            if resp.status_code not in (200, 201):
+                raise HTTPException(
+                    status_code=resp.status_code,
+                    detail=f"FDC 案例恢复写入失败：{resp.text[:200]}",
+                )
+        sdb.mark_fdc_case_restored(chunk_id)
+        return {"restored": chunk_id, "status": "active"}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"FDC 案例恢复失败：{exc}") from exc
+
+
+@app.get("/api/hub/agents")
+async def hub_agents() -> dict[str, Any]:
+    return await get_hub_agents_status()
+
+
+@app.get("/api/hub/fdc/diagnostics")
+def hub_fdc_diagnostics(step_id: str, tool_id: str, chamber_id: str = "") -> dict[str, Any]:
+    return query_fdc_equipment_sync(step_id=step_id, tool_id=tool_id, chamber_id=chamber_id)
+
+
+@app.post("/api/yms/analyses/{analysis_id}/followup")
+async def yms_followup(analysis_id: str, req: FollowupRequest) -> dict[str, Any]:
+    """Multi-turn follow-up Q&A grounded in a completed YMS analysis record."""
+    cfg = get_settings()
+    sdb = YmsSqliteStore.from_settings(cfg)
+    rec = sdb.get_analysis(analysis_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail=f"Analysis '{analysis_id}' not found.")
+
+    rep = rec["report"]
+    if not cfg.deepseek_api_key:
+        return {
+            "analysis_id": analysis_id,
+            "answer": (
+                f"[离线追问回复] 当前晶圆 {rec['wafer_id']} 缺陷模式为 {rep.get('defect_pattern')}，"
+                f"核心结论：{rep.get('executive_summary')}。建议优先核查 D5 纠正措施与嫌疑腔室 PM 记录。"
+            ),
+        }
+
+    messages = [
+        {
+            "role": "system",
+            "content": "你是半导体 YMS 良率归因助手。仅基于下方已完成的归因报告上下文，简洁、专业地回答工程师的追问（150字以内），禁止编造未出现的数据。",
+        },
+        {
+            "role": "user",
+            "content": (
+                f"已完成报告摘要：{json.dumps(rep, ensure_ascii=False)[:2200]}\n\n"
+                f"工程师追问：{req.question}"
+            ),
+        },
+    ]
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        resp = await client.post(
+            f"{cfg.deepseek_base_url}/chat/completions",
+            headers={"Authorization": f"Bearer {cfg.deepseek_api_key}", "Content-Type": "application/json"},
+            json={"model": cfg.deepseek_model, "messages": messages, "temperature": 0.2, "max_tokens": 450},
+        )
+        resp.raise_for_status()
+        answer = resp.json()["choices"][0]["message"]["content"]
+    return {"analysis_id": analysis_id, "answer": answer}
+
+
+@app.get("/api/hub/benchmarks")
+def hub_benchmarks() -> dict[str, Any]:
+    """Expose reproducible 4-layer evaluation and load-test reports for in-app inspection."""
+    from app.config import BASE_DIR
+
+    reports_dir = BASE_DIR / "reports"
+    files = {
+        "vision": "eval_vision_ablation.json",
+        "commonality": "eval_commonality.json",
+        "sql": "eval_sql_trajectory.json",
+        "e2e": "eval_e2e.json",
+        "load_test": "load_test.json",
+    }
+    out: dict[str, Any] = {}
+    for key, fname in files.items():
+        p = reports_dir / fname
+        if p.exists():
+            try:
+                out[key] = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                out[key] = None
+        else:
+            out[key] = None
+    return out
+
+
+@app.api_route("/fdc-proxy/{subpath:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"], include_in_schema=False)
+@app.api_route("/fdc-proxy", methods=["GET"], include_in_schema=False)
+async def fdc_reverse_proxy(request: Request, subpath: str = "") -> Response:
+    """Same-origin BFF reverse proxy for semiconductor-fdc-agent with timeout isolation, dedup, and time-sorting."""
+    cfg = get_settings()
+    base = cfg.fdc_base_url.rstrip("/")
+    query_str = request.url.query
+    # Fix P0 #3: /api/knowledge/cases requires query param `q` on :8001; inject default q= if missing
+    if subpath == "api/knowledge/cases" and "q=" not in query_str:
+        query_str = f"{query_str}&q=" if query_str else "q="
+    target_url = f"{base}/{subpath}"
+    if query_str:
+        target_url = f"{target_url}?{query_str}"
+
+    req_headers = {
+        k: v
+        for k, v in request.headers.items()
+        if k.lower() not in {"host", "content-length", "accept-encoding"}
+    }
+    if cfg.fdc_admin_api_key and not any(k.lower() == "x-api-key" for k in req_headers):
+        req_headers["X-API-Key"] = cfg.fdc_admin_api_key
+    body = await request.body()
+
+    # Stream SSE endpoints with bounded connect/read timeout so upstream hang never stalls Hub
+    if subpath.endswith("/stream") or "text/event-stream" in request.headers.get("accept", ""):
+        async def _stream_proxy():
+            try:
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(connect=3.0, read=35.0, write=5.0, pool=3.0)
+                ) as client:
+                    async with client.stream(
+                        request.method, target_url, headers=req_headers, content=body
+                    ) as upstream:
+                        async for chunk in upstream.aiter_bytes():
+                            yield chunk
+            except Exception as exc:
+                err_evt = json.dumps(
+                    {"stage": "error", "message": f"FDC 流式连接超时或中断 ({type(exc).__name__})"},
+                    ensure_ascii=False,
+                )
+                yield f"data: {err_evt}\n\n".encode("utf-8")
+
+        return StreamingResponse(
+            _stream_proxy(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    try:
+        read_timeout = 35.0 if request.method in {"POST", "PUT", "PATCH"} else 12.0
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=3.0, read=read_timeout, write=5.0, pool=3.0)
+        ) as client:
+            upstream = await client.request(
+                request.method, target_url, headers=req_headers, content=body
+            )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=504,
+            detail=f"FDC upstream timeout/unreachable: {type(exc).__name__}",
+        ) from exc
+
+    resp_headers = {
+        k: v
+        for k, v in upstream.headers.items()
+        if k.lower()
+        not in {
+            "x-frame-options",
+            "content-security-policy",
+            "content-encoding",
+            "content-length",
+            "transfer-encoding",
+            "connection",
+        }
+    }
+    content_type = upstream.headers.get("content-type", "")
+    content = upstream.content
+
+    # BFF data hygiene: deduplicate alarms & sort waveform series by ascending time
+    if upstream.status_code == 200 and "application/json" in content_type:
+        try:
+            data = json.loads(content.decode("utf-8"))
+            modified = False
+            if subpath == "api/alarms" and isinstance(data, list):
+                seen: set[str] = set()
+                deduped = []
+                for item in data:
+                    wid = str(item.get("wafer_id") or "")
+                    if wid and wid not in seen:
+                        seen.add(wid)
+                        deduped.append(item)
+                data = deduped
+                modified = True
+            elif subpath.startswith("api/wafers/") and isinstance(data, dict):
+                if isinstance(data.get("plot_series"), dict):
+                    for k, pts in data["plot_series"].items():
+                        if isinstance(pts, list):
+                            data["plot_series"][k] = sorted(pts, key=lambda p: float(p.get("time", 0.0)))
+                    modified = True
+                if isinstance(data.get("series"), list):
+                    data["series"] = sorted(data["series"], key=lambda p: float(p.get("time", 0.0)))
+                    modified = True
+            if modified:
+                content = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        except Exception:
+            pass
+
+    return Response(
+        content=content,
+        status_code=upstream.status_code,
+        headers=resp_headers,
+        media_type=content_type.split(";")[0] if content_type else None,
+    )
+
+
+# Serve built React frontend when frontend/dist exists
+_cfg = get_settings()
+if _cfg.frontend_dist_dir.exists() and (_cfg.frontend_dist_dir / "index.html").exists():
+    assets_dir = _cfg.frontend_dist_dir / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    @app.get("/", include_in_schema=False)
+    def serve_index() -> FileResponse:
+        return FileResponse(str(_cfg.frontend_dist_dir / "index.html"))

@@ -1,0 +1,203 @@
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import numpy as np
+
+from app.analytics.sql_guard import SqlGuardError, validate_and_rewrite_sql
+from app.config import Settings, get_settings
+
+
+class YmsDuckDBStore:
+    """Read-only analytical interface over the YMS DuckDB database."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+
+    @classmethod
+    def from_settings(cls, settings: Settings | None = None) -> YmsDuckDBStore:
+        cfg = settings or get_settings()
+        return cls(cfg.duckdb_path)
+
+    def _connect(self) -> duckdb.DuckDBPyConnection:
+        if not self.db_path.exists():
+            raise FileNotFoundError(
+                f"DuckDB database not found at {self.db_path}. Run `python -m scripts.seed_yms_db` first."
+            )
+        conn = duckdb.connect(str(self.db_path), read_only=True)
+        conn.execute("SET memory_limit='512MB'")
+        conn.execute("SET threads=2")
+        return conn
+
+    def is_ready(self) -> bool:
+        if not self.db_path.exists():
+            return False
+        try:
+            with self._connect() as conn:
+                conn.execute("SELECT COUNT(*) FROM v_wafer_summary").fetchone()
+            return True
+        except Exception:
+            return False
+
+    def execute_readonly_sql(self, raw_sql: str, max_limit: int = 50) -> dict[str, Any]:
+        validated = validate_and_rewrite_sql(raw_sql, max_limit=max_limit)
+        t0 = time.perf_counter()
+        with self._connect() as conn:
+            cur = conn.execute(validated.sql)
+            cols = [desc[0] for desc in cur.description] if cur.description else []
+            raw_rows = cur.fetchall()
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+        rows: list[dict[str, Any]] = []
+        for r in raw_rows[:max_limit]:
+            row_dict: dict[str, Any] = {}
+            for col, val in zip(cols, r):
+                if isinstance(val, (float, np.floating)):
+                    row_dict[col] = round(float(val), 4)
+                elif isinstance(val, (int, np.integer)):
+                    row_dict[col] = int(val)
+                else:
+                    row_dict[col] = str(val) if val is not None else None
+            rows.append(row_dict)
+
+        return {
+            "sql": validated.sql,
+            "referenced_views": validated.referenced_views,
+            "columns": cols,
+            "rows": rows,
+            "row_count": len(rows),
+            "elapsed_ms": elapsed_ms,
+        }
+
+    def list_lots(self) -> list[dict[str, Any]]:
+        sql = """
+        SELECT
+            lot_id,
+            product_code,
+            COUNT(*) AS wafer_count,
+            ROUND(AVG(yield_pct), 2) AS avg_yield_pct,
+            ROUND(MIN(yield_pct), 2) AS min_yield_pct,
+            SUM(CASE WHEN is_abnormal THEN 1 ELSE 0 END) AS abnormal_wafers,
+            MAX(created_date) AS lot_date
+        FROM v_wafer_summary
+        GROUP BY lot_id, product_code
+        ORDER BY lot_id
+        """
+        with self._connect() as conn:
+            cur = conn.execute(sql)
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+    def list_wafers(self, lot_id: str) -> list[dict[str, Any]]:
+        sql = """
+        SELECT
+            wafer_id, lot_id, slot_no, product_code, yield_pct,
+            total_dies, fail_dies, is_abnormal, true_pattern,
+            is_composite, created_date
+        FROM v_wafer_summary
+        WHERE lot_id = ?
+        ORDER BY slot_no
+        """
+        with self._connect() as conn:
+            cur = conn.execute(sql, [lot_id])
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+    def get_wafer_record(self, wafer_id: str) -> dict[str, Any] | None:
+        sql = """
+        SELECT
+            wafer_id, lot_id, slot_no, product_code, yield_pct,
+            total_dies, fail_dies, is_abnormal, true_pattern,
+            is_composite, created_date, wafer_map_json, feature_vec_json
+        FROM wafers
+        WHERE wafer_id = ?
+        """
+        with self._connect() as conn:
+            row = conn.execute(sql, [wafer_id]).fetchone()
+            if row is None:
+                return None
+            cols = [
+                "wafer_id", "lot_id", "slot_no", "product_code", "yield_pct",
+                "total_dies", "fail_dies", "is_abnormal", "true_pattern",
+                "is_composite", "created_date", "wafer_map_json", "feature_vec_json",
+            ]
+            rec = dict(zip(cols, row))
+            rec["wafer_map"] = json.loads(rec.pop("wafer_map_json"))
+            rec["feature_vec"] = json.loads(rec.pop("feature_vec_json"))
+            return rec
+
+    def get_wafer_routing(self, wafer_id: str) -> list[dict[str, Any]]:
+        sql = """
+        SELECT step_seq, step_id, tool_id, chamber_id, recipe_id, process_time
+        FROM v_lot_routing
+        WHERE wafer_id = ?
+        ORDER BY step_seq
+        """
+        with self._connect() as conn:
+            cur = conn.execute(sql, [wafer_id])
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+    def find_similar_wafers(
+        self,
+        feature_vec: list[float],
+        exclude_wafer_id: str | None = None,
+        top_k: int = 5,
+    ) -> list[dict[str, Any]]:
+        query = np.asarray(feature_vec, dtype=np.float32)
+        q_norm = float(np.linalg.norm(query))
+        if q_norm < 1e-8:
+            return []
+
+        sql = """
+        SELECT wafer_id, lot_id, yield_pct, true_pattern, is_abnormal, feature_vec_json
+        FROM wafers
+        """
+        with self._connect() as conn:
+            rows = conn.execute(sql).fetchall()
+
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for wid, lid, yld, pat, abn, vec_json in rows:
+            if exclude_wafer_id and wid == exclude_wafer_id:
+                continue
+            v = np.asarray(json.loads(vec_json), dtype=np.float32)
+            v_norm = float(np.linalg.norm(v))
+            if v_norm < 1e-8 or v.shape != query.shape:
+                continue
+            sim = float(np.dot(query, v) / (q_norm * v_norm))
+            scored.append(
+                (
+                    sim,
+                    {
+                        "wafer_id": wid,
+                        "lot_id": lid,
+                        "yield_pct": round(float(yld), 2),
+                        "pattern": pat,
+                        "is_abnormal": bool(abn),
+                        "similarity": round(sim, 4),
+                    },
+                )
+            )
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [item for _, item in scored[:top_k]]
+
+    def get_tool_history(self, step_id: str, tool_id: str) -> list[dict[str, Any]]:
+        sql = """
+        SELECT stat_date, step_id, tool_id, chamber_id, processed_wafers,
+               avg_yield_pct, rf_hours_since_pm, pm_event
+        FROM v_tool_history
+        WHERE step_id = ? AND tool_id = ?
+        ORDER BY stat_date DESC, chamber_id
+        LIMIT 30
+        """
+        with self._connect() as conn:
+            cur = conn.execute(sql, [step_id, tool_id])
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
+__all__ = ["YmsDuckDBStore", "SqlGuardError"]
