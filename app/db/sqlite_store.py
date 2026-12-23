@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import threading
 import uuid
@@ -546,3 +547,175 @@ class YmsSqliteStore:
                 "UPDATE fdc_case_archive SET status = 'active', revoked_reason = NULL, revoked_at = NULL, updated_at = ? WHERE chunk_id = ?",
                 (now, chunk_id),
             )
+
+    def get_observability_summary(
+        self,
+        max_daily_llm_calls: int = 500,
+        max_daily_vlm_calls: int = 200,
+        trend_limit: int = 14,
+        days_limit: int = 7,
+    ) -> dict[str, Any]:
+        """Aggregate daily LLM/VLM quota headroom, routing/HITL ratios, and recent latency/token trends."""
+        safe_trend_limit = max(1, min(int(trend_limit), 50))
+        safe_days_limit = max(1, min(int(days_limit), 30))
+        llm_limit = max(0, int(max_daily_llm_calls))
+        vlm_limit = max(0, int(max_daily_vlm_calls))
+        today = date.today().isoformat()
+
+        with self._connect() as conn:
+            today_row = conn.execute(
+                "SELECT llm_calls, vlm_calls, total_tokens FROM daily_usage WHERE usage_date = ?",
+                (today,),
+            ).fetchone()
+            llm_used = int(today_row["llm_calls"]) if today_row else 0
+            vlm_used = int(today_row["vlm_calls"]) if today_row else 0
+            today_tokens = int(today_row["total_tokens"]) if today_row else 0
+
+            status_rows = conn.execute(
+                "SELECT COALESCE(NULLIF(TRIM(status), ''), 'unknown') AS status, COUNT(*) AS cnt FROM analyses GROUP BY status"
+            ).fetchall()
+            status_counts = {str(r["status"]): int(r["cnt"]) for r in status_rows}
+
+            route_rows = conn.execute(
+                "SELECT COALESCE(NULLIF(TRIM(vision_route), ''), 'unknown') AS route, COUNT(*) AS cnt FROM analyses GROUP BY route"
+            ).fetchall()
+            route_counts = {str(r["route"]): int(r["cnt"]) for r in route_rows}
+
+            recent_rows = conn.execute(
+                """
+                SELECT analysis_id, wafer_id, lot_id, vision_route, status, usage_json, created_at
+                FROM analyses
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 200
+                """
+            ).fetchall()
+
+            daily_rows = conn.execute(
+                """
+                SELECT usage_date, llm_calls, vlm_calls, total_tokens
+                FROM daily_usage
+                ORDER BY usage_date DESC
+                LIMIT ?
+                """,
+                (safe_days_limit,),
+            ).fetchall()
+
+        total_analyses = sum(status_counts.values())
+        fast_pass_count = status_counts.get("fast_pass", 0)
+        confirmed_count = status_counts.get("confirmed", 0)
+        rejected_count = status_counts.get("rejected", 0)
+        pending_count = status_counts.get("pending_review", 0)
+        reviewed_count = confirmed_count + rejected_count
+
+        vlm_reviewed_count = route_counts.get("vlm_reviewed", 0)
+        vlm_triggered_count = vlm_reviewed_count + route_counts.get("text_fallback", 0)
+
+        latencies: list[float] = []
+        fast_latencies: list[float] = []
+        deep_latencies: list[float] = []
+        tokens_list: list[int] = []
+        total_cost_cny = 0.0
+        trend_desc: list[dict[str, Any]] = []
+
+        for idx, r in enumerate(recent_rows):
+            usage_obj: dict[str, Any] = {}
+            raw_usage = r["usage_json"]
+            if raw_usage:
+                try:
+                    parsed = json.loads(raw_usage)
+                    if isinstance(parsed, dict):
+                        usage_obj = parsed
+                except Exception:
+                    usage_obj = {}
+
+            raw_lat = usage_obj.get("total_latency_ms")
+            lat_val: float | None = None
+            if isinstance(raw_lat, (int, float)) and not isinstance(raw_lat, bool) and math.isfinite(raw_lat) and raw_lat >= 0:
+                lat_val = round(float(raw_lat), 1)
+                latencies.append(lat_val)
+                if r["vision_route"] == "onnx_fast_pass" or r["status"] == "fast_pass":
+                    fast_latencies.append(lat_val)
+                else:
+                    deep_latencies.append(lat_val)
+
+            raw_tok = usage_obj.get("total_tokens", 0)
+            tok_val = int(raw_tok) if isinstance(raw_tok, (int, float)) and not isinstance(raw_tok, bool) and math.isfinite(raw_tok) and raw_tok >= 0 else 0
+            tokens_list.append(tok_val)
+
+            raw_cost = usage_obj.get("estimated_cost_cny", 0.0)
+            cost_val = float(raw_cost) if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) and math.isfinite(raw_cost) and raw_cost >= 0 else 0.0
+            total_cost_cny += cost_val
+
+            if idx < safe_trend_limit:
+                trend_desc.append(
+                    {
+                        "analysis_id": str(r["analysis_id"]),
+                        "wafer_id": str(r["wafer_id"] or ""),
+                        "lot_id": str(r["lot_id"] or ""),
+                        "vision_route": str(r["vision_route"] or "unknown"),
+                        "status": str(r["status"] or "unknown"),
+                        "latency_ms": lat_val if lat_val is not None else 0.0,
+                        "total_tokens": tok_val,
+                        "prompt_tokens": int(usage_obj.get("prompt_tokens") or 0) if isinstance(usage_obj.get("prompt_tokens"), (int, float)) else 0,
+                        "completion_tokens": int(usage_obj.get("completion_tokens") or 0) if isinstance(usage_obj.get("completion_tokens"), (int, float)) else 0,
+                        "llm_calls": int(usage_obj.get("llm_calls") or 0) if isinstance(usage_obj.get("llm_calls"), (int, float)) else 0,
+                        "vlm_calls": int(usage_obj.get("vlm_calls") or 0) if isinstance(usage_obj.get("vlm_calls"), (int, float)) else 0,
+                        "estimated_cost_cny": round(cost_val, 4),
+                        "created_at": str(r["created_at"]),
+                    }
+                )
+
+        p95_latency_ms: float | None = None
+        if latencies:
+            sorted_lat = sorted(latencies)
+            p95_idx = min(len(sorted_lat) - 1, max(0, int(math.ceil(0.95 * len(sorted_lat))) - 1))
+            p95_latency_ms = round(sorted_lat[p95_idx], 1)
+
+        return {
+            "daily_quota": {
+                "usage_date": today,
+                "llm_used": llm_used,
+                "llm_limit": llm_limit,
+                "llm_remaining": max(0, llm_limit - llm_used),
+                "llm_utilization_pct": round((llm_used / llm_limit) * 100.0, 1) if llm_limit > 0 else 0.0,
+                "vlm_used": vlm_used,
+                "vlm_limit": vlm_limit,
+                "vlm_remaining": max(0, vlm_limit - vlm_used),
+                "vlm_utilization_pct": round((vlm_used / vlm_limit) * 100.0, 1) if vlm_limit > 0 else 0.0,
+                "today_tokens": today_tokens,
+            },
+            "routing_and_hitl": {
+                "total_analyses": total_analyses,
+                "fast_pass_count": fast_pass_count,
+                "fast_pass_rate_pct": round((fast_pass_count / total_analyses) * 100.0, 1) if total_analyses > 0 else 0.0,
+                "vlm_reviewed_count": vlm_reviewed_count,
+                "vlm_routed_rate_pct": round((vlm_reviewed_count / total_analyses) * 100.0, 1) if total_analyses > 0 else 0.0,
+                "vlm_triggered_count": vlm_triggered_count,
+                "vlm_triggered_rate_pct": round((vlm_triggered_count / total_analyses) * 100.0, 1) if total_analyses > 0 else 0.0,
+                "pending_count": pending_count,
+                "confirmed_count": confirmed_count,
+                "rejected_count": rejected_count,
+                "reviewed_count": reviewed_count,
+                "confirmation_rate_pct": round((confirmed_count / reviewed_count) * 100.0, 1) if reviewed_count > 0 else None,
+                "vision_route_breakdown": route_counts,
+            },
+            "performance": {
+                "sample_size": len(recent_rows),
+                "avg_latency_ms": round(sum(latencies) / len(latencies), 1) if latencies else None,
+                "p95_latency_ms": p95_latency_ms,
+                "fast_pass_avg_latency_ms": round(sum(fast_latencies) / len(fast_latencies), 1) if fast_latencies else None,
+                "deep_avg_latency_ms": round(sum(deep_latencies) / len(deep_latencies), 1) if deep_latencies else None,
+                "avg_tokens": round(sum(tokens_list) / len(tokens_list), 1) if tokens_list else None,
+                "total_cost_cny": round(total_cost_cny, 4),
+            },
+            "recent_trend": list(reversed(trend_desc)),
+            "daily_history": [
+                {
+                    "usage_date": str(r["usage_date"]),
+                    "llm_calls": int(r["llm_calls"]),
+                    "vlm_calls": int(r["vlm_calls"]),
+                    "total_tokens": int(r["total_tokens"]),
+                }
+                for r in reversed(daily_rows)
+            ],
+        }

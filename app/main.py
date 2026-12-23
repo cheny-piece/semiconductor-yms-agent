@@ -691,6 +691,30 @@ def hub_benchmarks() -> dict[str, Any]:
     return out
 
 
+@app.get("/api/hub/observability")
+async def hub_observability(
+    trend_limit: int = Query(default=14, ge=1, le=50),
+    days_limit: int = Query(default=7, ge=1, le=30),
+) -> dict[str, Any]:
+    """Aggregate daily LLM/VLM quotas, routing ratios, HITL confirmation rate, and latency/token trends."""
+    cfg = get_settings()
+    sdb = YmsSqliteStore.from_settings(cfg)
+    summary = await asyncio.to_thread(
+        sdb.get_observability_summary,
+        max_daily_llm_calls=cfg.max_daily_llm_calls,
+        max_daily_vlm_calls=cfg.max_daily_vlm_calls,
+        trend_limit=trend_limit,
+        days_limit=days_limit,
+    )
+    summary["models"] = {
+        "deepseek_model": cfg.deepseek_model,
+        "deepseek_configured": bool(cfg.deepseek_api_key),
+        "vlm_model": cfg.vlm_model if cfg.vlm_api_key else None,
+        "vlm_enabled": bool(cfg.vlm_api_key and cfg.vision_vlm_enabled),
+    }
+    return summary
+
+
 _FDC_PROXY_ALLOWLIST: dict[str, tuple[re.Pattern[str], ...]] = {
     "GET": (
         re.compile(r"^api/alarms$"),
