@@ -88,16 +88,42 @@ async def review_wafer_with_vlm(
         if final_label not in DEFECT_CLASSES:
             final_label = onnx_pred.top1_label
 
+        raw_secondary = parsed.get("secondary_label")
+        secondary_label = (
+            str(raw_secondary)
+            if isinstance(raw_secondary, str)
+            and raw_secondary in DEFECT_CLASSES
+            and raw_secondary != final_label
+            else None
+        )
+
+        default_composite = onnx_pred.feature_summary.get("composite_score", 0) >= 0.5
+        raw_comp = parsed.get("is_composite", default_composite)
+        if isinstance(raw_comp, bool):
+            is_composite = raw_comp
+        elif isinstance(raw_comp, str):
+            is_composite = raw_comp.strip().lower() in {"true", "1", "yes"}
+        else:
+            is_composite = bool(raw_comp)
+
+        default_conf = max(onnx_pred.top1_prob, 0.80)
+        try:
+            confidence = float(parsed.get("confidence", default_conf))
+            if not (0.0 <= confidence <= 1.0):
+                confidence = default_conf
+        except (TypeError, ValueError):
+            confidence = default_conf
+
         usage = data.get("usage") or {}
         return {
             "evidence_id": "VLM-01",
             "route": "vlm_reviewed",
             "model": cfg.vlm_model,
             "final_label": final_label,
-            "is_composite": bool(parsed.get("is_composite", onnx_pred.feature_summary.get("composite_score", 0) >= 0.5)),
-            "secondary_label": parsed.get("secondary_label"),
+            "is_composite": is_composite,
+            "secondary_label": secondary_label,
             "visual_observation": str(parsed.get("visual_observation") or raw_content[:120]),
-            "confidence": float(parsed.get("confidence", max(onnx_pred.top1_prob, 0.80))),
+            "confidence": confidence,
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
             "usage": usage,
         }

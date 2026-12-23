@@ -80,14 +80,17 @@ export default function WaferMapCanvas({ waferMap, title, isDark }) {
         </div>
         <div className="flex items-center gap-1">
           <button
+            type="button"
+            disabled={zoom <= 0.75}
             onClick={() => setZoom((z) => Math.max(0.75, +(z - 0.25).toFixed(2)))}
-            className="p-1.5 rounded bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300"
+            className="p-1.5 rounded bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 disabled:opacity-40 disabled:cursor-not-allowed"
             title="缩小"
             aria-label="缩小晶圆图"
           >
             <ZoomOut className="w-3.5 h-3.5" />
           </button>
           <button
+            type="button"
             onClick={() => setZoom(1)}
             className="p-1.5 rounded bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300"
             title="重置缩放"
@@ -96,8 +99,10 @@ export default function WaferMapCanvas({ waferMap, title, isDark }) {
             <RotateCcw className="w-3.5 h-3.5" />
           </button>
           <button
+            type="button"
+            disabled={zoom >= 2}
             onClick={() => setZoom((z) => Math.min(2, +(z + 0.25).toFixed(2)))}
-            className="p-1.5 rounded bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300"
+            className="p-1.5 rounded bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 disabled:opacity-40 disabled:cursor-not-allowed"
             title="放大"
             aria-label="放大晶圆图"
           >

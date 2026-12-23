@@ -4,7 +4,7 @@ import json
 from typing import Any, Literal, Optional
 
 import numpy as np
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -172,11 +172,14 @@ async def analyze_wafer_stream(req: AnalyzeRequest) -> StreamingResponse:
 
 
 @app.get("/api/yms/analyses")
-def list_analyses(limit: int = 20, status: str = "all") -> dict[str, Any]:
+def list_analyses(
+    limit: int = Query(default=20, ge=1, le=50),
+    status: str = "all",
+) -> dict[str, Any]:
     sdb = YmsSqliteStore.from_settings()
     filter_status = status if status in {"pending_review", "confirmed", "rejected", "fast_pass"} else None
     return {
-        "analyses": sdb.list_recent_analyses(limit=min(limit, 50), status=filter_status),
+        "analyses": sdb.list_recent_analyses(limit=limit, status=filter_status),
         "summary": sdb.get_audit_summary(),
     }
 
@@ -268,7 +271,11 @@ def restore_yms_case(case_id: str) -> dict[str, Any]:
 
 
 @app.get("/api/yms/knowledge/search")
-def yms_knowledge_search(q: str = "", defect_type: str = "", top_k: int = 6) -> dict[str, Any]:
+def yms_knowledge_search(
+    q: str = "",
+    defect_type: str = "",
+    top_k: int = Query(default=6, ge=1, le=12),
+) -> dict[str, Any]:
     sdb = YmsSqliteStore.from_settings()
     if not q.strip() and not defect_type.strip():
         docs = [
