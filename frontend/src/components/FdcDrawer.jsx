@@ -74,6 +74,7 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
 
   useEffect(() => {
     if (!target) return;
+    const controller = new AbortController();
     setLoading(true);
     setErr("");
     setData(null);
@@ -82,11 +83,25 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
       tool_id: target.tool_id || "",
       chamber_id: target.chamber_id || "",
     });
-    fetch(`/api/hub/fdc/diagnostics?${params.toString()}`)
-      .then((r) => r.json())
-      .then((d) => setData(d))
-      .catch((e) => setErr(String(e.message || e)))
-      .finally(() => setLoading(false));
+    fetch(`/api/hub/fdc/diagnostics?${params.toString()}`, { signal: controller.signal })
+      .then(async (r) => {
+        const body = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          const msg = typeof body?.detail === "string" ? body.detail : body?.message || `HTTP ${r.status}`;
+          throw new Error(msg);
+        }
+        return body;
+      })
+      .then((d) => {
+        if (!controller.signal.aborted) setData(d);
+      })
+      .catch((e) => {
+        if (e.name !== "AbortError") setErr(String(e.message || e));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
   }, [target]);
 
   if (!target) return null;
@@ -94,6 +109,9 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
   return (
     <div className="fixed inset-0 z-40 flex justify-end bg-slate-950/40 backdrop-blur-[1px]" onClick={onClose}>
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="FDC 跨服务机台波形与因果证据"
         className="w-full max-w-lg bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 h-full flex flex-col shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
@@ -108,6 +126,7 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
             </p>
           </div>
           <button
+            type="button"
             onClick={onClose}
             aria-label="关闭 FDC 抽屉"
             className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500"
@@ -249,6 +268,7 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
         <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50 dark:bg-slate-950">
           <span className="text-[11px] text-slate-500">证据契约：FDC-01 · 按 Esc 关闭</span>
           <button
+            type="button"
             onClick={() => {
               const targetWid = data?.fdc_wafer_id || "";
               onClose();

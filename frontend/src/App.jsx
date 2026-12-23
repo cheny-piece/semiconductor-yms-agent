@@ -32,6 +32,7 @@ import FdcDrawer from "./components/FdcDrawer.jsx";
 import AgentRegistryView from "./components/AgentRegistryView.jsx";
 import FdcWorkbenchView from "./components/FdcWorkbenchView.jsx";
 import YmsCaseKnowledgeView from "./components/YmsCaseKnowledgeView.jsx";
+import { parseWaferCsvLocal } from "./utils/waferCsv.js";
 
 const ROUTE_BADGE = {
   onnx_fast_pass: {
@@ -221,6 +222,7 @@ export default function App() {
   const [selectedLot, setSelectedLot] = useState("");
   const [wafers, setWafers] = useState([]);
   const [selectedWaferId, setSelectedWaferId] = useState("");
+  const [waferReloadTick, setWaferReloadTick] = useState(0);
   const [waferDetail, setWaferDetail] = useState(null);
   const [forceDeep, setForceDeep] = useState(false);
   const [showAllOnnx, setShowAllOnnx] = useState(false);
@@ -240,6 +242,7 @@ export default function App() {
   const [ymsFollowupBusy, setYmsFollowupBusy] = useState(false);
 
   const [reviewStatus, setReviewStatus] = useState("");
+  const [reviewBusy, setReviewBusy] = useState(false);
   const [rejectReason, setRejectReason] = useState("视觉误判");
   const [showRejectBox, setShowRejectBox] = useState(false);
   const [casesData, setCasesData] = useState({ cases: [], active_count: 0, revoked_count: 0 });
@@ -297,8 +300,12 @@ export default function App() {
 
   useEffect(() => {
     if (!selectedLot) return;
-    fetch(`/api/yms/lots/${selectedLot}/wafers`)
-      .then((r) => r.json())
+    const controller = new AbortController();
+    fetch(`/api/yms/lots/${encodeURIComponent(selectedLot)}/wafers`, { signal: controller.signal })
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
       .then((d) => {
         const list = d.wafers || [];
         setWafers(list);
@@ -311,17 +318,21 @@ export default function App() {
         }
       })
       .catch(() => {});
+    return () => controller.abort();
   }, [selectedLot]);
 
   useEffect(() => {
     if (!selectedWaferId) return;
     const controller = new AbortController();
-    fetch(`/api/yms/wafers/${selectedWaferId}`, { signal: controller.signal })
-      .then((r) => r.json())
+    fetch(`/api/yms/wafers/${encodeURIComponent(selectedWaferId)}`, { signal: controller.signal })
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
       .then((d) => setWaferDetail(d))
       .catch(() => {});
     return () => controller.abort();
-  }, [selectedWaferId]);
+  }, [selectedWaferId, waferReloadTick]);
 
   const resetAnalysis = () => {
     setStageMsg("");
@@ -378,9 +389,10 @@ export default function App() {
       let buffer = "";
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done || abortRef.current !== controller) break;
         buffer += decoder.decode(value, { stream: true });
         buffer = parseSseBuffer(buffer, (eventName, data) => {
+          if (abortRef.current !== controller) return;
           if (eventName === "stage") setStageMsg(data.message || "");
           else if (eventName === "classify") setClassifyData(data);
           else if (eventName === "vlm_review") setVlmData(data);
@@ -397,17 +409,43 @@ export default function App() {
         });
       }
     } catch (e) {
+      if (abortRef.current !== controller) return;
       if (e.name === "AbortError") setErrorMsg("分析请求超时或已中止。");
       else setErrorMsg(String(e.message || e));
     } finally {
       clearTimeout(timeoutId);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setRunning(false);
+      }
+    }
+  };
+
+  const handleLotChange = (nextLot) => {
+    if (abortRef.current) {
+      abortRef.current.abort();
       abortRef.current = null;
       setRunning(false);
     }
+    resetAnalysis();
+    setSelectedLot(nextLot);
+  };
+
+  const handleWaferChange = (nextWaferId) => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+      setRunning(false);
+    }
+    resetAnalysis();
+    setSelectedWaferId(nextWaferId);
   };
 
   const handleAnalyzeSelected = () => {
     if (!selectedWaferId) return;
+    if (waferDetail?.lot_id === "CUSTOM_UPLOAD") {
+      setWaferReloadTick((t) => t + 1);
+    }
     runStreamAnalysis({ wafer_id: selectedWaferId, force_deep: forceDeep });
   };
 
@@ -415,6 +453,9 @@ export default function App() {
     if (running) return;
     setActiveView("yms");
     pendingWaferRef.current = demo.waferId;
+    if (selectedWaferId === demo.waferId && waferDetail?.lot_id === "CUSTOM_UPLOAD") {
+      setWaferReloadTick((t) => t + 1);
+    }
     setSelectedLot(demo.lotId);
     setSelectedWaferId(demo.waferId);
     setForceDeep(false);
@@ -424,31 +465,53 @@ export default function App() {
   const handleCsvUpload = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      resetAnalysis();
+      setErrorMsg("CSV 文件大小超过 2MB 限制，请精简后重试。");
+      e.target.value = "";
+      return;
+    }
+    const uploadedWaferId = file.name.replace(/\.csv$/i, "") || "CUSTOM-WAFER";
     const reader = new FileReader();
     reader.onload = () => {
       const csvText = String(reader.result || "");
+      const parsed = parseWaferCsvLocal(csvText);
       runStreamAnalysis({
         csv_text: csvText,
-        wafer_id: file.name.replace(/\.csv$/i, ""),
+        wafer_id: uploadedWaferId,
         lot_id: "CUSTOM_UPLOAD",
         force_deep: forceDeep,
       });
+      if (parsed) {
+        setWaferDetail({
+          wafer_id: uploadedWaferId,
+          lot_id: "CUSTOM_UPLOAD",
+          product_code: "CSV 上传",
+          yield_pct: parsed.yieldPct,
+          wafer_map: parsed.waferMap,
+        });
+      }
     };
     reader.readAsText(file);
     e.target.value = "";
   };
 
   const handleYmsFollowup = async () => {
-    if (!doneData?.analysis_id || !ymsFollowupInput.trim()) return;
+    const q = ymsFollowupInput.trim();
+    if (ymsFollowupBusy || !doneData?.analysis_id || !q) return;
     setYmsFollowupBusy(true);
     try {
       const r = await fetch(`/api/yms/analyses/${doneData.analysis_id}/followup`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question: ymsFollowupInput.trim() }),
+        body: JSON.stringify({ question: q }),
       });
-      const d = await r.json();
-      setYmsFollowups((prev) => [...prev, { q: ymsFollowupInput.trim(), a: d.answer || "" }]);
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        const msg = typeof d?.detail === "string" ? d.detail : d?.detail?.message || d?.error || `HTTP ${r.status}`;
+        throw new Error(msg);
+      }
+      setYmsFollowups((prev) => [...prev, { q, a: d.answer || "暂无回复内容。" }]);
       setYmsFollowupInput("");
     } catch (e) {
       setErrorMsg(`追问失败: ${e.message}`);
@@ -486,19 +549,30 @@ export default function App() {
   };
 
   const handleReview = async (decision) => {
-    if (!doneData?.analysis_id) return;
-    const resp = await fetch(`/api/yms/analyses/${doneData.analysis_id}/review`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        decision,
-        rejection_reason: decision === "rejected" ? rejectReason : null,
-      }),
-    });
-    if (resp.ok) {
+    if (reviewBusy || !doneData?.analysis_id) return;
+    setReviewBusy(true);
+    try {
+      const resp = await fetch(`/api/yms/analyses/${doneData.analysis_id}/review`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          decision,
+          rejection_reason: decision === "rejected" ? rejectReason : null,
+        }),
+      });
+      const body = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        const msg = typeof body?.detail === "string" ? body.detail : body?.detail?.message || `HTTP ${resp.status}`;
+        setErrorMsg(`人工复核提交失败: ${msg}`);
+        return;
+      }
       setReviewStatus(decision);
       setShowRejectBox(false);
       refreshCases();
+    } catch (e) {
+      setErrorMsg(`人工复核提交失败: ${e.message}`);
+    } finally {
+      setReviewBusy(false);
     }
   };
 
@@ -709,7 +783,7 @@ export default function App() {
                 id="yms-lot-select"
                 name="yms-lot-select"
                 value={selectedLot}
-                onChange={(e) => setSelectedLot(e.target.value)}
+                onChange={(e) => handleLotChange(e.target.value)}
                 className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100"
               >
                 {lots.map((l) => (
@@ -728,7 +802,7 @@ export default function App() {
                 id="yms-wafer-select"
                 name="yms-wafer-select"
                 value={selectedWaferId}
-                onChange={(e) => setSelectedWaferId(e.target.value)}
+                onChange={(e) => handleWaferChange(e.target.value)}
                 className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100"
               >
                 {wafers.map((w) => (
@@ -1070,16 +1144,22 @@ export default function App() {
                           name="yms-followup-input"
                           value={ymsFollowupInput}
                           onChange={(e) => setYmsFollowupInput(e.target.value)}
-                          onKeyDown={(e) => e.key === "Enter" && handleYmsFollowup()}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && !e.nativeEvent.isComposing && !ymsFollowupBusy) {
+                              e.preventDefault();
+                              handleYmsFollowup();
+                            }
+                          }}
                           placeholder="例如：更换聚焦环前能否先临时调整边缘工艺参数过渡？"
                           className="flex-1 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs"
                         />
                         <button
+                          type="button"
                           onClick={handleYmsFollowup}
                           disabled={ymsFollowupBusy}
-                          className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-medium"
+                          className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-white text-xs font-medium"
                         >
-                          追问
+                          {ymsFollowupBusy ? "追问中..." : "追问"}
                         </button>
                       </div>
                     </div>
@@ -1113,17 +1193,19 @@ export default function App() {
                       </div>
                       <div className="flex items-center gap-2">
                         <button
+                          type="button"
                           onClick={() => handleReview("confirmed")}
-                          disabled={reviewStatus === "confirmed"}
+                          disabled={reviewBusy || reviewStatus === "confirmed"}
                           className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1"
                         >
                           <CheckCircle2 className="w-3.5 h-3.5" />
-                          确认归因并沉淀案例
+                          {reviewBusy ? "提交中..." : "确认归因并沉淀案例"}
                         </button>
                         <button
+                          type="button"
                           onClick={() => setShowRejectBox((v) => !v)}
-                          disabled={reviewStatus === "rejected"}
-                          className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-800 hover:bg-red-50 dark:hover:bg-red-900/60 border border-slate-300 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1"
+                          disabled={reviewBusy || reviewStatus === "rejected"}
+                          className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-800 hover:bg-red-50 dark:hover:bg-red-900/60 disabled:opacity-50 border border-slate-300 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1"
                         >
                           <XCircle className="w-3.5 h-3.5" />
                           驳回
@@ -1144,8 +1226,10 @@ export default function App() {
                             <option value="工艺建议不准确">工艺建议不准确</option>
                           </select>
                           <button
+                            type="button"
+                            disabled={reviewBusy}
                             onClick={() => handleReview("rejected")}
-                            className="px-3 py-1 rounded bg-red-600 hover:bg-red-500 text-white text-xs font-semibold"
+                            className="px-3 py-1 rounded bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white text-xs font-semibold"
                           >
                             提交驳回标注
                           </button>

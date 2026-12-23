@@ -291,16 +291,26 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
 
   useEffect(() => {
     if (!selectedWafer) return;
+    const controller = new AbortController();
     setExtraChannel(null);
     setSelectedChannelVar("");
     setAnalysisResult(null);
     setToolTrace([]);
     setFollowups([]);
     setReviewMsg("");
-    fetch(`/fdc-proxy/api/wafers/${selectedWafer}`)
-      .then((r) => r.json())
+    fetch(`/fdc-proxy/api/wafers/${encodeURIComponent(selectedWafer)}`, { signal: controller.signal })
+      .then(async (r) => {
+        const body = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          throw new Error(typeof body?.detail === "string" ? body.detail : `HTTP ${r.status}`);
+        }
+        return body;
+      })
       .then(setDetail)
-      .catch((e) => setErr(`加载晶圆失败: ${e.message}`));
+      .catch((e) => {
+        if (e.name !== "AbortError") setErr(`加载晶圆失败: ${e.message}`);
+      });
+    return () => controller.abort();
   }, [selectedWafer]);
 
   const inspectChannel = (varName) => {
@@ -352,11 +362,12 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
       let buf = "";
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done || abortRef.current !== controller) break;
         buf += decoder.decode(value, { stream: true });
         const parts = buf.split("\n\n");
         buf = parts.pop() || "";
         for (const p of parts) {
+          if (abortRef.current !== controller) break;
           const line = p.split("\n").find((l) => l.startsWith("data:"));
           if (!line) continue;
           try {
@@ -382,6 +393,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
         }
       }
     } catch (e) {
+      if (abortRef.current !== controller) return;
       if (e.name === "AbortError") {
         setErr("FDC SSE 请求超时（>38s）或已取消，请稍后重试。");
       } else {
@@ -390,8 +402,10 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
       setStageMsg("");
     } finally {
       clearTimeout(timeoutId);
-      abortRef.current = null;
-      setStreaming(false);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setStreaming(false);
+      }
     }
   };
 
@@ -479,11 +493,12 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
         let buf = "";
         while (true) {
           const { done, value } = await streamReader.read();
-          if (done) break;
+          if (done || abortRef.current !== controller) break;
           buf += decoder.decode(value, { stream: true });
           const parts = buf.split("\n\n");
           buf = parts.pop() || "";
           for (const p of parts) {
+            if (abortRef.current !== controller) break;
             const line = p.split("\n").find((l) => l.startsWith("data:"));
             if (!line) continue;
             try {
@@ -527,13 +542,16 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
           }
         }
       } catch (ex) {
+        if (abortRef.current !== controller) return;
         if (ex.name === "AbortError") setErr("上传分析超时或已中止。");
         else setErr(`CSV 上传分析失败: ${ex.message}`);
         setStageMsg("");
       } finally {
         clearTimeout(timeoutId);
-        abortRef.current = null;
-        setStreaming(false);
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+          setStreaming(false);
+        }
       }
     };
     reader.readAsText(file);
@@ -542,16 +560,25 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
 
   const handleFollowup = async () => {
     const aid = analysisResult?.id || analysisResult?.analysis_id;
-    if (!aid || !followupInput.trim()) return;
+    const q = followupInput.trim();
+    if (followupBusy || !aid || !q) return;
     setFollowupBusy(true);
     try {
       const resp = await fetch(`/fdc-proxy/api/analyses/${aid}/followup`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question: followupInput.trim() }),
+        body: JSON.stringify({ question: q }),
       });
-      const data = await resp.json();
-      setFollowups((prev) => [...prev, { q: followupInput.trim(), a: data.answer || data.reply || JSON.stringify(data) }]);
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        const msg = typeof data?.detail === "string" ? data.detail : data?.detail?.message || data?.error || `HTTP ${resp.status}`;
+        throw new Error(msg);
+      }
+      const answer = data.answer || data.reply;
+      if (!answer) {
+        throw new Error("FDC 服务未返回有效追问内容");
+      }
+      setFollowups((prev) => [...prev, { q, a: answer }]);
       setFollowupInput("");
     } catch (e) {
       setErr(`追问失败: ${e.message}`);
@@ -1526,16 +1553,22 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                           name="fdc-followup-input"
                           value={followupInput}
                           onChange={(e) => setFollowupInput(e.target.value)}
-                          onKeyDown={(e) => e.key === "Enter" && handleFollowup()}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && !e.nativeEvent.isComposing && !followupBusy) {
+                              e.preventDefault();
+                              handleFollowup();
+                            }
+                          }}
                           placeholder="例如：更换部件后需要跑几片控片？"
                           className="flex-1 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs"
                         />
                         <button
+                          type="button"
                           onClick={handleFollowup}
                           disabled={followupBusy}
-                          className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-medium"
+                          className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-white text-xs font-medium"
                         >
-                          追问
+                          {followupBusy ? "追问中..." : "追问"}
                         </button>
                       </div>
                     </div>
