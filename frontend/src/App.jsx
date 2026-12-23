@@ -457,6 +457,34 @@ export default function App() {
     }
   };
 
+  const handleOpenAnalysisInWorkbench = async (analysisId) => {
+    if (!analysisId) return;
+    try {
+      const resp = await fetch(`/api/yms/analyses/${encodeURIComponent(analysisId)}`);
+      if (!resp.ok) return;
+      const rec = await resp.json();
+      resetAnalysis();
+      if (rec.lot_id && lots.some((l) => l.lot_id === rec.lot_id)) {
+        pendingWaferRef.current = rec.wafer_id;
+        setSelectedLot(rec.lot_id);
+      }
+      if (rec.wafer_id) setSelectedWaferId(rec.wafer_id);
+      setDoneData({
+        analysis_id: rec.analysis_id,
+        wafer_id: rec.wafer_id,
+        lot_id: rec.lot_id,
+        vision_route: rec.vision_route,
+        status: rec.status,
+        report: rec.report,
+        usage: rec.usage,
+      });
+      setReviewStatus(rec.status || "pending_review");
+      setYmsSubTab("diagnose");
+    } catch {
+      // ignore
+    }
+  };
+
   const handleReview = async (decision) => {
     if (!doneData?.analysis_id) return;
     const resp = await fetch(`/api/yms/analyses/${doneData.analysis_id}/review`, {
@@ -662,7 +690,12 @@ export default function App() {
           </div>
 
           {ymsSubTab === "kb_cases" && (
-            <YmsCaseKnowledgeView casesData={casesData} onRefreshCases={refreshCases} />
+            <YmsCaseKnowledgeView
+              casesData={casesData}
+              onRefreshCases={refreshCases}
+              active={activeView === "yms" && ymsSubTab === "kb_cases"}
+              onOpenAnalysisInWorkbench={handleOpenAnalysisInWorkbench}
+            />
           )}
 
           {ymsSubTab === "diagnose" && (

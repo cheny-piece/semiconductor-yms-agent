@@ -202,19 +202,136 @@ class YmsSqliteStore:
             rec["usage"] = json.loads(rec.pop("usage_json"))
             return rec
 
-    def list_recent_analyses(self, limit: int = 20) -> list[dict[str, Any]]:
+    def list_recent_analyses(self, limit: int = 20, status: str | None = None) -> list[dict[str, Any]]:
+        allowed_statuses = {"pending_review", "confirmed", "rejected", "fast_pass"}
+        with self._connect() as conn:
+            base_sql = """
+                SELECT a.analysis_id, a.wafer_id, a.lot_id, a.vision_route, a.final_pattern,
+                       a.yield_pct, a.status, a.rejection_reason, a.reviewer_note,
+                       a.report_json, a.created_at,
+                       (
+                           SELECT vc.case_id FROM verified_cases vc
+                           WHERE vc.analysis_id = a.analysis_id
+                           ORDER BY CASE WHEN vc.status = 'active' THEN 0 ELSE 1 END, vc.created_at DESC
+                           LIMIT 1
+                       ) AS linked_case_id
+                FROM analyses a
+            """
+            if status in allowed_statuses:
+                rows = conn.execute(
+                    base_sql + " WHERE a.status = ? ORDER BY a.created_at DESC LIMIT ?",
+                    (status, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    base_sql + " ORDER BY a.created_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+
+            results: list[dict[str, Any]] = []
+            for r in rows:
+                item = dict(r)
+                raw_report = item.pop("report_json", None)
+                rep: dict[str, Any] = {}
+                if raw_report:
+                    try:
+                        rep = json.loads(raw_report)
+                    except Exception:
+                        rep = {}
+                hyps = rep.get("root_cause_hypotheses") or []
+                top_h = hyps[0] if isinstance(hyps, list) and hyps else {}
+                eight_d = rep.get("eight_d_draft") or {}
+                d5 = eight_d.get("d5_corrective_actions") or []
+                item["executive_summary"] = str(rep.get("executive_summary") or "")
+                item["root_step"] = str(top_h.get("step_id") or "")
+                item["root_tool"] = str(top_h.get("tool_id") or "")
+                item["root_chamber"] = str(top_h.get("chamber_id") or "")
+                item["d5_actions"] = d5 if isinstance(d5, list) else [str(d5)]
+                item["cited_evidence_ids"] = rep.get("cited_evidence_ids") or []
+                results.append(item)
+            return results
+
+    def get_audit_summary(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            status_rows = conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM analyses GROUP BY status"
+            ).fetchall()
+            counts = {str(r["status"]): int(r["cnt"]) for r in status_rows}
+            total = sum(counts.values())
+            pending = counts.get("pending_review", 0)
+            confirmed = counts.get("confirmed", 0)
+            rejected = counts.get("rejected", 0)
+            fast_pass = counts.get("fast_pass", 0)
+            reviewed = confirmed + rejected
+            acceptance_rate = round((confirmed / reviewed) * 100.0, 1) if reviewed > 0 else None
+            fast_pass_rate = round((fast_pass / total) * 100.0, 1) if total > 0 else 0.0
+
+            reason_rows = conn.execute(
+                """
+                SELECT COALESCE(NULLIF(TRIM(rejection_reason), ''), '未填写原因') AS reason,
+                       COUNT(*) AS cnt
+                FROM analyses
+                WHERE status = 'rejected'
+                GROUP BY reason
+                ORDER BY cnt DESC, reason ASC
+                """
+            ).fetchall()
+            breakdown = [{"reason": str(r["reason"]), "count": int(r["cnt"])} for r in reason_rows]
+
+        return {
+            "total_analyses": total,
+            "pending_count": pending,
+            "confirmed_count": confirmed,
+            "rejected_count": rejected,
+            "fast_pass_count": fast_pass,
+            "reviewed_count": reviewed,
+            "acceptance_rate_pct": acceptance_rate,
+            "fast_pass_rate_pct": fast_pass_rate,
+            "rejection_breakdown": breakdown,
+        }
+
+    def list_rejected_bad_cases(self, limit: int = 200) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT analysis_id, wafer_id, lot_id, vision_route, final_pattern,
-                       yield_pct, status, created_at
+                       yield_pct, rejection_reason, reviewer_note, report_json, created_at, updated_at
                 FROM analyses
-                ORDER BY created_at DESC
+                WHERE status = 'rejected'
+                ORDER BY updated_at DESC
                 LIMIT ?
                 """,
                 (limit,),
             ).fetchall()
-            return [dict(r) for r in rows]
+
+        bad_cases: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            raw_report = item.pop("report_json", None)
+            rep: dict[str, Any] = {}
+            if raw_report:
+                try:
+                    rep = json.loads(raw_report)
+                except Exception:
+                    rep = {}
+            bad_cases.append(
+                {
+                    "analysis_id": item["analysis_id"],
+                    "wafer_id": item["wafer_id"],
+                    "lot_id": item["lot_id"],
+                    "vision_route": item["vision_route"],
+                    "predicted_pattern": item["final_pattern"],
+                    "yield_pct": item["yield_pct"],
+                    "rejection_reason": item["rejection_reason"] or "未填写原因",
+                    "reviewer_note": item["reviewer_note"] or "",
+                    "executive_summary": rep.get("executive_summary", ""),
+                    "root_cause_hypotheses": rep.get("root_cause_hypotheses", []),
+                    "cited_evidence_ids": rep.get("cited_evidence_ids", []),
+                    "created_at": item["created_at"],
+                    "reviewed_at": item["updated_at"],
+                }
+            )
+        return bad_cases
 
     def submit_review(
         self,

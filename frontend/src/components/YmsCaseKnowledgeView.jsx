@@ -1,23 +1,67 @@
 import React, { useEffect, useState } from "react";
 import {
   ArchiveRestore,
+  ArrowUpRight,
   Ban,
   BookOpen,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
+  Download,
+  Link2,
   RefreshCw,
   Search,
   Settings,
   ShieldAlert,
+  XCircle,
 } from "lucide-react";
 
 const KB_QUICK_TAGS = ["Edge-Ring", "Scratch", "Center", "Donut", "聚焦环"];
 
-export default function YmsCaseKnowledgeView({ casesData, onRefreshCases }) {
+const REJECT_REASONS = ["视觉误判", "共性归因偏差", "SQL下钻逻辑偏差", "工艺建议不准确"];
+
+const AUDIT_STATUS_META = {
+  pending_review: {
+    label: "待复核",
+    cls: "bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300",
+  },
+  confirmed: {
+    label: "已确认",
+    cls: "bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300",
+  },
+  rejected: {
+    label: "已驳回",
+    cls: "bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-300",
+  },
+  fast_pass: {
+    label: "0-Token 已放行",
+    cls: "bg-sky-100 text-sky-800 dark:bg-sky-500/20 dark:text-sky-300",
+  },
+};
+
+function formatLocalTime(isoStr) {
+  if (!isoStr) return "";
+  const raw = String(isoStr).trim();
+  const normalized = /[zZ]|[+-]\d{2}:?\d{2}$/.test(raw) ? raw : `${raw}Z`;
+  const d = new Date(normalized);
+  if (Number.isNaN(d.getTime())) {
+    return raw.slice(5, 16).replace("T", " ");
+  }
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export default function YmsCaseKnowledgeView({
+  casesData,
+  onRefreshCases,
+  active = true,
+  onOpenAnalysisInWorkbench,
+}) {
   const [caseTab, setCaseTab] = useState("active");
   const [caseFilter, setCaseFilter] = useState("");
   const [expandedId, setExpandedId] = useState(null);
+  const [highlightCaseId, setHighlightCaseId] = useState(null);
   const [revokeTarget, setRevokeTarget] = useState(null);
   const [revokeReason, setRevokeReason] = useState("误操作沉淀或工艺已变更");
   const [actionBusy, setActionBusy] = useState(false);
@@ -29,6 +73,15 @@ export default function YmsCaseKnowledgeView({ casesData, onRefreshCases }) {
   const [kbSearched, setKbSearched] = useState(false);
 
   const [recentAnalyses, setRecentAnalyses] = useState([]);
+  const [auditSummary, setAuditSummary] = useState(null);
+  const [auditFilter, setAuditFilter] = useState("all");
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [expandedAnalysisId, setExpandedAnalysisId] = useState(null);
+  const [highlightAnalysisId, setHighlightAnalysisId] = useState(null);
+  const [rejectTargetId, setRejectTargetId] = useState(null);
+  const [rejectReason, setRejectReason] = useState(REJECT_REASONS[0]);
+  const [auditBusyId, setAuditBusyId] = useState(null);
+  const [auditActionMsg, setAuditActionMsg] = useState({ text: "", isError: false });
 
   const loadKb = async (q = "") => {
     setKbLoading(true);
@@ -44,21 +97,30 @@ export default function YmsCaseKnowledgeView({ casesData, onRefreshCases }) {
     }
   };
 
-  const loadRecentAnalyses = async () => {
+  const loadRecentAnalyses = async (statusOverride) => {
+    const st = statusOverride ?? auditFilter;
+    setAuditLoading(true);
     try {
-      const r = await fetch("/api/yms/analyses?limit=8");
+      const params = new URLSearchParams({ limit: "20" });
+      if (st && st !== "all") params.set("status", st);
+      const r = await fetch(`/api/yms/analyses?${params.toString()}`);
       if (r.ok) {
         const d = await r.json();
         setRecentAnalyses(d.analyses || []);
+        if (d.summary) setAuditSummary(d.summary);
       }
     } catch {
       // ignore
+    } finally {
+      setAuditLoading(false);
     }
   };
 
   useEffect(() => {
-    loadRecentAnalyses();
-  }, []);
+    if (active) {
+      loadRecentAnalyses(auditFilter);
+    }
+  }, [active, auditFilter]);
 
   const allCases = casesData?.cases || [];
   const activeCases = allCases.filter((c) => (c.status || "active") === "active");
@@ -94,6 +156,8 @@ export default function YmsCaseKnowledgeView({ casesData, onRefreshCases }) {
       } else {
         setActionMsg({ text: `作废失败：HTTP ${r.status}`, isError: true });
       }
+    } catch (e) {
+      setActionMsg({ text: `作废请求异常：${e.message}`, isError: true });
     } finally {
       setActionBusy(false);
     }
@@ -114,14 +178,89 @@ export default function YmsCaseKnowledgeView({ casesData, onRefreshCases }) {
       } else {
         setActionMsg({ text: `恢复失败：HTTP ${r.status}`, isError: true });
       }
+    } catch (e) {
+      setActionMsg({ text: `恢复请求异常：${e.message}`, isError: true });
     } finally {
       setActionBusy(false);
     }
   };
 
+  const handleInlineReview = async (analysisId, decision) => {
+    setAuditBusyId(analysisId);
+    setAuditActionMsg({ text: "", isError: false });
+    try {
+      const r = await fetch(`/api/yms/analyses/${encodeURIComponent(analysisId)}/review`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          decision,
+          rejection_reason: decision === "rejected" ? rejectReason : null,
+        }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) {
+        if (decision === "confirmed") {
+          setAuditActionMsg({
+            text: d.merged
+              ? `已确认复核，自动去重合并至左侧生效案例 ${d.case_id}（命中次数 +1）。`
+              : `已确认复核并沉淀为新案例 ${d.case_id}，已即时进入左侧 Case Memory 召回库。`,
+            isError: false,
+          });
+          if (d.case_id) {
+            setCaseTab("active");
+            setCaseFilter("");
+            setExpandedId(d.case_id);
+            setHighlightCaseId(d.case_id);
+          }
+        } else {
+          setAuditActionMsg({
+            text: `已驳回 ${analysisId}（原因：${rejectReason}），已计入 Bad Case 标注集可供导出优化。`,
+            isError: false,
+          });
+        }
+        setRejectTargetId(null);
+        await Promise.all([loadRecentAnalyses(auditFilter), onRefreshCases()]);
+        if (kbSearched) await loadKb(kbQuery);
+      } else {
+        setAuditActionMsg({
+          text: `复核提交失败：${d.detail || `HTTP ${r.status}`}`,
+          isError: true,
+        });
+      }
+    } catch (e) {
+      setAuditActionMsg({ text: `复核请求异常：${e.message}`, isError: true });
+    } finally {
+      setAuditBusyId(null);
+    }
+  };
+
+  const locateCase = (caseId) => {
+    if (!caseId) return;
+    const isRevoked = revokedCases.some((c) => c.case_id === caseId);
+    setCaseTab(isRevoked ? "revoked" : "active");
+    setCaseFilter("");
+    setExpandedId(caseId);
+    setHighlightCaseId(caseId);
+  };
+
+  const locateAnalysis = (analysisId) => {
+    if (!analysisId) return;
+    if (auditFilter !== "all") setAuditFilter("all");
+    setExpandedAnalysisId(analysisId);
+    setHighlightAnalysisId(analysisId);
+  };
+
+  const filterTabs = [
+    { id: "all", label: "全部", count: auditSummary?.total_analyses },
+    { id: "pending_review", label: "待复核", count: auditSummary?.pending_count },
+    { id: "confirmed", label: "已确认", count: auditSummary?.confirmed_count },
+    { id: "rejected", label: "已驳回", count: auditSummary?.rejected_count },
+    { id: "fast_pass", label: "已放行", count: auditSummary?.fast_pass_count },
+  ];
+
   return (
     <div className="p-5 max-w-[1500px] w-full mx-auto grid grid-cols-1 lg:grid-cols-12 gap-5">
-      {/* Left 7 cols: Knowledge Search (top) + Case Memory Governance (bottom) — identical to FDC */}
+      {/* Left 7 cols: Knowledge Search (top) + Case Memory Governance (bottom) */}
       <section className="lg:col-span-7 space-y-4">
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 shadow-sm space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -159,7 +298,7 @@ export default function YmsCaseKnowledgeView({ casesData, onRefreshCases }) {
               disabled={kbLoading}
               className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold disabled:opacity-50"
             >
-              检索
+              {kbLoading ? "检索中..." : "检索"}
             </button>
           </div>
           {kbSearched && !kbLoading && kbHits.length === 0 && (
@@ -223,11 +362,11 @@ export default function YmsCaseKnowledgeView({ casesData, onRefreshCases }) {
               <button
                 onClick={() => {
                   onRefreshCases();
-                  loadRecentAnalyses();
+                  loadRecentAnalyses(auditFilter);
                 }}
                 className="px-2 py-0.5 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 flex items-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-800"
               >
-                <RefreshCw className="w-3 h-3" />
+                <RefreshCw className={`w-3 h-3 ${auditLoading ? "animate-spin" : ""}`} />
                 刷新
               </button>
             </div>
@@ -259,7 +398,7 @@ export default function YmsCaseKnowledgeView({ casesData, onRefreshCases }) {
               {caseFilter.trim()
                 ? `没有匹配「${caseFilter.trim()}」的案例，请清空筛选词查看全部。`
                 : caseTab === "active"
-                ? "暂无生效中的沉淀案例，可在「良率归因工作台」确认归因后自动沉淀（同机台同缺陷自动去重合并）。"
+                ? "暂无生效中的沉淀案例，可在右侧「待复核队列」或工作台确认归因后自动沉淀（同机台同缺陷自动去重合并）。"
                 : "暂无已作废案例。"}
             </div>
           ) : (
@@ -267,11 +406,14 @@ export default function YmsCaseKnowledgeView({ casesData, onRefreshCases }) {
               {visibleCases.map((c) => {
                 const isExpanded = expandedId === c.case_id;
                 const isRevoked = c.status === "revoked";
+                const isHighlighted = highlightCaseId === c.case_id;
                 return (
                   <div
                     key={c.case_id}
                     className={`p-3 rounded-lg border text-xs transition ${
-                      isRevoked
+                      isHighlighted
+                        ? "ring-2 ring-indigo-500/50 border-indigo-400 dark:border-indigo-500 bg-indigo-50/40 dark:bg-indigo-950/20"
+                        : isRevoked
                         ? "bg-slate-100/70 dark:bg-slate-950/60 border-slate-300 dark:border-slate-800 opacity-85"
                         : "bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800"
                     }`}
@@ -333,18 +475,29 @@ export default function YmsCaseKnowledgeView({ casesData, onRefreshCases }) {
                     {isRevoked && c.revoked_reason && (
                       <div className="mt-1.5 text-[11px] text-red-700 dark:text-red-300 flex items-center gap-1">
                         <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
-                        作废原因：{c.revoked_reason}（{String(c.revoked_at || "").slice(0, 16).replace("T", " ")}）
+                        作废原因：{c.revoked_reason}（{formatLocalTime(c.revoked_at)}）
                       </div>
                     )}
 
                     {isExpanded && (
-                      <div className="mt-2 pt-2 border-t border-slate-200 dark:border-slate-800 space-y-1 text-[11px] text-slate-600 dark:text-slate-400">
+                      <div className="mt-2 pt-2 border-t border-slate-200 dark:border-slate-800 space-y-1.5 text-[11px] text-slate-600 dark:text-slate-400">
                         <div>
                           <span className="font-semibold text-slate-700 dark:text-slate-200">D5 纠正措施：</span>
                           {c.corrective_action}
                         </div>
-                        <div className="font-mono text-[10px] text-slate-400">
-                          来源分析 ID: {c.analysis_id} · 沉淀时间: {String(c.created_at || "").slice(0, 19).replace("T", " ")}
+                        <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-slate-400">
+                          <span>
+                            来源分析 ID: {c.analysis_id} · 沉淀时间: {formatLocalTime(c.created_at)}
+                          </span>
+                          {c.analysis_id && (
+                            <button
+                              onClick={() => locateAnalysis(c.analysis_id)}
+                              className="font-sans text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-0.5"
+                            >
+                              <Link2 className="w-3 h-3" />
+                              定位审计记录
+                            </button>
+                          )}
                         </div>
                       </div>
                     )}
@@ -352,6 +505,9 @@ export default function YmsCaseKnowledgeView({ casesData, onRefreshCases }) {
                     {revokeTarget === c.case_id && !isRevoked && (
                       <div className="mt-2.5 pt-2.5 border-t border-red-200 dark:border-red-900/50 flex flex-wrap items-center gap-2">
                         <input
+                          id={`yms-revoke-reason-${c.case_id}`}
+                          name={`yms-revoke-reason-${c.case_id}`}
+                          aria-label="作废原因"
                           value={revokeReason}
                           onChange={(e) => setRevokeReason(e.target.value)}
                           placeholder="输入作废原因（保留审计留痕）"
@@ -380,7 +536,7 @@ export default function YmsCaseKnowledgeView({ casesData, onRefreshCases }) {
         </div>
       </section>
 
-      {/* Right 5 cols: Routing Thresholds (top) + Audit Records (bottom) — identical to FDC */}
+      {/* Right 5 cols: Routing Thresholds (top) + HITL Review Inbox & Audit Flywheel (bottom) */}
       <section className="lg:col-span-5 space-y-4">
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 shadow-sm space-y-3">
           <h3 className="text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
@@ -406,40 +562,301 @@ export default function YmsCaseKnowledgeView({ casesData, onRefreshCases }) {
           </p>
         </div>
 
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 shadow-sm space-y-2.5">
-          <h3 className="text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
-            <Clock className="w-4 h-4 text-sky-500" />
-            最近归因审计记录（{recentAnalyses.length} 条）
-          </h3>
-          {recentAnalyses.length === 0 ? (
-            <p className="text-xs text-slate-500">暂无历史归因记录。</p>
-          ) : (
-            <div className="space-y-1.5 text-xs">
-              {recentAnalyses.map((a) => (
-                <div
-                  key={a.analysis_id}
-                  className="p-2 rounded bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2"
-                >
-                  <div className="truncate">
-                    <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">{a.wafer_id}</span>
-                    <span className="ml-1.5 text-slate-500">{a.final_pattern}</span>
-                    <span className="ml-2 font-mono text-[10px] text-slate-400">
-                      {String(a.created_at || "").slice(5, 16).replace("T", " ")}
-                    </span>
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 shadow-sm space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+              <Clock className="w-4 h-4 text-sky-500" />
+              HITL 归因复核队列与质量闭环
+            </h3>
+            {(auditSummary?.rejected_count || 0) > 0 ? (
+              <a
+                href="/api/yms/analyses/bad-cases.jsonl"
+                target="_blank"
+                rel="noreferrer"
+                className="px-2 py-0.5 rounded-lg border border-red-300 dark:border-red-500/40 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 text-[11px] font-medium flex items-center gap-1 hover:bg-red-100 dark:hover:bg-red-900/40"
+                title="导出全部人工驳回的 Bad Case JSONL，用于模型与 Prompt 迭代"
+              >
+                <Download className="w-3 h-3" />
+                导出 Bad Case ({auditSummary.rejected_count})
+              </a>
+            ) : (
+              <span
+                className="px-2 py-0.5 rounded-lg border border-slate-200 dark:border-slate-800 text-[11px] text-slate-400 flex items-center gap-1"
+                title="驳回误判样本后可在此一键导出 JSONL 标注集"
+              >
+                <Download className="w-3 h-3" />
+                Bad Case (0)
+              </span>
+            )}
+          </div>
+
+          {auditSummary && (
+            <div className="space-y-2">
+              <div className="grid grid-cols-4 gap-1.5 text-center">
+                <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[10px] text-slate-500">累计归因</div>
+                  <div className="text-sm font-bold text-slate-800 dark:text-slate-100 font-mono">
+                    {auditSummary.total_analyses}
                   </div>
-                  <span
-                    className={`px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0 ${
-                      a.status === "confirmed"
-                        ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300"
-                        : a.status === "rejected"
-                        ? "bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-300"
-                        : "bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                </div>
+                <div className="p-2 rounded-lg bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-500/30">
+                  <div className="text-[10px] text-amber-700 dark:text-amber-300">待复核</div>
+                  <div className="text-sm font-bold text-amber-700 dark:text-amber-300 font-mono">
+                    {auditSummary.pending_count}
+                  </div>
+                </div>
+                <div className="p-2 rounded-lg bg-emerald-50/70 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-500/30">
+                  <div className="text-[10px] text-emerald-700 dark:text-emerald-300">采纳率</div>
+                  <div className="text-sm font-bold text-emerald-700 dark:text-emerald-300 font-mono">
+                    {auditSummary.acceptance_rate_pct != null ? `${auditSummary.acceptance_rate_pct}%` : "--"}
+                  </div>
+                </div>
+                <div className="p-2 rounded-lg bg-sky-50/70 dark:bg-sky-950/20 border border-sky-200 dark:border-sky-500/30">
+                  <div className="text-[10px] text-sky-700 dark:text-sky-300">0-Token放行</div>
+                  <div className="text-sm font-bold text-sky-700 dark:text-sky-300 font-mono">
+                    {auditSummary.fast_pass_rate_pct}%
+                  </div>
+                </div>
+              </div>
+
+              {(auditSummary.rejection_breakdown || []).length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] bg-red-50/60 dark:bg-red-950/20 border border-red-200 dark:border-red-500/30 rounded-lg px-2.5 py-1.5">
+                  <span className="text-red-700 dark:text-red-300 font-semibold">驳回分布：</span>
+                  {auditSummary.rejection_breakdown.map((item) => (
+                    <span
+                      key={item.reason}
+                      className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-300 font-mono text-[10px]"
+                    >
+                      {item.reason} ×{item.count}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-1">
+            {filterTabs.map((tab) => (
+              <button
+                key={tab.id}
+                onClick={() => setAuditFilter(tab.id)}
+                className={`px-2 py-0.5 rounded-lg text-[11px] font-medium transition ${
+                  auditFilter === tab.id
+                    ? "bg-indigo-600 text-white"
+                    : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700"
+                }`}
+              >
+                {tab.label}
+                {tab.count != null ? ` (${tab.count})` : ""}
+              </button>
+            ))}
+          </div>
+
+          {auditActionMsg.text && (
+            <div
+              className={`p-2.5 rounded-lg border text-xs ${
+                auditActionMsg.isError
+                  ? "bg-red-50 dark:bg-red-950/40 border-red-300 dark:border-red-500/40 text-red-700 dark:text-red-200"
+                  : "bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-500/30 text-emerald-800 dark:text-emerald-200"
+              }`}
+            >
+              {auditActionMsg.text}
+            </div>
+          )}
+
+          {recentAnalyses.length === 0 ? (
+            <p className="text-xs text-slate-500 text-center py-4 border border-dashed border-slate-200 dark:border-slate-800 rounded-lg">
+              {auditLoading ? "加载中..." : "当前筛选条件下暂无归因审计记录。"}
+            </p>
+          ) : (
+            <div className="space-y-1.5 text-xs max-h-[460px] overflow-y-auto pr-0.5">
+              {recentAnalyses.map((a) => {
+                const isExpanded = expandedAnalysisId === a.analysis_id;
+                const isHighlighted = highlightAnalysisId === a.analysis_id;
+                const stMeta = AUDIT_STATUS_META[a.status] || AUDIT_STATUS_META.pending_review;
+                const isBusy = auditBusyId === a.analysis_id;
+                return (
+                  <div
+                    key={a.analysis_id}
+                    className={`rounded-lg border transition ${
+                      isHighlighted
+                        ? "ring-2 ring-indigo-500/50 border-indigo-400 dark:border-indigo-500 bg-indigo-50/40 dark:bg-indigo-950/20"
+                        : "bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800"
                     }`}
                   >
-                    {a.status === "confirmed" ? "已确认" : a.status === "rejected" ? "已驳回" : "待复核"}
-                  </span>
-                </div>
-              ))}
+                    <button
+                      type="button"
+                      onClick={() => setExpandedAnalysisId(isExpanded ? null : a.analysis_id)}
+                      className="w-full p-2 flex items-center justify-between gap-2 text-left hover:bg-slate-100/70 dark:hover:bg-slate-900/60 rounded-lg"
+                    >
+                      <div className="min-w-0 flex items-center gap-1.5">
+                        {isExpanded ? (
+                          <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        )}
+                        <div className="truncate">
+                          <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">{a.wafer_id}</span>
+                          <span className="ml-1.5 text-slate-500">{a.final_pattern}</span>
+                          <span className="ml-2 font-mono text-[10px] text-slate-400">
+                            {formatLocalTime(a.created_at)}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {a.linked_case_id && (
+                          <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300 font-mono text-[10px] font-medium">
+                            → {a.linked_case_id}
+                          </span>
+                        )}
+                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${stMeta.cls}`}>
+                          {stMeta.label}
+                        </span>
+                      </div>
+                    </button>
+
+                    {isExpanded && (
+                      <div className="px-3 pb-3 pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2 text-[11px]">
+                        {a.executive_summary && (
+                          <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
+                            {a.executive_summary}
+                          </p>
+                        )}
+
+                        <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                          {a.root_tool && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-100/80 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300 font-mono font-semibold">
+                              嫌疑机台：{a.root_step} / {a.root_tool} {a.root_chamber}
+                            </span>
+                          )}
+                          {a.yield_pct != null && (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-mono">
+                              良率 {Number(a.yield_pct).toFixed(2)}%
+                            </span>
+                          )}
+                          {(a.cited_evidence_ids || []).map((eid) => (
+                            <span
+                              key={eid}
+                              className="px-1.5 py-0.5 rounded bg-indigo-100/80 dark:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300 font-mono"
+                            >
+                              {eid}
+                            </span>
+                          ))}
+                        </div>
+
+                        {(a.d5_actions || []).length > 0 && (
+                          <div className="text-slate-600 dark:text-slate-400">
+                            <span className="font-semibold text-slate-700 dark:text-slate-200">D5 建议：</span>
+                            {a.d5_actions[0]}
+                          </div>
+                        )}
+
+                        {a.status === "rejected" && a.rejection_reason && (
+                          <div className="text-red-700 dark:text-red-300 flex items-center gap-1">
+                            <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                            驳回标注：{a.rejection_reason}
+                          </div>
+                        )}
+
+                        {a.linked_case_id && (
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-slate-500">已沉淀案例：</span>
+                            <button
+                              type="button"
+                              onClick={() => locateCase(a.linked_case_id)}
+                              className="font-mono font-semibold text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-0.5"
+                            >
+                              <Link2 className="w-3 h-3" />
+                              在左侧定位 {a.linked_case_id}
+                            </button>
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                          {a.status !== "fast_pass" && a.status !== "confirmed" && (
+                            <button
+                              type="button"
+                              onClick={() => handleInlineReview(a.analysis_id, "confirmed")}
+                              disabled={isBusy}
+                              className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold flex items-center gap-1"
+                            >
+                              <CheckCircle2 className="w-3 h-3" />
+                              {isBusy ? "处理中..." : "确认并沉淀案例"}
+                            </button>
+                          )}
+                          {a.status !== "fast_pass" && a.status !== "rejected" && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRejectTargetId(rejectTargetId === a.analysis_id ? null : a.analysis_id);
+                                setRejectReason(REJECT_REASONS[0]);
+                              }}
+                              disabled={isBusy}
+                              className="px-2 py-1 rounded-md bg-white dark:bg-slate-800 hover:bg-red-50 dark:hover:bg-red-900/40 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 flex items-center gap-1"
+                            >
+                              <XCircle className="w-3 h-3" />
+                              驳回
+                            </button>
+                          )}
+                          <a
+                            href={`/api/yms/analyses/${a.analysis_id}/report.md`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="px-2 py-1 rounded-md bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 flex items-center gap-1"
+                          >
+                            <Download className="w-3 h-3" />
+                            导出 8D
+                          </a>
+                          {onOpenAnalysisInWorkbench && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenAnalysisInWorkbench(a.analysis_id)}
+                              className="px-2 py-1 rounded-md bg-indigo-50 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 border border-indigo-200 dark:border-indigo-500/40 text-indigo-700 dark:text-indigo-300 font-medium flex items-center gap-1"
+                            >
+                              <ArrowUpRight className="w-3 h-3" />
+                              工作台回看
+                            </button>
+                          )}
+                        </div>
+
+                        {rejectTargetId === a.analysis_id && (
+                          <div className="pt-2 border-t border-red-200 dark:border-red-900/50 flex flex-wrap items-center gap-1.5">
+                            <select
+                              id={`yms-inline-reject-${a.analysis_id}`}
+                              name={`yms-inline-reject-${a.analysis_id}`}
+                              aria-label="选择驳回原因"
+                              value={rejectReason}
+                              onChange={(e) => setRejectReason(e.target.value)}
+                              className="bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 rounded px-2 py-1 text-[11px]"
+                            >
+                              {REJECT_REASONS.map((r) => (
+                                <option key={r} value={r}>
+                                  {r}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              onClick={() => handleInlineReview(a.analysis_id, "rejected")}
+                              disabled={isBusy}
+                              className="px-2.5 py-1 rounded bg-red-600 hover:bg-red-500 text-white font-semibold disabled:opacity-50"
+                            >
+                              提交驳回
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setRejectTargetId(null)}
+                              className="px-2 py-1 rounded text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>

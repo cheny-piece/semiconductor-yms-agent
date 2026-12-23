@@ -172,9 +172,26 @@ async def analyze_wafer_stream(req: AnalyzeRequest) -> StreamingResponse:
 
 
 @app.get("/api/yms/analyses")
-def list_analyses(limit: int = 20) -> dict[str, Any]:
+def list_analyses(limit: int = 20, status: str = "all") -> dict[str, Any]:
     sdb = YmsSqliteStore.from_settings()
-    return {"analyses": sdb.list_recent_analyses(limit=min(limit, 50))}
+    filter_status = status if status in {"pending_review", "confirmed", "rejected", "fast_pass"} else None
+    return {
+        "analyses": sdb.list_recent_analyses(limit=min(limit, 50), status=filter_status),
+        "summary": sdb.get_audit_summary(),
+    }
+
+
+@app.get("/api/yms/analyses/bad-cases.jsonl", response_class=PlainTextResponse)
+def export_rejected_bad_cases() -> PlainTextResponse:
+    sdb = YmsSqliteStore.from_settings()
+    bad_cases = sdb.list_rejected_bad_cases(limit=200)
+    lines = [json.dumps(item, ensure_ascii=False) for item in bad_cases]
+    content = "\n".join(lines) + ("\n" if lines else "")
+    return PlainTextResponse(
+        content=content,
+        media_type="application/x-ndjson; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="yms_rejected_bad_cases.jsonl"'},
+    )
 
 
 @app.get("/api/yms/analyses/{analysis_id}")
