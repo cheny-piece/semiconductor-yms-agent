@@ -156,7 +156,7 @@ export default function AgentRegistryView({ hub, loading, onRefresh, onSelectAge
                   {(bench.sql.security_guard?.block_rate * 100).toFixed(0)}% 拦截
                 </div>
                 <div className="text-[10px] text-slate-500 mt-0.5">
-                  15/15 恶意注入零泄露 · 100% 合法执行
+                  {bench.sql.security_guard?.blocked_cases ?? 0}/{bench.sql.security_guard?.total_adversarial_cases ?? 0} 恶意注入零泄露 · {((bench.sql.live_text2sql?.valid_execution_rate ?? 0) * 100).toFixed(0)}% 合法执行
                 </div>
               </div>
             )}
@@ -167,7 +167,9 @@ export default function AgentRegistryView({ hub, loading, onRefresh, onSelectAge
                   {(bench.e2e.zero_hallucination_rate * 100).toFixed(0)}% 零幻觉
                 </div>
                 <div className="text-[10px] text-slate-500 mt-0.5">
-                  根因命中 {(bench.e2e.root_cause_hit_rate * 100).toFixed(0)}% · 快路径 1.5ms
+                  根因命中 {(bench.e2e.root_cause_hit_rate * 100).toFixed(0)}% · 快路径 {(
+                    (bench.e2e.details || []).find((d) => d.vision_route === "onnx_fast_pass")?.latency_ms ?? 1.5
+                  )}ms
                 </div>
               </div>
             )}
@@ -178,7 +180,7 @@ export default function AgentRegistryView({ hub, loading, onRefresh, onSelectAge
                   {bench.load_test.qps} QPS
                 </div>
                 <div className="text-[10px] text-slate-500 mt-0.5">
-                  错误率 {bench.load_test.error_rate}% · P95 {bench.load_test.p95_ms}ms
+                  错误率 {(Number(bench.load_test.error_rate || 0) * 100).toFixed(1)}% · P95 {bench.load_test.p95_ms}ms
                 </div>
               </div>
             )}

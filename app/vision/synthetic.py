@@ -3,17 +3,6 @@ from __future__ import annotations
 import numpy as np
 
 
-def _wafer_disk(size: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    ys, xs = np.indices((size, size))
-    c = (size - 1) / 2.0
-    ny = (ys - c) / c
-    nx = (xs - c) / c
-    r = np.sqrt(nx * nx + ny * ny)
-    theta = np.arctan2(ny, nx)
-    disk = r <= 0.98
-    return disk, nx, ny, r, theta  # type: ignore[return-value]
-
-
 def _apply_pattern(
     grid: np.ndarray,
     disk: np.ndarray,

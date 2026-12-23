@@ -1,17 +1,19 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import json
-from pathlib import Path
 
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
+import app.main as main_mod
 from app.agent.verifier import verify_report
 from app.analytics.commonality import run_lot_commonality_analysis
 from app.analytics.duckdb_store import YmsDuckDBStore
 from app.analytics.sql_guard import SqlGuardError, validate_and_rewrite_sql
-from app.config import BASE_DIR, Settings, get_settings
+from app.config import get_settings
+from app.db.sqlite_store import YmsSqliteStore
 from app.main import app
 from app.vision.features import DEFECT_CLASSES, extract_wafer_features, parse_wafer_csv
 from app.vision.onnx_infer import WaferOnnxClassifier
@@ -130,7 +132,13 @@ def test_verifier_rejects_fabricated_evidence_id() -> None:
     assert any("FAKE-99" in e for e in errors)
 
 
-def test_fastapi_health_lots_and_zero_token_fast_pass() -> None:
+def test_fastapi_health_lots_and_zero_token_fast_pass(tmp_path, monkeypatch) -> None:
+    db_path = tmp_path / "yms_core_isolated.db"
+    isolated_store = YmsSqliteStore(db_path)
+    isolated_cfg = replace(get_settings(), sqlite_path=db_path)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: isolated_store)
+    monkeypatch.setattr(main_mod, "get_settings", lambda: isolated_cfg)
+
     client = TestClient(app)
     r = client.get("/health")
     assert r.status_code == 200
@@ -141,7 +149,7 @@ def test_fastapi_health_lots_and_zero_token_fast_pass() -> None:
     lots = client.get("/api/yms/lots").json()["lots"]
     assert len(lots) == 6
 
-    # Normal lot wafer should hit 0-token fast pass
+    # Normal lot wafer should hit 0-token fast pass and persist into isolated tmp_path store
     wafers = client.get("/api/yms/lots/LOT-202612-06/wafers").json()["wafers"]
     wid = wafers[0]["wafer_id"]
     with client.stream("POST", "/api/yms/analyses/stream", json={"wafer_id": wid}) as resp:
@@ -150,3 +158,10 @@ def test_fastapi_health_lots_and_zero_token_fast_pass() -> None:
     assert "event: classify" in raw
     assert "event: done" in raw
     assert "onnx_fast_pass" in raw
+
+    done_line = [ln for ln in raw.splitlines() if ln.startswith("data: ") and "onnx_fast_pass" in ln][-1]
+    done_payload = json.loads(done_line[len("data: "):])
+    aid = done_payload["analysis_id"]
+    read_back = client.get(f"/api/yms/analyses/{aid}")
+    assert read_back.status_code == 200
+    assert read_back.json()["status"] == "fast_pass"
