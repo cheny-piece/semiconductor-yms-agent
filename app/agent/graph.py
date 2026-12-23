@@ -13,7 +13,7 @@ from langgraph.graph import END, StateGraph
 
 from app.agent.knowledge import search_knowledge_and_cases
 from app.agent.tools import DUCKDB_SCHEMA_HINT, TOOL_SCHEMAS, YmsToolExecutor
-from app.agent.verifier import build_deterministic_fallback_report, verify_report
+from app.agent.verifier import build_deterministic_fallback_report, collect_valid_entities, verify_report
 from app.analytics.commonality import run_lot_commonality_analysis
 from app.analytics.duckdb_store import YmsDuckDBStore
 from app.config import Settings, get_settings
@@ -79,7 +79,8 @@ SYSTEM_PROMPT = f"""你是半导体晶圆厂资深 YMS（良率管理系统）�
 
 严格规则：
 - 最多调用 3~4 次只读工具来交叉验证嫌疑机台（比如查嫌疑腔室 vs 其他腔室的 WAT 指标差异、查该机台近期 RF 时长与 PM 记录、查对应缺陷机理手册；若嫌疑工序为刻蚀 ETCH_MAIN，请调用 `query_fdc_equipment_health` 联动 FDC 设备波形服务拉取底层传感器异常证据 `FDC-01`）。
-- **绝对禁止编造任何未出现在工具返回中的 `evidence_id`、机台名或数字**。
+- **绝对禁止编造任何未出现在工具返回或初始证据中的 `evidence_id`、机台名、腔室名或数字**；未调用 `search_yms_knowledge` 时严禁引用 `KB-*` 或 `CASE-*`。
+- 当 `is_composite` 为 `true` 时，请在 `root_cause_hypotheses` 中尽量分别归因各缺陷分量对应的嫌疑工序/机台/腔室（每条假设的 `step_id`/`tool_id`/`chamber_id` 必须严格来自共性统计或工具实测证据）。
 - 当收集够证据后，直接输出**严格 JSON 对象**（不要 Markdown 代码块，不要多余解释），字段结构如下：
 {{
   "defect_pattern": "<最终缺陷模式>",
@@ -93,10 +94,10 @@ SYSTEM_PROMPT = f"""你是半导体晶圆厂资深 YMS（良率管理系统）�
       "chamber_id": "<腔室>",
       "confidence": 0.92,
       "rationale": "<结合统计p值、SQL/WAT/PM数据与工艺机理的精简说明>",
-      "evidence_ids": ["STAT-01", "SQL-01", "KB-01"]
+      "evidence_ids": ["STAT-01", "SQL-01"]
     }}
   ],
-  "cited_evidence_ids": ["ONNX-01", "STAT-01", "SQL-01", "KB-01"],
+  "cited_evidence_ids": ["ONNX-01", "STAT-01", "SQL-01"],
   "eight_d_draft": {{
     "d2_problem": "<问题描述>",
     "d3_containment": ["<临时围堵1>", "<临时围堵2>"],
@@ -106,6 +107,54 @@ SYSTEM_PROMPT = f"""你是半导体晶圆厂资深 YMS（良率管理系统）�
   }}
 }}
 """
+
+
+def _format_tool_result_for_llm(tool_res: dict[str, Any], max_chars: int = 2400) -> str:
+    """Condense tool payloads cleanly without breaking JSON or losing evidence_id/causal_summary."""
+    ordered: dict[str, Any] = {}
+    for key in ("ok", "evidence_id", "purpose", "step_id", "tool_id", "chamber_id", "connected"):
+        if key in tool_res:
+            ordered[key] = tool_res[key]
+    for k, v in tool_res.items():
+        if k in ordered or k in {"sparklines", "feature_vector"}:
+            continue
+        ordered[k] = v
+
+    raw = json.dumps(ordered, ensure_ascii=False)
+    if len(raw) <= max_chars:
+        return raw
+
+    compact = dict(ordered)
+    for list_key, keep_n in (("rows", 5), ("recent_records", 5), ("matches", 4), ("alarms", 3), ("top_sensors", 5)):
+        val = compact.get(list_key)
+        if isinstance(val, list) and len(val) > keep_n:
+            compact[list_key] = val[:keep_n]
+            compact[f"{list_key}_truncated"] = True
+
+    if isinstance(compact.get("documents"), list):
+        compact["documents"] = [
+            {
+                "evidence_id": d.get("evidence_id"),
+                "defect_type": d.get("defect_type"),
+                "title": d.get("title"),
+                "mechanism": str(d.get("mechanism") or "")[:200],
+                "wat_signature": d.get("wat_signature"),
+                "recommended_actions": (d.get("recommended_actions") or [])[:2],
+            }
+            for d in compact["documents"][:3]
+            if isinstance(d, dict)
+        ]
+
+    raw = json.dumps(compact, ensure_ascii=False)
+    if len(raw) <= max_chars:
+        return raw
+
+    for list_key in ("rows", "recent_records", "matches", "alarms", "top_sensors"):
+        val = compact.get(list_key)
+        if isinstance(val, list) and len(val) > 2:
+            compact[list_key] = val[:2]
+            compact[f"{list_key}_truncated"] = True
+    return json.dumps(compact, ensure_ascii=False)
 
 
 async def _call_deepseek_chat(
@@ -325,7 +374,7 @@ async def stream_yms_analysis(
 
         vision_route = str(vlm_result["route"])
         final_pattern = str(vlm_result["final_label"])
-        is_composite = bool(vlm_result.get("is_composite", is_composite))
+        is_composite = is_composite or bool(vlm_result.get("is_composite", False))
         if is_composite and vlm_result.get("secondary_label") and "+" not in final_pattern:
             sec = str(vlm_result["secondary_label"])
             if sec and sec.lower() not in {"null", "none", final_pattern.lower()}:
@@ -337,6 +386,7 @@ async def stream_yms_analysis(
     yield {"event": "stage", "data": {"analysis_id": analysis_id, "node": "commonality_engine", "message": f"正在对批次 {lot_id} 执行 Fisher 精确检验共性归因..."}}
     if lot_id and lot_id != "CUSTOM_UPLOAD":
         commonality = await asyncio.to_thread(run_lot_commonality_analysis, ddb, lot_id=lot_id, top_k=6)
+        wafer_routing = await asyncio.to_thread(ddb.get_wafer_routing, wafer_id)
     else:
         commonality = {
             "lot_id": lot_id,
@@ -345,6 +395,7 @@ async def stream_yms_analysis(
             "normal_wafers": 0,
             "suspects": [],
         }
+        wafer_routing = []
     trace.append({"node": "commonality_engine", "data": commonality})
     yield {"event": "commonality", "data": commonality}
 
@@ -361,7 +412,7 @@ async def stream_yms_analysis(
     for s in commonality.get("suspects") or []:
         executor.register_evidence(str(s["evidence_id"]), s)
 
-    # Pre-fetch KB for fallback safety
+    # Pre-fetch KB solely for deterministic fallback (do NOT pre-register onto executor so LLM cannot cite uncalled KB-*)
     kb_docs = await asyncio.to_thread(
         search_knowledge_and_cases,
         query=final_pattern,
@@ -369,8 +420,6 @@ async def stream_yms_analysis(
         sqlite_store=sdb,
         top_k=3,
     )
-    for d in kb_docs:
-        executor.register_evidence(d["evidence_id"], d)
 
     # --- Node 4: Bounded Investigator Agent (DeepSeek + Read-Only Tools) ---
     verified_dict: dict[str, Any] | None = None
@@ -396,6 +445,11 @@ async def stream_yms_analysis(
                 "summary": pred.feature_summary,
             },
             "vlm_evidence": vlm_result,
+            "commonality_summary": {
+                "total_wafers": commonality.get("total_wafers", 0),
+                "abnormal_wafers": commonality.get("abnormal_wafers", 0),
+                "normal_wafers": commonality.get("normal_wafers", 0),
+            },
             "commonality_top_suspects": (commonality.get("suspects") or [])[:4],
         }
         messages: list[dict[str, Any]] = [
@@ -429,7 +483,8 @@ async def stream_yms_analysis(
                 usage_totals["total_tokens"] += t_tok
                 await asyncio.to_thread(sdb.add_tokens, t_tok)
 
-                msg = resp["choices"][0]["message"]
+                choices = resp.get("choices") or []
+                msg = (choices[0].get("message") or {}) if choices else {}
                 tool_calls = msg.get("tool_calls") or []
                 if tool_calls and allow_tools:
                     messages.append(msg)
@@ -451,35 +506,45 @@ async def stream_yms_analysis(
                         }
                         trace.append({"node": "tool_call", "data": call_record})
                         yield {"event": "tool_call", "data": call_record}
-                        # Trim bulky sparkline/list payloads before feeding LLM to prevent token bloat
-                        llm_tool_res = {
-                            k: v for k, v in tool_res.items() if k not in {"sparklines"}
-                        }
                         messages.append(
                             {
                                 "role": "tool",
                                 "tool_call_id": tc["id"],
-                                "content": json.dumps(llm_tool_res, ensure_ascii=False)[:1600],
+                                "content": _format_tool_result_for_llm(tool_res),
                             }
                         )
                     continue
 
-                raw_text = msg.get("content") or ""
+                raw_text = str(msg.get("content") or "")
                 raw_report_obj = _extract_json_obj(raw_text)
                 break
 
             # --- Node 5: Deterministic Verification + Bounded Reflection Retry (<=1) ---
-            yield {"event": "stage", "data": {"analysis_id": analysis_id, "node": "verify_grounding", "message": "正在校验报告 Schema 与引用证据 ID 真实性..."}}
-            parsed, errors = verify_report(raw_report_obj, executor.valid_evidence_ids)
+            yield {"event": "stage", "data": {"analysis_id": analysis_id, "node": "verify_grounding", "message": "正在校验报告 Schema、引用证据 ID 与机台实体真实性..."}}
+            valid_entities = collect_valid_entities(
+                commonality=commonality,
+                evidence_catalog=executor.evidence_catalog,
+                routing=wafer_routing,
+            )
+            parsed, errors = verify_report(
+                raw_report_obj,
+                executor.valid_evidence_ids,
+                valid_entities=valid_entities,
+            )
             if parsed is None and errors:
                 yield {"event": "verify", "data": {"passed": False, "attempt": 1, "errors": errors}}
+                entity_hint = (
+                    f"\n已验证实体列表 (step_id, tool_id, chamber_id): {sorted(valid_entities)}"
+                    if valid_entities
+                    else ""
+                )
                 messages.append(
                     {
                         "role": "user",
                         "content": (
                             "你的 JSON 报告未通过后端证据校验，错误如下：\n"
                             + "\n".join(f"- {e}" for e in errors)
-                            + f"\n请严格仅输出合法 JSON 对象（可用 evidence_ids: {sorted(executor.valid_evidence_ids)}）。"
+                            + f"\n请严格仅输出合法 JSON 对象（可用 evidence_ids: {sorted(executor.valid_evidence_ids)}{entity_hint}）。"
                         ),
                     }
                 )
@@ -493,8 +558,14 @@ async def stream_yms_analysis(
                 t_tok = int(u.get("total_tokens") or 0)
                 usage_totals["total_tokens"] += t_tok
                 await asyncio.to_thread(sdb.add_tokens, t_tok)
-                retry_obj = _extract_json_obj(retry_resp["choices"][0]["message"].get("content") or "")
-                parsed, errors = verify_report(retry_obj, executor.valid_evidence_ids)
+                retry_choices = retry_resp.get("choices") or []
+                retry_msg = (retry_choices[0].get("message") or {}) if retry_choices else {}
+                retry_obj = _extract_json_obj(str(retry_msg.get("content") or ""))
+                parsed, errors = verify_report(
+                    retry_obj,
+                    executor.valid_evidence_ids,
+                    valid_entities=valid_entities,
+                )
 
             if parsed is not None:
                 verified_dict = parsed.model_dump()
@@ -507,6 +578,8 @@ async def stream_yms_analysis(
             fallback_reason = f"llm_runtime_error:{type(exc).__name__}"
 
     if verified_dict is None:
+        for d in kb_docs:
+            executor.register_evidence(d["evidence_id"], d)
         verified_dict = build_deterministic_fallback_report(
             wafer_id=wafer_id,
             lot_id=lot_id,

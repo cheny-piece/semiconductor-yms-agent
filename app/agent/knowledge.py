@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -110,17 +111,132 @@ YMS_KNOWLEDGE_DOCS: list[dict[str, Any]] = [
 ]
 
 
-def _tokenize(text: str) -> set[str]:
+_ZH_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "如何",
+        "怎么",
+        "怎样",
+        "为什么",
+        "请问",
+        "是否",
+        "能否",
+        "可以",
+        "应该",
+        "哪些",
+        "什么",
+        "排查",
+        "处理",
+        "解决",
+        "导致",
+        "出现",
+        "发生",
+        "引起",
+        "造成",
+        "常见",
+        "主要",
+        "进行",
+        "检查",
+        "核查",
+        "建议",
+        "问题",
+        "原因",
+        "机理",
+        "指南",
+        "晶圆",
+        "缺陷",
+        "异常",
+        "模式",
+        "分析",
+        "监控",
+    }
+)
+
+
+def _tokenize(text: str, *, drop_stopwords: bool = False) -> set[str]:
     low = text.lower()
-    tokens: set[str] = set(re.findall(r"[a-z0-9_\-]+", low))
+    tokens: set[str] = set()
+    for compound in re.findall(r"[a-z0-9_\-]+", low):
+        tokens.add(compound)
+        for sub in re.split(r"[_\-]+", compound):
+            if len(sub) >= 2:
+                tokens.add(sub)
     for seg in re.findall(r"[\u4e00-\u9fff]{2,}", low):
-        tokens.add(seg)
+        if not (drop_stopwords and seg in _ZH_STOPWORDS):
+            tokens.add(seg)
         # Emit CJK 2-grams and 3-grams so short Chinese domain terms like "聚焦环" match longer sentences
         for i in range(len(seg) - 1):
-            tokens.add(seg[i : i + 2])
+            g2 = seg[i : i + 2]
+            if not (drop_stopwords and g2 in _ZH_STOPWORDS):
+                tokens.add(g2)
         for i in range(len(seg) - 2):
-            tokens.add(seg[i : i + 3])
+            g3 = seg[i : i + 3]
+            if not (drop_stopwords and g3 in _ZH_STOPWORDS):
+                tokens.add(g3)
     return tokens
+
+
+def _extract_query_terms(text: str) -> list[str]:
+    """Extract clean ASCII/CJK phrase segments even from continuous unspaced Chinese sentences."""
+    terms: list[str] = []
+    seen: set[str] = set()
+    for chunk in re.findall(r"[a-z0-9_\-]+|[\u4e00-\u9fff]{2,}", text.lower()):
+        if re.fullmatch(r"[\u4e00-\u9fff]+", chunk):
+            # For long continuous Chinese sentences, emit 3-grams & 2-grams excluding stopwords
+            if len(chunk) <= 6 and chunk not in _ZH_STOPWORDS and chunk not in seen:
+                seen.add(chunk)
+                terms.append(chunk)
+            for n in (3, 2):
+                for i in range(len(chunk) - n + 1):
+                    sub = chunk[i : i + n]
+                    if sub not in _ZH_STOPWORDS and sub not in seen:
+                        seen.add(sub)
+                        terms.append(sub)
+        elif len(chunk) >= 2 and chunk not in seen:
+            seen.add(chunk)
+            terms.append(chunk)
+    return terms
+
+
+def _doc_corpus(doc: dict[str, Any]) -> str:
+    actions = " ".join(doc.get("recommended_actions") or [])
+    return (
+        f"{doc['defect_type']} {doc['title']} {doc['mechanism']} "
+        f"{doc['wat_signature']} {' '.join(doc['typical_steps'])} {actions}"
+    )
+
+
+def _build_kb_index() -> tuple[dict[str, set[str]], dict[str, str], dict[str, float]]:
+    doc_tokens: dict[str, set[str]] = {}
+    doc_corpora: dict[str, str] = {}
+    df: dict[str, int] = {}
+    for doc in YMS_KNOWLEDGE_DOCS:
+        corpus = _doc_corpus(doc)
+        toks = _tokenize(corpus, drop_stopwords=True)
+        doc_tokens[doc["doc_id"]] = toks
+        doc_corpora[doc["doc_id"]] = corpus.lower()
+        for t in toks:
+            df[t] = df.get(t, 0) + 1
+    n_docs = len(YMS_KNOWLEDGE_DOCS)
+    idf: dict[str, float] = {
+        t: math.log((n_docs + 1.0) / (freq + 0.5)) + 0.6 for t, freq in df.items()
+    }
+    return doc_tokens, doc_corpora, idf
+
+
+_KB_DOC_TOKENS, _KB_DOC_CORPORA, _KB_TOKEN_IDF = _build_kb_index()
+
+
+def _weighted_overlap(q_tokens: set[str], d_tokens: set[str]) -> float:
+    score = 0.0
+    for tok in q_tokens & d_tokens:
+        base_idf = _KB_TOKEN_IDF.get(tok, 1.4)
+        # Longer CJK 3-grams and technical ASCII tokens carry higher specificity than 2-grams
+        if re.fullmatch(r"[\u4e00-\u9fff]{3,}", tok) or re.fullmatch(r"[a-z0-9_\-]{3,}", tok):
+            length_boost = 1.6
+        else:
+            length_boost = 1.0
+        score += base_idf * length_boost
+    return score
 
 
 def search_knowledge_and_cases(
@@ -129,27 +245,31 @@ def search_knowledge_and_cases(
     sqlite_store: YmsSqliteStore | None = None,
     top_k: int = 4,
 ) -> list[dict[str, Any]]:
-    """Deterministic lexical + CJK n-gram + defect_type-boosted search over YMS KB and human-verified cases."""
-    raw_terms = [t for t in re.split(r"[\s,，。;；/]+", f"{query} {defect_type}".strip().lower()) if len(t) >= 2]
-    q_tokens = _tokenize(f"{query} {defect_type}")
+    """Deterministic IDF-weighted lexical + CJK n-gram + exact defect_type search over YMS KB and verified cases."""
+    combined = f"{query} {defect_type}".strip()
+    raw_terms = _extract_query_terms(combined)
+    q_tokens = _tokenize(combined, drop_stopwords=True)
+    if not q_tokens:
+        q_tokens = _tokenize(combined, drop_stopwords=False)
     defect_low = defect_type.strip().lower()
+    defect_parts = {p.strip() for p in re.split(r"[+/,;\s]+", defect_low) if p.strip()}
     results: list[tuple[float, dict[str, Any]]] = []
 
     for doc in YMS_KNOWLEDGE_DOCS:
-        corpus = f"{doc['defect_type']} {doc['title']} {doc['mechanism']} {doc['wat_signature']} {' '.join(doc['typical_steps'])}"
-        corpus_low = corpus.lower()
-        d_tokens = _tokenize(corpus)
-        overlap = len(q_tokens & d_tokens)
-        substr_bonus = sum(3.0 for term in raw_terms if term in corpus_low)
-        score = float(overlap) + substr_bonus
-        if defect_low and doc["defect_type"].lower() in defect_low:
+        doc_id = doc["doc_id"]
+        corpus_low = _KB_DOC_CORPORA[doc_id]
+        d_tokens = _KB_DOC_TOKENS[doc_id]
+        overlap_score = _weighted_overlap(q_tokens, d_tokens)
+        substr_bonus = sum(1.5 for term in raw_terms if term in corpus_low)
+        score = overlap_score + substr_bonus
+        if defect_parts and doc["defect_type"].lower() in defect_parts:
             score += 6.0
         if score > 0:
             results.append(
                 (
                     score,
                     {
-                        "evidence_id": doc["doc_id"],
+                        "evidence_id": doc_id,
                         "source": "yms_process_kb",
                         "defect_type": doc["defect_type"],
                         "title": doc["title"],
@@ -163,28 +283,38 @@ def search_knowledge_and_cases(
 
     if sqlite_store is not None:
         for case in sqlite_store.list_verified_cases(limit=30, status="active"):
-            corpus = f"{case['defect_pattern']} {case['root_step']} {case['root_tool']} {case['root_chamber']} {case['summary']} {case['corrective_action']}"
+            corpus = (
+                f"{case['defect_pattern']} {case['root_step']} {case['root_tool']} "
+                f"{case['root_chamber']} {case['summary']} {case['corrective_action']}"
+            )
             corpus_low = corpus.lower()
-            c_tokens = _tokenize(corpus)
-            substr_bonus = sum(3.0 for term in raw_terms if term in corpus_low)
-            score = float(len(q_tokens & c_tokens)) + substr_bonus
-            if defect_low and case["defect_pattern"].lower() in defect_low:
+            c_tokens = _tokenize(corpus, drop_stopwords=True)
+            substr_bonus = sum(1.5 for term in raw_terms if term in corpus_low)
+            score = _weighted_overlap(q_tokens, c_tokens) + substr_bonus
+            case_parts = {
+                p.strip() for p in re.split(r"[+/,;\s]+", str(case["defect_pattern"]).lower()) if p.strip()
+            }
+            if defect_parts and (defect_parts & case_parts):
                 score += 5.0
             if score > 0:
                 hit_boost = min(max(int(case.get("hit_count") or 1) - 1, 0), 3) * 0.4
+                total_score = score + 0.5 + hit_boost
                 results.append(
                     (
-                        score + 0.5 + hit_boost,
+                        total_score,
                         {
                             "evidence_id": case["case_id"],
                             "source": "verified_case_memory",
                             "defect_type": case["defect_pattern"],
+                            "root_step": case["root_step"],
+                            "root_tool": case["root_tool"],
+                            "root_chamber": case["root_chamber"],
                             "title": f"已确认历史案例 {case['case_id']} ({case['root_tool']} {case['root_chamber']})",
                             "mechanism": case["summary"],
                             "wat_signature": f"根因机台: {case['root_step']} / {case['root_tool']} / {case['root_chamber']}",
                             "recommended_actions": [case["corrective_action"]],
                             "hit_count": int(case.get("hit_count") or 1),
-                            "score": round(score + 0.5 + hit_boost, 2),
+                            "score": round(total_score, 2),
                         },
                     )
                 )

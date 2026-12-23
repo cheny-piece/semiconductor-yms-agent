@@ -501,10 +501,14 @@ export default function App() {
     if (ymsFollowupBusy || !doneData?.analysis_id || !q) return;
     setYmsFollowupBusy(true);
     try {
+      const history = ymsFollowups.slice(-5).flatMap((turn) => [
+        { role: "user", content: turn.q },
+        { role: "assistant", content: turn.a },
+      ]);
       const r = await fetch(`/api/yms/analyses/${doneData.analysis_id}/followup`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question: q }),
+        body: JSON.stringify({ question: q, history }),
       });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) {

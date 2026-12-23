@@ -72,8 +72,14 @@ class ReviewRequest(BaseModel):
     reviewer_note: Optional[str] = None
 
 
+class FollowupTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=2000)
+
+
 class FollowupRequest(BaseModel):
     question: str = Field(min_length=1, max_length=1000)
+    history: list[FollowupTurn] = Field(default_factory=list, max_length=20)
 
 
 class CaseRevokeRequest(BaseModel):
@@ -448,47 +454,203 @@ def hub_fdc_diagnostics(step_id: str, tool_id: str, chamber_id: str = "") -> dic
     return query_fdc_equipment_sync(step_id=step_id, tool_id=tool_id, chamber_id=chamber_id)
 
 
+def _compact_tool_result(result: dict[str, Any], row_limit: int = 8) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in result.items():
+        if k in {"sparklines", "feature_vector"}:
+            continue
+        if k in {"rows", "recent_records", "matches", "alarms", "top_sensors"} and isinstance(v, list):
+            out[k] = v[:row_limit]
+        elif k == "documents" and isinstance(v, list):
+            out[k] = [
+                {
+                    "evidence_id": d.get("evidence_id"),
+                    "defect_type": d.get("defect_type"),
+                    "title": d.get("title"),
+                    "mechanism": str(d.get("mechanism") or "")[:220],
+                    "wat_signature": d.get("wat_signature"),
+                    "recommended_actions": (d.get("recommended_actions") or [])[:2],
+                }
+                for d in v[:3]
+                if isinstance(d, dict)
+            ]
+        else:
+            out[k] = v
+    return out
+
+
+def _build_followup_context(rec: dict[str, Any], max_chars: int = 6000) -> str:
+    """Build a structured, lossless report + tool-trace context for multi-turn follow-up Q&A."""
+    rep = rec.get("report") or {}
+    trace = rec.get("trace") or []
+
+    onnx_summary: dict[str, Any] | None = None
+    vlm_summary: dict[str, Any] | None = None
+    commonality_summary: dict[str, Any] | None = None
+    tool_evidences: list[dict[str, Any]] = []
+
+    for item in trace:
+        if not isinstance(item, dict):
+            continue
+        node = item.get("node")
+        data = item.get("data")
+        if not isinstance(data, dict):
+            continue
+        if node == "ingest_and_classify":
+            onnx_summary = {
+                "evidence_id": data.get("evidence_id", "ONNX-01"),
+                "top1_label": data.get("top1_label"),
+                "top1_prob": data.get("top1_prob"),
+                "top2_label": data.get("top2_label"),
+                "top2_prob": data.get("top2_prob"),
+                "feature_summary": data.get("feature_summary"),
+            }
+        elif node == "vlm_review":
+            vlm_summary = {
+                "evidence_id": data.get("evidence_id", "VLM-01"),
+                "route": data.get("route"),
+                "final_label": data.get("final_label"),
+                "secondary_label": data.get("secondary_label"),
+                "is_composite": data.get("is_composite"),
+                "visual_observation": data.get("visual_observation"),
+            }
+        elif node == "commonality_engine":
+            commonality_summary = {
+                "total_wafers": data.get("total_wafers"),
+                "abnormal_wafers": data.get("abnormal_wafers"),
+                "normal_wafers": data.get("normal_wafers"),
+                "suspects": (data.get("suspects") or [])[:4],
+            }
+        elif node == "tool_call":
+            res = data.get("result")
+            tool_evidences.append(
+                {
+                    "tool": data.get("tool"),
+                    "arguments": data.get("arguments"),
+                    "result": _compact_tool_result(res, row_limit=8) if isinstance(res, dict) else res,
+                }
+            )
+
+    ctx: dict[str, Any] = {
+        "meta": {
+            "analysis_id": rec.get("analysis_id"),
+            "wafer_id": rec.get("wafer_id"),
+            "lot_id": rec.get("lot_id"),
+            "yield_pct": rec.get("yield_pct"),
+            "vision_route": rec.get("vision_route"),
+            "final_pattern": rec.get("final_pattern"),
+            "status": rec.get("status"),
+        },
+        "report": rep,
+        "evidence_trace": {
+            "onnx": onnx_summary,
+            "vlm": vlm_summary,
+            "commonality": commonality_summary,
+            "tool_evidences": tool_evidences,
+        },
+    }
+
+    serialized = json.dumps(ctx, ensure_ascii=False)
+    if len(serialized) <= max_chars:
+        return serialized
+
+    # Progressive compaction on trace rows while preserving full report & eight_d_draft
+    for row_lim in (3, 1):
+        compact_tools = []
+        for te in tool_evidences:
+            res = te.get("result")
+            compact_tools.append(
+                {
+                    "tool": te.get("tool"),
+                    "arguments": te.get("arguments"),
+                    "result": _compact_tool_result(res, row_limit=row_lim) if isinstance(res, dict) else res,
+                }
+            )
+        ctx["evidence_trace"]["tool_evidences"] = compact_tools
+        serialized = json.dumps(ctx, ensure_ascii=False)
+        if len(serialized) <= max_chars:
+            return serialized
+
+    return serialized
+
+
+def _build_offline_followup_answer(rec: dict[str, Any], prefix: str) -> str:
+    rep = rec.get("report") or {}
+    hyps = rep.get("root_cause_hypotheses") or []
+    top_h = hyps[0] if isinstance(hyps, list) and hyps and isinstance(hyps[0], dict) else {}
+    target_str = ""
+    if top_h.get("step_id") or top_h.get("tool_id"):
+        target_str = f"首要嫌疑机台 {top_h.get('step_id', '')}/{top_h.get('tool_id', '')}/{top_h.get('chamber_id', '')}；"
+    d5 = (rep.get("eight_d_draft") or {}).get("d5_corrective_actions") or []
+    d5_str = "；".join(str(x) for x in d5[:2]) if isinstance(d5, list) and d5 else "核查 D5 纠正措施与嫌疑腔室 PM 记录"
+    return (
+        f"[{prefix}] 当前晶圆 {rec['wafer_id']} 缺陷模式为 {rep.get('defect_pattern')}，"
+        f"核心结论：{rep.get('executive_summary')}。{target_str}建议措施：{d5_str}。"
+    )
+
+
 @app.post("/api/yms/analyses/{analysis_id}/followup")
 async def yms_followup(analysis_id: str, req: FollowupRequest) -> dict[str, Any]:
-    """Multi-turn follow-up Q&A grounded in a completed YMS analysis record."""
+    """Multi-turn follow-up Q&A grounded in a completed YMS analysis report and tool trace."""
+    question = req.question.strip()
+    if not question:
+        raise HTTPException(status_code=422, detail="追问内容不能为空。")
+
     cfg = get_settings()
     sdb = YmsSqliteStore.from_settings(cfg)
     rec = await asyncio.to_thread(sdb.get_analysis, analysis_id)
     if rec is None:
         raise HTTPException(status_code=404, detail=f"Analysis '{analysis_id}' not found.")
 
-    rep = rec["report"]
     if not cfg.deepseek_api_key:
         return {
             "analysis_id": analysis_id,
-            "answer": (
-                f"[离线追问回复] 当前晶圆 {rec['wafer_id']} 缺陷模式为 {rep.get('defect_pattern')}，"
-                f"核心结论：{rep.get('executive_summary')}。建议优先核查 D5 纠正措施与嫌疑腔室 PM 记录。"
-            ),
+            "answer": _build_offline_followup_answer(rec, "离线追问回复"),
+            "fallback": True,
         }
 
-    messages = [
+    context_json = _build_followup_context(rec)
+    messages: list[dict[str, str]] = [
         {
             "role": "system",
-            "content": "你是半导体 YMS 良率归因助手。仅基于下方已完成的归因报告上下文，简洁、专业地回答工程师的追问（150字以内），禁止编造未出现的数据。",
-        },
-        {
-            "role": "user",
             "content": (
-                f"已完成报告摘要：{json.dumps(rep, ensure_ascii=False)[:2200]}\n\n"
-                f"工程师追问：{req.question}"
+                "你是半导体 YMS 良率归因助手。仅基于下方已完成的归因报告与工具实测证据链上下文，"
+                "结合多轮对话历史，简洁、专业地回答工程师的追问（200字以内，优先引用具体证据 ID 如 STAT-01、SQL-01、FDC-01、KB-01），"
+                "禁止编造未出现的数据。\n\n"
+                f"已完成归因上下文：{context_json}"
             ),
-        },
+        }
     ]
-    async with borrow_async_client(timeout=25.0) as client:
-        resp = await client.post(
-            f"{cfg.deepseek_base_url}/chat/completions",
-            headers={"Authorization": f"Bearer {cfg.deepseek_api_key}", "Content-Type": "application/json"},
-            json={"model": cfg.deepseek_model, "messages": messages, "temperature": 0.2, "max_tokens": 450},
-        )
-        resp.raise_for_status()
-        answer = resp.json()["choices"][0]["message"]["content"]
-    return {"analysis_id": analysis_id, "answer": answer}
+    for turn in req.history[-10:]:
+        content = turn.content.strip()
+        if content:
+            messages.append({"role": turn.role, "content": content})
+    messages.append({"role": "user", "content": question})
+
+    try:
+        async with borrow_async_client(timeout=25.0) as client:
+            resp = await client.post(
+                f"{cfg.deepseek_base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {cfg.deepseek_api_key}", "Content-Type": "application/json"},
+                json={"model": cfg.deepseek_model, "messages": messages, "temperature": 0.2, "max_tokens": 500},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        choices = data.get("choices") or []
+        answer = str((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
+        if not answer:
+            return {
+                "analysis_id": analysis_id,
+                "answer": _build_offline_followup_answer(rec, "降级追问回复 · 空响应"),
+                "fallback": True,
+            }
+        return {"analysis_id": analysis_id, "answer": answer, "fallback": False}
+    except Exception as exc:
+        return {
+            "analysis_id": analysis_id,
+            "answer": _build_offline_followup_answer(rec, f"降级追问回复 · {type(exc).__name__}"),
+            "fallback": True,
+        }
 
 
 @app.get("/api/hub/benchmarks")

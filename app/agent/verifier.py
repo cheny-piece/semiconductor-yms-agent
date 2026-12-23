@@ -32,12 +32,56 @@ class YieldReportSchema(BaseModel):
     eight_d_draft: EightDDraft
 
 
+def _extract_entity_tuple(obj: dict[str, Any]) -> tuple[str, str, str] | None:
+    step = str(obj.get("step_id") or obj.get("root_step") or "").strip()
+    tool = str(obj.get("tool_id") or obj.get("root_tool") or "").strip()
+    chamber = str(obj.get("chamber_id") or obj.get("root_chamber") or "").strip()
+    if step and tool and chamber:
+        return (step, tool, chamber)
+    return None
+
+
+def collect_valid_entities(
+    commonality: dict[str, Any] | None = None,
+    evidence_catalog: dict[str, dict[str, Any]] | None = None,
+    routing: list[dict[str, Any]] | None = None,
+) -> set[tuple[str, str, str]]:
+    """Collect grounded (step_id, tool_id, chamber_id) tuples from commonality, routing, and tool outputs."""
+    entities: set[tuple[str, str, str]] = set()
+    for s in (commonality or {}).get("suspects") or []:
+        if isinstance(s, dict):
+            ent = _extract_entity_tuple(s)
+            if ent:
+                entities.add(ent)
+    for r in routing or []:
+        if isinstance(r, dict):
+            ent = _extract_entity_tuple(r)
+            if ent:
+                entities.add(ent)
+    for payload in (evidence_catalog or {}).values():
+        if not isinstance(payload, dict):
+            continue
+        ent = _extract_entity_tuple(payload)
+        if ent:
+            entities.add(ent)
+        for row_key in ("rows", "recent_records"):
+            items = payload.get(row_key)
+            if isinstance(items, list):
+                for row in items:
+                    if isinstance(row, dict):
+                        row_ent = _extract_entity_tuple(row)
+                        if row_ent:
+                            entities.add(row_ent)
+    return entities
+
+
 def verify_report(
     raw_obj: dict[str, Any] | None,
     valid_evidence_ids: set[str],
     require_evidence: bool = True,
+    valid_entities: set[tuple[str, str, str]] | None = None,
 ) -> tuple[YieldReportSchema | None, list[str]]:
-    """Deterministically validate LLM output schema and grounding evidence IDs."""
+    """Deterministically validate LLM output schema, grounding evidence IDs, and tool/chamber entities."""
     errors: list[str] = []
     if not isinstance(raw_obj, dict):
         return None, ["Output is not a valid JSON object."]
@@ -61,6 +105,14 @@ def verify_report(
         errors.append(
             f"Report cited zero evidence_ids. Must cite at least one valid evidence_id from: {sorted(valid_evidence_ids)}"
         )
+
+    if valid_entities:
+        for idx, hyp in enumerate(parsed.root_cause_hypotheses):
+            ent = (hyp.step_id.strip(), hyp.tool_id.strip(), hyp.chamber_id.strip())
+            if ent not in valid_entities:
+                errors.append(
+                    f"Ungrounded entity in root_cause_hypotheses[{idx}]: {ent} not found in commonality/routing/tool evidence."
+                )
 
     if errors:
         return None, errors
