@@ -42,17 +42,44 @@ FORBIDDEN_FUNCTIONS: frozenset[str] = frozenset(
         "read_json_auto",
         "read_text",
         "read_blob",
+        "read_xlsx",
         "glob",
         "duckdb_settings",
         "duckdb_databases",
         "duckdb_extensions",
+        "duckdb_tables",
+        "duckdb_views",
+        "duckdb_columns",
+        "duckdb_schemas",
+        "duckdb_memory",
+        "duckdb_types",
+        "duckdb_functions",
         "pragma_database_list",
         "pragma_table_info",
         "current_setting",
         "set_config",
+        "getenv",
         "http_get",
         "load_extension",
         "install_extension",
+        "query",
+        "query_table",
+        "sqlite_scan",
+        "sqlite_attach",
+        "postgres_scan",
+        "generate_series",
+        "generate_subscripts",
+        "range",
+        "repeat",
+    }
+)
+
+FORBIDDEN_FUNC_CLASSES: frozenset[str] = frozenset(
+    {
+        "explodinggenerateseries",
+        "generateseries",
+        "arrayrange",
+        "repeat",
     }
 )
 
@@ -75,9 +102,10 @@ class ValidatedSql:
 
 def validate_and_rewrite_sql(raw_sql: str, max_limit: int = 50) -> ValidatedSql:
     """Strictly validate a DuckDB SQL string via sqlglot AST and enforce view allowlist + LIMIT."""
-    if not raw_sql or not raw_sql.strip():
+    if not isinstance(raw_sql, str) or not raw_sql.strip():
         raise SqlGuardError("SQL query is empty.")
 
+    safe_max_limit = max(1, min(int(max_limit), 200))
     cleaned = raw_sql.strip().rstrip(";").strip()
     if len(cleaned) > 4000:
         raise SqlGuardError("SQL query exceeds maximum length (4000 chars).")
@@ -107,8 +135,9 @@ def validate_and_rewrite_sql(raw_sql: str, max_limit: int = 50) -> ValidatedSql:
                 raise SqlGuardError(f"Forbidden DuckDB function: {fn_name}.")
         if isinstance(node, exp.Func):
             fn_name = node.sql_name().lower()
-            if fn_name in FORBIDDEN_FUNCTIONS:
-                raise SqlGuardError(f"Forbidden SQL function: {fn_name}.")
+            cls_name = type(node).__name__.lower()
+            if fn_name in FORBIDDEN_FUNCTIONS or cls_name in FORBIDDEN_FUNC_CLASSES:
+                raise SqlGuardError(f"Forbidden SQL function: {fn_name or cls_name}.")
 
     cte_names = {
         cte.alias_or_name.lower()
@@ -118,6 +147,8 @@ def validate_and_rewrite_sql(raw_sql: str, max_limit: int = 50) -> ValidatedSql:
 
     referenced: list[str] = []
     for tbl in tree.find_all(exp.Table):
+        if isinstance(tbl.this, (exp.Func, exp.Anonymous)):
+            raise SqlGuardError("Table-valued functions are forbidden.")
         if tbl.db or tbl.catalog:
             raise SqlGuardError("Cross-schema or cross-database table references are forbidden.")
         name = (tbl.name or "").lower()
@@ -135,18 +166,18 @@ def validate_and_rewrite_sql(raw_sql: str, max_limit: int = 50) -> ValidatedSql:
 
     # Enforce row limit
     existing_limit = tree.args.get("limit")
-    enforced_limit = max_limit
+    enforced_limit = safe_max_limit
     if existing_limit is not None and isinstance(existing_limit.expression, exp.Literal):
         try:
             lim_val = int(existing_limit.expression.this)
-            if 1 <= lim_val <= max_limit:
+            if 1 <= lim_val <= safe_max_limit:
                 enforced_limit = lim_val
             else:
-                tree = tree.limit(max_limit)
+                tree = tree.limit(safe_max_limit)
         except ValueError:
-            tree = tree.limit(max_limit)
+            tree = tree.limit(safe_max_limit)
     else:
-        tree = tree.limit(max_limit)
+        tree = tree.limit(safe_max_limit)
 
     safe_sql = tree.sql(dialect="duckdb")
     return ValidatedSql(sql=safe_sql, referenced_views=referenced, enforced_limit=enforced_limit)

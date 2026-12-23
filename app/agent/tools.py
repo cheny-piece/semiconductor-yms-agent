@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from app.analytics.duckdb_store import SqlGuardError, YmsDuckDBStore
@@ -125,11 +126,24 @@ class YmsToolExecutor:
         self.evidence_catalog[evidence_id] = payload
 
     def execute(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(arguments, dict):
+            return {
+                "ok": False,
+                "error_type": "invalid_arguments",
+                "error": f"Tool '{tool_name}' arguments must be a JSON object.",
+            }
+
         if tool_name == "run_readonly_sql":
-            sql = str(arguments.get("sql") or "")
-            purpose = str(arguments.get("purpose") or "")
+            raw_sql = arguments.get("sql")
+            if not isinstance(raw_sql, str) or not raw_sql.strip():
+                return {
+                    "ok": False,
+                    "error_type": "invalid_arguments",
+                    "error": "Parameter 'sql' must be a non-empty string.",
+                }
+            purpose = str(arguments.get("purpose") or "").strip()
             try:
-                res = self.duckdb_store.execute_readonly_sql(sql, max_limit=20)
+                res = self.duckdb_store.execute_readonly_sql(raw_sql, max_limit=20)
                 self.sql_counter += 1
                 eid = f"SQL-{self.sql_counter:02d}"
                 out = {
@@ -149,9 +163,20 @@ class YmsToolExecutor:
                 return {"ok": False, "error_type": "sql_execution_error", "error": str(exc)}
 
         if tool_name == "inspect_commonality_detail":
-            step_id = str(arguments.get("step_id") or "").strip()
-            tool_id = str(arguments.get("tool_id") or "").strip()
-            rows = self.duckdb_store.get_tool_history(step_id, tool_id)
+            raw_step = arguments.get("step_id")
+            raw_tool = arguments.get("tool_id")
+            step_id = raw_step.strip() if isinstance(raw_step, str) else ""
+            tool_id = raw_tool.strip() if isinstance(raw_tool, str) else ""
+            if not step_id or not tool_id:
+                return {
+                    "ok": False,
+                    "error_type": "invalid_arguments",
+                    "error": "Both 'step_id' and 'tool_id' must be non-empty strings.",
+                }
+            try:
+                rows = self.duckdb_store.get_tool_history(step_id, tool_id)
+            except Exception as exc:
+                return {"ok": False, "error_type": "tool_history_error", "error": str(exc)}
             self.hist_counter += 1
             eid = f"HIST-{self.hist_counter:02d}"
             out = {
@@ -165,36 +190,84 @@ class YmsToolExecutor:
             return out
 
         if tool_name == "find_similar_wafers":
-            top_k = max(1, min(int(arguments.get("top_k") or 5), 8))
-            matches = self.duckdb_store.find_similar_wafers(
-                self.current_feature_vec,
-                exclude_wafer_id=self.current_wafer_id,
-                top_k=top_k,
-            )
+            raw_k = arguments.get("top_k", 5)
+            if raw_k is None or isinstance(raw_k, bool):
+                top_k = 5
+            else:
+                try:
+                    parsed_k = float(raw_k)
+                    top_k = int(parsed_k) if math.isfinite(parsed_k) else 5
+                except (TypeError, ValueError, OverflowError):
+                    top_k = 5
+            top_k = max(1, min(top_k, 8))
+
+            if not self.current_feature_vec:
+                return {
+                    "ok": False,
+                    "error_type": "missing_feature_vector",
+                    "error": "Current wafer feature vector is unavailable.",
+                }
+            try:
+                matches = self.duckdb_store.find_similar_wafers(
+                    self.current_feature_vec,
+                    exclude_wafer_id=self.current_wafer_id,
+                    top_k=top_k,
+                )
+            except Exception as exc:
+                return {"ok": False, "error_type": "similarity_search_error", "error": str(exc)}
             self.sim_counter += 1
             eid = f"SIM-{self.sim_counter:02d}"
-            out = {"ok": True, "evidence_id": eid, "matches": matches}
+            out = {"ok": True, "evidence_id": eid, "top_k": top_k, "matches": matches}
             self.register_evidence(eid, out)
             return out
 
         if tool_name == "search_yms_knowledge":
-            query = str(arguments.get("query") or "")
-            defect_type = str(arguments.get("defect_type") or "")
-            docs = search_knowledge_and_cases(
-                query=query,
-                defect_type=defect_type,
-                sqlite_store=self.sqlite_store,
-                top_k=4,
-            )
+            raw_q = arguments.get("query")
+            raw_d = arguments.get("defect_type")
+            query = raw_q.strip() if isinstance(raw_q, str) else ""
+            defect_type = raw_d.strip() if isinstance(raw_d, str) else ""
+            if not query and not defect_type:
+                return {
+                    "ok": False,
+                    "error_type": "invalid_arguments",
+                    "error": "Parameter 'query' or 'defect_type' must be a non-empty string.",
+                }
+            try:
+                docs = search_knowledge_and_cases(
+                    query=query,
+                    defect_type=defect_type,
+                    sqlite_store=self.sqlite_store,
+                    top_k=4,
+                )
+            except Exception as exc:
+                return {"ok": False, "error_type": "knowledge_search_error", "error": str(exc)}
             for d in docs:
                 self.register_evidence(d["evidence_id"], d)
             return {"ok": True, "documents": docs}
 
         if tool_name == "query_fdc_equipment_health":
-            step_id = str(arguments.get("step_id") or "").strip()
-            tool_id = str(arguments.get("tool_id") or "").strip()
-            chamber_id = str(arguments.get("chamber_id") or "").strip()
-            fdc_res = query_fdc_equipment_sync(step_id=step_id, tool_id=tool_id, chamber_id=chamber_id)
+            raw_step = arguments.get("step_id")
+            raw_tool = arguments.get("tool_id")
+            raw_ch = arguments.get("chamber_id")
+            step_id = raw_step.strip() if isinstance(raw_step, str) else ""
+            tool_id = raw_tool.strip() if isinstance(raw_tool, str) else ""
+            chamber_id = raw_ch.strip() if isinstance(raw_ch, str) else ""
+            if not step_id or not tool_id:
+                return {
+                    "ok": False,
+                    "error_type": "invalid_arguments",
+                    "error": "Both 'step_id' and 'tool_id' must be non-empty strings.",
+                }
+            try:
+                fdc_res = query_fdc_equipment_sync(step_id=step_id, tool_id=tool_id, chamber_id=chamber_id)
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "connected": False,
+                    "status": "fdc_error",
+                    "error_type": "fdc_query_error",
+                    "error": str(exc),
+                }
             if fdc_res.get("connected"):
                 self.fdc_counter += 1
                 eid = f"FDC-{self.fdc_counter:02d}"

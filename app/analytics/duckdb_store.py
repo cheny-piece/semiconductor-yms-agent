@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from pathlib import Path
 from typing import Any
@@ -29,7 +30,7 @@ class YmsDuckDBStore:
                 f"DuckDB database not found at {self.db_path}. Run `python -m scripts.seed_yms_db` first."
             )
         conn = duckdb.connect(str(self.db_path), read_only=True)
-        conn.execute("SET memory_limit='512MB'")
+        conn.execute("SET memory_limit='256MB'")
         conn.execute("SET threads=2")
         return conn
 
@@ -44,7 +45,8 @@ class YmsDuckDBStore:
             return False
 
     def execute_readonly_sql(self, raw_sql: str, max_limit: int = 50) -> dict[str, Any]:
-        validated = validate_and_rewrite_sql(raw_sql, max_limit=max_limit)
+        safe_max_limit = max(1, min(int(max_limit), 200))
+        validated = validate_and_rewrite_sql(raw_sql, max_limit=safe_max_limit)
         t0 = time.perf_counter()
         with self._connect() as conn:
             cur = conn.execute(validated.sql)
@@ -53,11 +55,12 @@ class YmsDuckDBStore:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
         rows: list[dict[str, Any]] = []
-        for r in raw_rows[:max_limit]:
+        for r in raw_rows[:safe_max_limit]:
             row_dict: dict[str, Any] = {}
             for col, val in zip(cols, r):
                 if isinstance(val, (float, np.floating)):
-                    row_dict[col] = round(float(val), 4)
+                    fval = float(val)
+                    row_dict[col] = round(fval, 4) if math.isfinite(fval) else None
                 elif isinstance(val, (int, np.integer)):
                     row_dict[col] = int(val)
                 else:
@@ -148,9 +151,16 @@ class YmsDuckDBStore:
         exclude_wafer_id: str | None = None,
         top_k: int = 5,
     ) -> list[dict[str, Any]]:
-        query = np.asarray(feature_vec, dtype=np.float32)
+        if feature_vec is None or int(top_k) <= 0:
+            return []
+        try:
+            query = np.asarray(feature_vec, dtype=np.float32)
+        except (TypeError, ValueError):
+            return []
+        if query.ndim != 1 or query.size == 0 or not np.all(np.isfinite(query)):
+            return []
         q_norm = float(np.linalg.norm(query))
-        if q_norm < 1e-8:
+        if not math.isfinite(q_norm) or q_norm < 1e-8:
             return []
 
         sql = """
@@ -164,11 +174,18 @@ class YmsDuckDBStore:
         for wid, lid, yld, pat, abn, vec_json in rows:
             if exclude_wafer_id and wid == exclude_wafer_id:
                 continue
-            v = np.asarray(json.loads(vec_json), dtype=np.float32)
+            try:
+                v = np.asarray(json.loads(vec_json), dtype=np.float32)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if v.shape != query.shape or not np.all(np.isfinite(v)):
+                continue
             v_norm = float(np.linalg.norm(v))
-            if v_norm < 1e-8 or v.shape != query.shape:
+            if not math.isfinite(v_norm) or v_norm < 1e-8:
                 continue
             sim = float(np.dot(query, v) / (q_norm * v_norm))
+            if not math.isfinite(sim):
+                continue
             scored.append(
                 (
                     sim,
@@ -183,9 +200,13 @@ class YmsDuckDBStore:
                 )
             )
         scored.sort(key=lambda x: x[0], reverse=True)
-        return [item for _, item in scored[:top_k]]
+        return [item for _, item in scored[: max(1, min(int(top_k), 50))]]
 
     def get_tool_history(self, step_id: str, tool_id: str) -> list[dict[str, Any]]:
+        if not isinstance(step_id, str) or not isinstance(tool_id, str):
+            return []
+        if not step_id.strip() or not tool_id.strip():
+            return []
         sql = """
         SELECT stat_date, step_id, tool_id, chamber_id, processed_wafers,
                avg_yield_pct, rf_hours_since_pm, pm_event

@@ -7,8 +7,15 @@ import json
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 
+from app.agent import graph as graph_mod
+from app.agent import tools as tools_mod
+from app.agent.tools import YmsToolExecutor
+from app.analytics.duckdb_store import YmsDuckDBStore
+from app.analytics.sql_guard import SqlGuardError, validate_and_rewrite_sql
+from app.config import BASE_DIR
 import app.main as main_mod
 from app.db.sqlite_store import YmsSqliteStore
 from app.main import app
@@ -212,3 +219,247 @@ def test_sqlite_check_and_increment_usage_is_atomic_under_concurrency(tmp_path) 
     assert int(row["llm_calls"]) == 5
     assert int(row["vlm_calls"]) == 0
     assert int(row["total_tokens"]) == 50
+
+
+@pytest.mark.parametrize(
+    "bad_sql",
+    [
+        "SELECT generate_series(1, 1000000) FROM v_wafer_summary",
+        "SELECT * FROM v_wafer_summary, generate_series(1, 1000000) AS g(i)",
+        "SELECT * FROM v_wafer_summary CROSS JOIN range(1, 1000000) AS r(i)",
+        "SELECT range(1, 1000000) FROM v_wafer_summary",
+        "SELECT UNNEST(range(1, 1000)) FROM v_wafer_summary",
+        "SELECT repeat('A', 10000000) FROM v_wafer_summary",
+        "WITH g AS (SELECT * FROM generate_series(1, 100)) SELECT v.* FROM v_wafer_summary v, g",
+        "SELECT * FROM v_wafer_summary WHERE slot_no IN (SELECT * FROM range(1, 100000))",
+        "SELECT * FROM duckdb_tables() JOIN v_wafer_summary ON true",
+        "SELECT getenv('DEEPSEEK_API_KEY') FROM v_wafer_summary",
+    ],
+)
+def test_sql_guard_blocks_sequence_generators_and_metadata_functions(bad_sql: str) -> None:
+    with pytest.raises(SqlGuardError):
+        validate_and_rewrite_sql(bad_sql)
+
+
+def test_sql_guard_non_string_and_duckdb_memory_limit_256mb() -> None:
+    with pytest.raises(SqlGuardError):
+        validate_and_rewrite_sql(None)  # type: ignore[arg-type]
+    with pytest.raises(SqlGuardError):
+        validate_and_rewrite_sql(123)  # type: ignore[arg-type]
+
+    # Window RANGE frame keyword must still be permitted (not confused with range() function)
+    ok_win = validate_and_rewrite_sql(
+        "SELECT wafer_id, AVG(yield_pct) OVER (ORDER BY slot_no RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_y FROM v_wafer_summary"
+    )
+    assert "v_wafer_summary" in ok_win.referenced_views
+
+    ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    with ddb._connect() as conn:
+        mem_setting = conn.execute("SELECT current_setting('memory_limit')").fetchone()[0]
+    # DuckDB reports 256MB as ~244.1 MiB or 256 MiB / 256MB depending on binary/decimal units
+    assert any(tok in str(mem_setting) for tok in ("244.1 MiB", "256.0 MiB", "256MB", "256 MiB")), mem_setting
+
+    # Boundary: empty / NaN / mismatched feature_vec and top_k <= 0 must return [] safely
+    assert ddb.find_similar_wafers([]) == []
+    assert ddb.find_similar_wafers(None) == []  # type: ignore[arg-type]
+    assert ddb.find_similar_wafers([float("nan")] * 28) == []
+    assert ddb.find_similar_wafers([1.0] * 28, top_k=0) == []
+    assert ddb.get_tool_history("", "") == []
+
+
+def test_tool_executor_input_tolerance_and_exception_fallbacks(tmp_path, monkeypatch) -> None:
+    ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    sdb = YmsSqliteStore(tmp_path / "tools_boundary.db")
+    rec = ddb.get_wafer_record("LOT-202612-01-W01")
+    assert rec is not None
+
+    executor = YmsToolExecutor(
+        duckdb_store=ddb,
+        sqlite_store=sdb,
+        current_wafer_id=rec["wafer_id"],
+        current_feature_vec=rec["feature_vec"],
+    )
+
+    # Happy path across core tools registers expected evidence IDs
+    sql_ok = executor.execute("run_readonly_sql", {"sql": "SELECT wafer_id, yield_pct FROM v_wafer_summary LIMIT 3", "purpose": "check"})
+    assert sql_ok["ok"] is True and sql_ok["evidence_id"] == "SQL-01"
+    hist_ok = executor.execute("inspect_commonality_detail", {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03"})
+    assert hist_ok["ok"] is True and hist_ok["evidence_id"] == "HIST-01" and len(hist_ok["recent_records"]) > 0
+    sim_ok = executor.execute("find_similar_wafers", {"top_k": "3"})
+    assert sim_ok["ok"] is True and sim_ok["evidence_id"] == "SIM-01" and len(sim_ok["matches"]) == 3
+    kb_ok = executor.execute("search_yms_knowledge", {"query": "Focus Ring", "defect_type": "Edge-Ring"})
+    assert kb_ok["ok"] is True and len(kb_ok["documents"]) > 0
+
+    # Boundary: find_similar_wafers tolerates non-numeric/bool/nan/out-of-range top_k without crashing
+    for weird_k in ("abc", True, None, float("nan"), -5, 999):
+        res_k = executor.execute("find_similar_wafers", {"top_k": weird_k})
+        assert res_k["ok"] is True
+        assert 1 <= len(res_k["matches"]) <= 8
+
+    # Negative: non-dict arguments & missing required args must return structured error without bumping counters
+    assert executor.execute("find_similar_wafers", None)["error_type"] == "invalid_arguments"  # type: ignore[arg-type]
+    assert executor.execute("find_similar_wafers", ["bad"])["error_type"] == "invalid_arguments"  # type: ignore[arg-type]
+    assert executor.execute("run_readonly_sql", {"sql": 123})["error_type"] == "invalid_arguments"
+    assert executor.execute("run_readonly_sql", {"sql": "SELECT generate_series(1, 100) FROM v_wafer_summary"})["error_type"] == "sql_guard_blocked"
+    assert executor.execute("inspect_commonality_detail", {"step_id": "", "tool_id": "ETCH-03"})["error_type"] == "invalid_arguments"
+    assert executor.execute("search_yms_knowledge", {"query": "   ", "defect_type": ""})["error_type"] == "invalid_arguments"
+    assert executor.execute("query_fdc_equipment_health", {"step_id": "ETCH_MAIN"})["error_type"] == "invalid_arguments"
+    assert executor.execute("no_such_tool", {})["error_type"] == "unknown_tool"
+    assert executor.sql_counter == 1
+    assert executor.hist_counter == 1
+
+    # Negative: empty feature vector + backend exceptions degrade to structured ok=False errors
+    empty_vec_exec = YmsToolExecutor(ddb, sdb, rec["wafer_id"], [])
+    assert empty_vec_exec.execute("find_similar_wafers", {"top_k": 3})["error_type"] == "missing_feature_vector"
+
+    monkeypatch.setattr(ddb, "get_tool_history", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("ddb down")))
+    monkeypatch.setattr(ddb, "find_similar_wafers", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("sim down")))
+    monkeypatch.setattr(tools_mod, "search_knowledge_and_cases", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("kb down")))
+    monkeypatch.setattr(tools_mod, "query_fdc_equipment_sync", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("fdc down")))
+
+    assert executor.execute("inspect_commonality_detail", {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03"})["error_type"] == "tool_history_error"
+    assert executor.execute("find_similar_wafers", {"top_k": 2})["error_type"] == "similarity_search_error"
+    assert executor.execute("search_yms_knowledge", {"query": "Edge-Ring"})["error_type"] == "knowledge_search_error"
+    assert executor.execute("query_fdc_equipment_health", {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03"})["error_type"] == "fdc_query_error"
+
+
+def test_stream_yms_recovers_when_llm_calls_blocked_sql_and_weird_tool_args(tmp_path, monkeypatch) -> None:
+    db_path = tmp_path / "e2e_tool_guard_recovery.db"
+    sdb = YmsSqliteStore(db_path)
+    ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    rec = ddb.get_wafer_record("LOT-202612-01-W01")
+    assert rec is not None
+
+    cfg = SimpleNamespace(
+        deepseek_api_key="test-key",
+        deepseek_base_url="https://example.invalid/v1",
+        deepseek_model="deepseek-chat",
+        vlm_api_key="",
+        vlm_base_url="",
+        vlm_model="glm-4v-flash",
+        vision_vlm_enabled=False,
+        vision_vlm_confidence_threshold=0.78,
+        vision_vlm_margin_threshold=0.18,
+        onnx_model_path=BASE_DIR / "models" / "wafer_classifier.onnx",
+        duckdb_path=BASE_DIR / "data" / "yms_analytics.duckdb",
+        sqlite_path=db_path,
+        registry_path=BASE_DIR / "config" / "agent_registry.json",
+        fdc_base_url="http://127.0.0.1:8001",
+        fdc_admin_api_key="",
+        max_daily_llm_calls=50,
+        max_daily_vlm_calls=50,
+        normal_yield_fast_pass_threshold=96.0,
+        max_agent_steps=3,
+    )
+
+    turn = 0
+
+    class _FakeResp:
+        def __init__(self, message: dict) -> None:
+            self._msg = message
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"choices": [{"message": self._msg}], "usage": {"prompt_tokens": 50, "completion_tokens": 40, "total_tokens": 90}}
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url: str, headers=None, json=None):
+            nonlocal turn
+            turn += 1
+            if turn == 1:
+                return _FakeResp(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "tc-1",
+                                "type": "function",
+                                "function": {
+                                    "name": "run_readonly_sql",
+                                    "arguments": '{"sql": "SELECT generate_series(1, 999999) FROM v_wafer_summary", "purpose": "stress"}',
+                                },
+                            },
+                            {
+                                "id": "tc-2",
+                                "type": "function",
+                                "function": {
+                                    "name": "find_similar_wafers",
+                                    "arguments": '{"top_k": "bad_int"}',
+                                },
+                            },
+                        ],
+                    }
+                )
+            report = {
+                "defect_pattern": "Edge-Ring",
+                "is_composite": False,
+                "severity": "high",
+                "executive_summary": "ETCH-03 CH-B 边缘环异常，SIM-01 与 STAT-01 一致指向该腔室。",
+                "root_cause_hypotheses": [
+                    {
+                        "step_id": "ETCH_MAIN",
+                        "tool_id": "ETCH-03",
+                        "chamber_id": "CH-B",
+                        "confidence": 0.94,
+                        "rationale": "STAT-01 & SIM-01 verified",
+                        "evidence_ids": ["STAT-01", "SIM-01"],
+                    }
+                ],
+                "cited_evidence_ids": ["ONNX-01", "STAT-01", "SIM-01"],
+                "eight_d_draft": {
+                    "d2_problem": "Edge-Ring 异常",
+                    "d3_containment": ["暂停 CH-B"],
+                    "d4_root_cause": "Focus Ring 磨损",
+                    "d5_corrective_actions": ["更换聚焦环"],
+                    "d6_verification": ["控片验证"],
+                },
+            }
+            return _FakeResp({"role": "assistant", "content": json_dumps(report)})
+
+    def json_dumps(obj: dict) -> str:
+        return json.dumps(obj, ensure_ascii=False)
+
+    monkeypatch.setattr(graph_mod.httpx, "AsyncClient", _FakeAsyncClient)
+
+    async def _run() -> list[dict]:
+        events: list[dict] = []
+        async for evt in graph_mod.stream_yms_analysis(
+            wafer_map=np.asarray(rec["wafer_map"], dtype=np.uint8),
+            wafer_id=rec["wafer_id"],
+            lot_id=rec["lot_id"],
+            force_deep=True,
+            settings=cfg,
+            duckdb_store=ddb,
+            sqlite_store=sdb,
+        ):
+            events.append(evt)
+        return events
+
+    events = asyncio.run(_run())
+    tool_evts = [e["data"] for e in events if e["event"] == "tool_call"]
+    assert len(tool_evts) == 2
+    assert tool_evts[0]["result"]["error_type"] == "sql_guard_blocked"
+    assert tool_evts[1]["result"]["ok"] is True
+    assert tool_evts[1]["result"]["evidence_id"] == "SIM-01"
+
+    done_data = next(e["data"] for e in events if e["event"] == "done")
+    aid = done_data["analysis_id"]
+
+    # Write -> Read-back via FastAPI GET endpoint
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    client = TestClient(app)
+    read_resp = client.get(f"/api/yms/analyses/{aid}")
+    assert read_resp.status_code == 200
+    assert read_resp.json()["report"]["cited_evidence_ids"] == ["ONNX-01", "STAT-01", "SIM-01"]
