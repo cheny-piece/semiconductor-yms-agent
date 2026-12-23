@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import uuid
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -17,10 +18,17 @@ def _utc_now() -> str:
 class YmsSqliteStore:
     """SQLite WAL store for analysis persistence, HITL review, verified cases, and daily API circuit breakers."""
 
+    _INITIALIZED_PATHS: set[Path] = set()
+    _INIT_LOCK = threading.Lock()
+
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_schema()
+        resolved = self.db_path.resolve()
+        with self._INIT_LOCK:
+            if resolved not in self._INITIALIZED_PATHS or not self.db_path.exists() or self.db_path.stat().st_size == 0:
+                self._init_schema()
+                self._INITIALIZED_PATHS.add(resolved)
 
     @classmethod
     def from_settings(cls, settings: Settings | None = None) -> YmsSqliteStore:

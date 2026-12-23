@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 
 from app.config import BASE_DIR, Settings, get_settings
+from app.http_pool import borrow_async_client
 
 DEFAULT_REGISTRY_PATH = BASE_DIR / "config" / "agent_registry.json"
 
@@ -25,7 +26,7 @@ async def _probe_external_agent(agent: dict[str, Any], settings: Settings) -> di
 
     t0 = time.perf_counter()
     try:
-        async with httpx.AsyncClient(timeout=2.5) as client:
+        async with borrow_async_client(timeout=2.5) as client:
             resp = await client.get(url)
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             if resp.status_code == 200:

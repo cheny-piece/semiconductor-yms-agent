@@ -6,6 +6,7 @@ from typing import Any
 import httpx
 
 from app.config import Settings, get_settings
+from app.http_pool import borrow_sync_client
 from app.hub.registry import load_registry_config
 
 
@@ -52,7 +53,7 @@ def query_fdc_equipment_sync(
     base = cfg.fdc_base_url.rstrip("/")
     t0 = time.perf_counter()
     try:
-        with httpx.Client(timeout=httpx.Timeout(connect=2.5, read=4.5, write=3.0, pool=2.5)) as client:
+        with borrow_sync_client(timeout=httpx.Timeout(connect=2.5, read=4.5, write=3.0, pool=2.5)) as client:
             exp_name = mapping.get("preferred_experiment", "l29")
             alarms_resp = client.get(f"{base}/api/alarms", params={"experiment": exp_name})
             alarms_resp.raise_for_status()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -9,6 +10,7 @@ import httpx
 import numpy as np
 
 from app.config import Settings, get_settings
+from app.http_pool import borrow_async_client
 from app.vision.features import DEFECT_CLASSES, render_wafer_png_base64
 from app.vision.onnx_infer import VisionPrediction
 
@@ -44,7 +46,7 @@ async def review_wafer_with_vlm(
     if not cfg.vision_vlm_enabled or not cfg.vlm_api_key:
         return _text_feature_fallback(onnx_pred, reason="vlm_not_configured")
 
-    png_b64 = render_wafer_png_base64(wafer_map, size=256)
+    png_b64 = await asyncio.to_thread(render_wafer_png_base64, wafer_map, 256)
     prompt = (
         "你是半导体晶圆良率（YMS）视觉复核专家。请观察这张晶圆图（绿色=良片Die，红色=失效Die，深灰=晶圆外空白）。\n"
         f"本地ONNX小模型初筛结果：Top1={onnx_pred.top1_label} ({onnx_pred.top1_prob:.2f})，"
@@ -78,7 +80,7 @@ async def review_wafer_with_vlm(
     }
 
     try:
-        async with httpx.AsyncClient(timeout=25.0) as client:
+        async with borrow_async_client(timeout=25.0) as client:
             resp = await client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()

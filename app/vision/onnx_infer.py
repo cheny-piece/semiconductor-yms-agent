@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,6 +33,7 @@ class WaferOnnxClassifier:
     """Singleton CPU ONNX Runtime classifier for fast wafer map pattern triage."""
 
     _instance: WaferOnnxClassifier | None = None
+    _lock = threading.Lock()
 
     def __init__(self, model_path: Path) -> None:
         self.model_path = model_path
@@ -56,13 +58,14 @@ class WaferOnnxClassifier:
     @classmethod
     def get_instance(cls, settings: Settings | None = None) -> WaferOnnxClassifier:
         cfg = settings or get_settings()
-        if cls._instance is None or cls._instance.model_path != cfg.onnx_model_path:
-            if not cfg.onnx_model_path.exists():
-                raise FileNotFoundError(
-                    f"ONNX model not found at {cfg.onnx_model_path}. Run `python -m scripts.train_wafer_model` first."
-                )
-            cls._instance = cls(cfg.onnx_model_path)
-        return cls._instance
+        with cls._lock:
+            if cls._instance is None or cls._instance.model_path != cfg.onnx_model_path:
+                if not cfg.onnx_model_path.exists():
+                    raise FileNotFoundError(
+                        f"ONNX model not found at {cfg.onnx_model_path}. Run `python -m scripts.train_wafer_model` first."
+                    )
+                cls._instance = cls(cfg.onnx_model_path)
+            return cls._instance
 
     def predict(
         self,

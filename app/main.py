@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
 import json
 import re
 from typing import Any, Literal, Optional
@@ -18,15 +20,34 @@ from app.agent.verifier import render_8d_markdown
 from app.analytics.duckdb_store import YmsDuckDBStore
 from app.config import get_settings
 from app.db.sqlite_store import YmsSqliteStore
+from app.http_pool import borrow_async_client, close_shared_async_clients, close_shared_sync_client
 from app.hub.fdc_client import query_fdc_equipment_sync
 from app.hub.registry import get_hub_agents_status
 from app.vision.features import parse_wafer_csv
 from app.vision.onnx_infer import WaferOnnxClassifier
 
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    cfg = get_settings()
+    try:
+        await asyncio.to_thread(YmsSqliteStore.from_settings, cfg)
+    except Exception:
+        pass
+    try:
+        await asyncio.to_thread(WaferOnnxClassifier.get_instance, cfg)
+    except Exception:
+        pass
+    yield
+    await close_shared_async_clients()
+    close_shared_sync_client()
+
+
 app = FastAPI(
     title="Semiconductor YMS Agent Workbench",
     version="0.1.0",
     description="Wafer Map ONNX + VLM Vision Triage, Fisher Commonality Analysis & Read-Only DuckDB SQL Agent",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -132,13 +153,13 @@ async def analyze_wafer_stream(req: AnalyzeRequest) -> StreamingResponse:
         if len(req.csv_text.encode("utf-8")) > 2 * 1024 * 1024:
             raise HTTPException(status_code=400, detail="CSV file exceeds 2MB limit.")
         try:
-            wafer_map = parse_wafer_csv(req.csv_text)
+            wafer_map = await asyncio.to_thread(parse_wafer_csv, req.csv_text)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         wafer_id = req.wafer_id or "CUSTOM-WAFER"
         lot_id = req.lot_id or "CUSTOM_UPLOAD"
     elif req.wafer_id:
-        rec = ddb.get_wafer_record(req.wafer_id)
+        rec = await asyncio.to_thread(ddb.get_wafer_record, req.wafer_id)
         if rec is None:
             raise HTTPException(status_code=404, detail=f"Wafer '{req.wafer_id}' not found.")
         wafer_map = np.asarray(rec["wafer_map"], dtype=np.uint8)
@@ -309,7 +330,7 @@ async def hub_fdc_cases() -> dict[str, Any]:
     sdb = YmsSqliteStore.from_settings(cfg)
     active_cases: list[dict[str, Any]] = []
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=3.0)) as client:
+        async with borrow_async_client(timeout=httpx.Timeout(10.0, connect=3.0)) as client:
             resp = await client.get(f"{cfg.fdc_base_url.rstrip('/')}/api/knowledge/chunks")
             if resp.status_code == 200:
                 chunks = resp.json()
@@ -330,7 +351,7 @@ async def hub_fdc_cases() -> dict[str, Any]:
                             )
     except Exception:
         pass
-    revoked_cases = sdb.list_revoked_fdc_cases(limit=50)
+    revoked_cases = await asyncio.to_thread(sdb.list_revoked_fdc_cases, limit=50)
     return {
         "active": active_cases,
         "revoked": revoked_cases,
@@ -350,7 +371,7 @@ async def hub_fdc_revoke_case(chunk_id: str, req: CaseRevokeRequest) -> dict[str
     sdb = YmsSqliteStore.from_settings(cfg)
     base = cfg.fdc_base_url.rstrip("/")
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=3.0)) as client:
+        async with borrow_async_client(timeout=httpx.Timeout(25.0, connect=3.0)) as client:
             list_resp = await client.get(f"{base}/api/knowledge/chunks")
             if list_resp.status_code != 200:
                 raise HTTPException(status_code=502, detail="无法从 FDC 服务读取案例内容。")
@@ -359,7 +380,8 @@ async def hub_fdc_revoke_case(chunk_id: str, req: CaseRevokeRequest) -> dict[str
                 raise HTTPException(status_code=404, detail=f"未找到 FDC 案例 {chunk_id}。")
 
             body = str(target.get("text") or target.get("body") or "")
-            archived = sdb.archive_fdc_case(
+            archived = await asyncio.to_thread(
+                sdb.archive_fdc_case,
                 chunk_id=chunk_id,
                 title=str(target.get("title") or chunk_id),
                 subsystem=str(target.get("subsystem") or "vacuum_pressure"),
@@ -386,12 +408,12 @@ async def hub_fdc_restore_case(chunk_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="案例编号格式非法。")
     cfg = get_settings()
     sdb = YmsSqliteStore.from_settings(cfg)
-    archived = sdb.get_archived_fdc_case(chunk_id)
+    archived = await asyncio.to_thread(sdb.get_archived_fdc_case, chunk_id)
     if archived is None:
         raise HTTPException(status_code=404, detail=f"归档库中未找到 FDC 案例 {chunk_id}。")
     base = cfg.fdc_base_url.rstrip("/")
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=3.0)) as client:
+        async with borrow_async_client(timeout=httpx.Timeout(30.0, connect=3.0)) as client:
             post_headers = {"X-API-Key": cfg.fdc_admin_api_key} if cfg.fdc_admin_api_key else {}
             resp = await client.post(
                 f"{base}/api/knowledge/chunks",
@@ -408,7 +430,7 @@ async def hub_fdc_restore_case(chunk_id: str) -> dict[str, Any]:
                     status_code=resp.status_code,
                     detail=f"FDC 案例恢复写入失败：{resp.text[:200]}",
                 )
-        sdb.mark_fdc_case_restored(chunk_id)
+        await asyncio.to_thread(sdb.mark_fdc_case_restored, chunk_id)
         return {"restored": chunk_id, "status": "active"}
     except HTTPException:
         raise
@@ -431,7 +453,7 @@ async def yms_followup(analysis_id: str, req: FollowupRequest) -> dict[str, Any]
     """Multi-turn follow-up Q&A grounded in a completed YMS analysis record."""
     cfg = get_settings()
     sdb = YmsSqliteStore.from_settings(cfg)
-    rec = sdb.get_analysis(analysis_id)
+    rec = await asyncio.to_thread(sdb.get_analysis, analysis_id)
     if rec is None:
         raise HTTPException(status_code=404, detail=f"Analysis '{analysis_id}' not found.")
 
@@ -458,7 +480,7 @@ async def yms_followup(analysis_id: str, req: FollowupRequest) -> dict[str, Any]
             ),
         },
     ]
-    async with httpx.AsyncClient(timeout=25.0) as client:
+    async with borrow_async_client(timeout=25.0) as client:
         resp = await client.post(
             f"{cfg.deepseek_base_url}/chat/completions",
             headers={"Authorization": f"Bearer {cfg.deepseek_api_key}", "Content-Type": "application/json"},
@@ -564,7 +586,7 @@ async def fdc_reverse_proxy(request: Request, subpath: str = "") -> Response:
     if subpath.endswith("/stream") or "text/event-stream" in request.headers.get("accept", ""):
         async def _stream_proxy():
             try:
-                async with httpx.AsyncClient(
+                async with borrow_async_client(
                     timeout=httpx.Timeout(connect=3.0, read=35.0, write=5.0, pool=3.0)
                 ) as client:
                     async with client.stream(
@@ -587,7 +609,7 @@ async def fdc_reverse_proxy(request: Request, subpath: str = "") -> Response:
 
     try:
         read_timeout = 35.0 if request.method in {"POST", "PUT", "PATCH"} else 12.0
-        async with httpx.AsyncClient(
+        async with borrow_async_client(
             timeout=httpx.Timeout(connect=3.0, read=read_timeout, write=5.0, pool=3.0)
         ) as client:
             upstream = await client.request(
@@ -616,7 +638,11 @@ async def fdc_reverse_proxy(request: Request, subpath: str = "") -> Response:
     content = upstream.content
 
     # BFF data hygiene: deduplicate alarms & sort waveform series by ascending time
-    if upstream.status_code == 200 and "application/json" in content_type:
+    if (
+        upstream.status_code == 200
+        and "application/json" in content_type
+        and (subpath == "api/alarms" or subpath.startswith("api/wafers/"))
+    ):
         try:
             data = json.loads(content.decode("utf-8"))
             modified = False

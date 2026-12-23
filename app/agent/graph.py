@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -17,6 +18,7 @@ from app.analytics.commonality import run_lot_commonality_analysis
 from app.analytics.duckdb_store import YmsDuckDBStore
 from app.config import Settings, get_settings
 from app.db.sqlite_store import YmsSqliteStore
+from app.http_pool import borrow_async_client
 from app.vision.onnx_infer import VisionPrediction, WaferOnnxClassifier
 from app.vision.vlm_reviewer import review_wafer_with_vlm
 
@@ -128,7 +130,7 @@ async def _call_deepseek_chat(
         "Authorization": f"Bearer {settings.deepseek_api_key}",
         "Content-Type": "application/json",
     }
-    async with httpx.AsyncClient(timeout=40.0) as client:
+    async with borrow_async_client(timeout=40.0) as client:
         resp = await client.post(
             f"{settings.deepseek_base_url}/chat/completions",
             headers=headers,
@@ -206,8 +208,12 @@ async def stream_yms_analysis(
 
     # --- Node 1: Deterministic Feature Extraction + ONNX Classification ---
     yield {"event": "stage", "data": {"analysis_id": analysis_id, "node": "ingest_and_classify", "message": "正在提取 28 维晶圆空间特征并运行本地 ONNX 小模型..."}}
-    clf = WaferOnnxClassifier.get_instance(cfg)
-    pred: VisionPrediction = clf.predict(wafer_map, settings=cfg)
+
+    def _run_onnx_predict() -> VisionPrediction:
+        clf = WaferOnnxClassifier.get_instance(cfg)
+        return clf.predict(wafer_map, settings=cfg)
+
+    pred: VisionPrediction = await asyncio.to_thread(_run_onnx_predict)
     yield_pct = float(pred.feature_summary["yield_pct"])
 
     onnx_payload = {
@@ -254,7 +260,8 @@ async def stream_yms_analysis(
         }
         usage_totals["total_latency_ms"] = round((time.perf_counter() - t_start) * 1000.0, 1)
         usage_totals["estimated_cost_cny"] = 0.0
-        sdb.save_analysis(
+        await asyncio.to_thread(
+            sdb.save_analysis,
             analysis_id=analysis_id,
             wafer_id=wafer_id,
             lot_id=lot_id,
@@ -296,7 +303,11 @@ async def stream_yms_analysis(
                 "message": f"触发视觉复核（{', '.join(pred.vlm_trigger_reasons)}），正在路由至 {cfg.vlm_model}...",
             },
         }
-        allow_vlm = sdb.check_and_increment_usage("vlm", cfg.max_daily_vlm_calls) if cfg.vlm_api_key else False
+        allow_vlm = (
+            await asyncio.to_thread(sdb.check_and_increment_usage, "vlm", cfg.max_daily_vlm_calls)
+            if cfg.vlm_api_key
+            else False
+        )
         if allow_vlm:
             vlm_result = await review_wafer_with_vlm(wafer_map, pred, settings=cfg)
             if vlm_result.get("route") == "vlm_reviewed":
@@ -304,7 +315,7 @@ async def stream_yms_analysis(
                 v_usage = vlm_result.get("usage") or {}
                 t_tok = int(v_usage.get("total_tokens") or 0)
                 usage_totals["total_tokens"] += t_tok
-                sdb.add_tokens(t_tok)
+                await asyncio.to_thread(sdb.add_tokens, t_tok)
         else:
             vlm_result = await review_wafer_with_vlm(
                 wafer_map,
@@ -324,13 +335,16 @@ async def stream_yms_analysis(
 
     # --- Node 3: Deterministic MES Commonality Analysis ---
     yield {"event": "stage", "data": {"analysis_id": analysis_id, "node": "commonality_engine", "message": f"正在对批次 {lot_id} 执行 Fisher 精确检验共性归因..."}}
-    commonality = run_lot_commonality_analysis(ddb, lot_id=lot_id, top_k=6) if lot_id and lot_id != "CUSTOM_UPLOAD" else {
-        "lot_id": lot_id,
-        "total_wafers": 1,
-        "abnormal_wafers": 1,
-        "normal_wafers": 0,
-        "suspects": [],
-    }
+    if lot_id and lot_id != "CUSTOM_UPLOAD":
+        commonality = await asyncio.to_thread(run_lot_commonality_analysis, ddb, lot_id=lot_id, top_k=6)
+    else:
+        commonality = {
+            "lot_id": lot_id,
+            "total_wafers": 1,
+            "abnormal_wafers": 1,
+            "normal_wafers": 0,
+            "suspects": [],
+        }
     trace.append({"node": "commonality_engine", "data": commonality})
     yield {"event": "commonality", "data": commonality}
 
@@ -348,7 +362,13 @@ async def stream_yms_analysis(
         executor.register_evidence(str(s["evidence_id"]), s)
 
     # Pre-fetch KB for fallback safety
-    kb_docs = search_knowledge_and_cases(query=final_pattern, defect_type=final_pattern, sqlite_store=sdb, top_k=3)
+    kb_docs = await asyncio.to_thread(
+        search_knowledge_and_cases,
+        query=final_pattern,
+        defect_type=final_pattern,
+        sqlite_store=sdb,
+        top_k=3,
+    )
     for d in kb_docs:
         executor.register_evidence(d["evidence_id"], d)
 
@@ -358,7 +378,7 @@ async def stream_yms_analysis(
 
     if not cfg.deepseek_api_key:
         fallback_reason = "no_deepseek_api_key"
-    elif not sdb.check_and_increment_usage("llm", cfg.max_daily_llm_calls):
+    elif not await asyncio.to_thread(sdb.check_and_increment_usage, "llm", cfg.max_daily_llm_calls):
         fallback_reason = "daily_llm_circuit_breaker"
     else:
         yield {"event": "stage", "data": {"analysis_id": analysis_id, "node": "investigator_agent", "message": f"DeepSeek Agent ({cfg.deepseek_model}) 正在自主调用只读 SQL 与知识工具求证..."}}
@@ -407,7 +427,7 @@ async def stream_yms_analysis(
                 usage_totals["completion_tokens"] += int(u.get("completion_tokens") or 0)
                 t_tok = int(u.get("total_tokens") or 0)
                 usage_totals["total_tokens"] += t_tok
-                sdb.add_tokens(t_tok)
+                await asyncio.to_thread(sdb.add_tokens, t_tok)
 
                 msg = resp["choices"][0]["message"]
                 tool_calls = msg.get("tool_calls") or []
@@ -420,7 +440,7 @@ async def stream_yms_analysis(
                         except json.JSONDecodeError:
                             fn_args = {}
                         t_tool = time.perf_counter()
-                        tool_res = executor.execute(fn_name, fn_args)
+                        tool_res = await asyncio.to_thread(executor.execute, fn_name, fn_args)
                         tool_ms = round((time.perf_counter() - t_tool) * 1000.0, 1)
                         call_record = {
                             "step": step + 1,
@@ -472,7 +492,7 @@ async def stream_yms_analysis(
                 usage_totals["completion_tokens"] += int(u.get("completion_tokens") or 0)
                 t_tok = int(u.get("total_tokens") or 0)
                 usage_totals["total_tokens"] += t_tok
-                sdb.add_tokens(t_tok)
+                await asyncio.to_thread(sdb.add_tokens, t_tok)
                 retry_obj = _extract_json_obj(retry_resp["choices"][0]["message"].get("content") or "")
                 parsed, errors = verify_report(retry_obj, executor.valid_evidence_ids)
 
@@ -506,7 +526,8 @@ async def stream_yms_analysis(
         + usage_totals["completion_tokens"] * 0.000008
     )
     usage_totals["estimated_cost_cny"] = round(est_cny, 4)
-    sdb.save_analysis(
+    await asyncio.to_thread(
+        sdb.save_analysis,
         analysis_id=analysis_id,
         wafer_id=wafer_id,
         lot_id=lot_id,

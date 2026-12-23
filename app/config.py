@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -73,6 +74,7 @@ class Settings:
     max_agent_steps: int = 4
 
 
+@lru_cache(maxsize=1)
 def get_settings() -> Settings:
     load_dotenv(BASE_DIR / ".env", override=False)
     return Settings(
