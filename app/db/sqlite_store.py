@@ -116,25 +116,37 @@ class YmsSqliteStore:
         max_limit: int,
         tokens: int = 0,
     ) -> bool:
-        """Return True if under daily limit and increment counter; False if circuit breaker tripped."""
+        """Atomically check and increment daily counter via BEGIN IMMEDIATE; return False if circuit breaker tripped."""
+        if kind not in {"llm", "vlm"}:
+            raise ValueError(f"Unsupported usage kind: {kind}")
+        if max_limit <= 0:
+            return False
         today = date.today().isoformat()
         col = "llm_calls" if kind == "llm" else "vlm_calls"
-        with self._connect() as conn:
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=10000;")
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "INSERT OR IGNORE INTO daily_usage (usage_date, llm_calls, vlm_calls, total_tokens) VALUES (?, 0, 0, 0)",
                 (today,),
             )
-            row = conn.execute(
-                f"SELECT {col} FROM daily_usage WHERE usage_date = ?", (today,)
-            ).fetchone()
-            current = int(row[0]) if row else 0
-            if current >= max_limit:
-                return False
-            conn.execute(
-                f"UPDATE daily_usage SET {col} = {col} + 1, total_tokens = total_tokens + ? WHERE usage_date = ?",
-                (int(tokens), today),
+            cur = conn.execute(
+                f"UPDATE daily_usage SET {col} = {col} + 1, total_tokens = total_tokens + ? WHERE usage_date = ? AND {col} < ?",
+                (int(tokens), today, int(max_limit)),
             )
-        return True
+            allowed = cur.rowcount == 1
+            conn.execute("COMMIT")
+            return allowed
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
 
     def add_tokens(self, tokens: int) -> None:
         if tokens <= 0:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Literal, Optional
 
 import numpy as np
@@ -229,10 +230,11 @@ def export_8d_report(analysis_id: str) -> PlainTextResponse:
     if rec is None:
         raise HTTPException(status_code=404, detail=f"Analysis '{analysis_id}' not found.")
     md = render_8d_markdown(rec)
+    safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", analysis_id) or "analysis"
     return PlainTextResponse(
         content=md,
         media_type="text/markdown; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{analysis_id}_8D_report.md"'},
+        headers={"Content-Disposition": f'attachment; filename="{safe_id}_8D_report.md"'},
     )
 
 
@@ -337,10 +339,13 @@ async def hub_fdc_cases() -> dict[str, Any]:
     }
 
 
+_CASE_CHUNK_ID_RE = re.compile(r"^case-[A-Za-z0-9_-]{1,80}$")
+
+
 @app.post("/api/hub/fdc/cases/{chunk_id}/revoke")
 async def hub_fdc_revoke_case(chunk_id: str, req: CaseRevokeRequest) -> dict[str, Any]:
-    if not chunk_id.startswith("case-"):
-        raise HTTPException(status_code=400, detail="仅允许作废沉淀案例（case-*），不允许删除内置设备手册。")
+    if not _CASE_CHUNK_ID_RE.fullmatch(chunk_id):
+        raise HTTPException(status_code=400, detail="仅允许作废格式合法的沉淀案例（case-*），不允许删除内置设备手册。")
     cfg = get_settings()
     sdb = YmsSqliteStore.from_settings(cfg)
     base = cfg.fdc_base_url.rstrip("/")
@@ -377,6 +382,8 @@ async def hub_fdc_revoke_case(chunk_id: str, req: CaseRevokeRequest) -> dict[str
 
 @app.post("/api/hub/fdc/cases/{chunk_id}/restore")
 async def hub_fdc_restore_case(chunk_id: str) -> dict[str, Any]:
+    if not _CASE_CHUNK_ID_RE.fullmatch(chunk_id):
+        raise HTTPException(status_code=400, detail="案例编号格式非法。")
     cfg = get_settings()
     sdb = YmsSqliteStore.from_settings(cfg)
     archived = sdb.get_archived_fdc_case(chunk_id)
@@ -488,10 +495,51 @@ def hub_benchmarks() -> dict[str, Any]:
     return out
 
 
+_FDC_PROXY_ALLOWLIST: dict[str, tuple[re.Pattern[str], ...]] = {
+    "GET": (
+        re.compile(r"^api/alarms$"),
+        re.compile(r"^api/settings$"),
+        re.compile(r"^api/audit/summary$"),
+        re.compile(r"^api/knowledge/search$"),
+        re.compile(r"^api/knowledge/cases$"),
+        re.compile(r"^api/wafers/[A-Za-z0-9_.:-]+(?:/channel)?$"),
+    ),
+    "POST": (
+        re.compile(r"^api/analyses/stream$"),
+        re.compile(r"^api/uploads/analyze/stream$"),
+        re.compile(r"^api/analyses/[A-Za-z0-9_-]+/(?:followup|review|promote-case)$"),
+    ),
+    "PUT": (
+        re.compile(r"^api/settings$"),
+    ),
+}
+_FDC_PROXY_ADMIN_KEY_ROUTES = {("PUT", "api/settings")}
+
+
+def _validate_fdc_proxy_target(method: str, subpath: str) -> str:
+    """Enforce strict method & path allowlist for /fdc-proxy to prevent admin key leakage or traversal."""
+    normalized = subpath.strip("/")
+    if (
+        not normalized
+        or "\\" in subpath
+        or "\x00" in subpath
+        or "%" in normalized
+        or "//" in subpath
+        or ".." in normalized.split("/")
+    ):
+        raise HTTPException(status_code=403, detail="Disallowed /fdc-proxy path.")
+    patterns = _FDC_PROXY_ALLOWLIST.get(method.upper())
+    if not patterns or not any(p.fullmatch(normalized) for p in patterns):
+        raise HTTPException(status_code=403, detail="Disallowed /fdc-proxy method or path.")
+    return normalized
+
+
 @app.api_route("/fdc-proxy/{subpath:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"], include_in_schema=False)
-@app.api_route("/fdc-proxy", methods=["GET"], include_in_schema=False)
+@app.api_route("/fdc-proxy", methods=["GET", "POST", "PUT", "DELETE", "PATCH"], include_in_schema=False)
 async def fdc_reverse_proxy(request: Request, subpath: str = "") -> Response:
-    """Same-origin BFF reverse proxy for semiconductor-fdc-agent with timeout isolation, dedup, and time-sorting."""
+    """Same-origin BFF reverse proxy for semiconductor-fdc-agent with strict allowlist, timeout isolation, dedup, and time-sorting."""
+    method = request.method.upper()
+    subpath = _validate_fdc_proxy_target(method, subpath)
     cfg = get_settings()
     base = cfg.fdc_base_url.rstrip("/")
     query_str = request.url.query
@@ -505,9 +553,10 @@ async def fdc_reverse_proxy(request: Request, subpath: str = "") -> Response:
     req_headers = {
         k: v
         for k, v in request.headers.items()
-        if k.lower() not in {"host", "content-length", "accept-encoding"}
+        if k.lower()
+        not in {"host", "content-length", "accept-encoding", "x-api-key", "authorization", "cookie"}
     }
-    if cfg.fdc_admin_api_key and not any(k.lower() == "x-api-key" for k in req_headers):
+    if cfg.fdc_admin_api_key and (method, subpath) in _FDC_PROXY_ADMIN_KEY_ROUTES:
         req_headers["X-API-Key"] = cfg.fdc_admin_api_key
     body = await request.body()
 
@@ -585,10 +634,10 @@ async def fdc_reverse_proxy(request: Request, subpath: str = "") -> Response:
                 if isinstance(data.get("plot_series"), dict):
                     for k, pts in data["plot_series"].items():
                         if isinstance(pts, list):
-                            data["plot_series"][k] = sorted(pts, key=lambda p: float(p.get("time", 0.0)))
+                            data["plot_series"][k] = sorted(pts, key=lambda p: float(p.get("time") or 0.0))
                     modified = True
                 if isinstance(data.get("series"), list):
-                    data["series"] = sorted(data["series"], key=lambda p: float(p.get("time", 0.0)))
+                    data["series"] = sorted(data["series"], key=lambda p: float(p.get("time") or 0.0))
                     modified = True
             if modified:
                 content = json.dumps(data, ensure_ascii=False).encode("utf-8")
