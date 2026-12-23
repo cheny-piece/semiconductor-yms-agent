@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 import httpx
 from pydantic import BaseModel, Field
 
+from app.agent.bad_case_replay import run_bad_case_replay
 from app.agent.graph import stream_yms_analysis
 from app.agent.knowledge import YMS_KNOWLEDGE_DOCS, search_knowledge_and_cases
 from app.agent.verifier import render_8d_markdown
@@ -223,6 +224,17 @@ def export_rejected_bad_cases() -> PlainTextResponse:
         media_type="application/x-ndjson; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="yms_rejected_bad_cases.jsonl"'},
     )
+
+
+@app.get("/api/yms/analyses/bad-cases/replay")
+async def preview_rejected_bad_cases_replay(
+    limit: int = Query(default=20, ge=1, le=100),
+) -> dict[str, Any]:
+    """Deterministically replay rejected bad cases against current ONNX, commonality, and pitfall RAG."""
+    cfg = get_settings()
+    sdb = YmsSqliteStore.from_settings(cfg)
+    ddb = YmsDuckDBStore.from_settings(cfg)
+    return await asyncio.to_thread(run_bad_case_replay, sdb, ddb, cfg, limit=limit)
 
 
 @app.get("/api/yms/analyses/{analysis_id}")

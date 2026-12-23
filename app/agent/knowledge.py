@@ -239,13 +239,109 @@ def _weighted_overlap(q_tokens: set[str], d_tokens: set[str]) -> float:
     return score
 
 
+def search_rejected_pitfalls(
+    query: str,
+    defect_type: str = "",
+    sqlite_store: YmsSqliteStore | None = None,
+    top_k: int = 2,
+) -> list[dict[str, Any]]:
+    """Retrieve negative-feedback pitfall warnings from human-rejected analyses to prevent repeat misdiagnoses."""
+    if sqlite_store is None or int(top_k) <= 0:
+        return []
+    combined = f"{query} {defect_type}".strip()
+    if not combined:
+        return []
+
+    raw_terms = _extract_query_terms(combined)
+    q_tokens = _tokenize(combined, drop_stopwords=True) or _tokenize(combined, drop_stopwords=False)
+    query_only_terms = _extract_query_terms(query)
+    query_only_tokens = _tokenize(query, drop_stopwords=True) or _tokenize(query, drop_stopwords=False)
+    defect_low = defect_type.strip().lower()
+    defect_parts = {p.strip() for p in re.split(r"[+/,;\s]+", defect_low) if p.strip()}
+
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for bc in sqlite_store.list_rejected_bad_cases(limit=30):
+        pat = str(bc.get("predicted_pattern") or "")
+        r_step = str(bc.get("root_step") or "")
+        r_tool = str(bc.get("root_tool") or "")
+        r_chamber = str(bc.get("root_chamber") or "")
+        reason = str(bc.get("rejection_reason") or "未填写原因")
+        note = str(bc.get("reviewer_note") or "")
+        summary = str(bc.get("executive_summary") or "")
+
+        case_parts = {p.strip() for p in re.split(r"[+/,;\s]+", pat.lower()) if p.strip()}
+        defect_matched = bool(defect_parts and case_parts and (defect_parts & case_parts))
+        defect_mismatch = bool(defect_parts and case_parts and not defect_matched)
+
+        if defect_mismatch:
+            # Avoid substring/sub-token collision (e.g. 'Loc' matching 'Edge-Loc') when defect_type differs
+            if not query.strip():
+                continue
+            corpus = f"{r_step} {r_tool} {r_chamber} {reason} {note}"
+            corpus_low = corpus.lower()
+            c_tokens = _tokenize(corpus, drop_stopwords=True)
+            substr_bonus = sum(1.5 for term in query_only_terms if term in corpus_low)
+            score = _weighted_overlap(query_only_tokens, c_tokens) + substr_bonus
+        else:
+            corpus = f"{pat} {r_step} {r_tool} {r_chamber} {reason} {note} {summary}"
+            corpus_low = corpus.lower()
+            c_tokens = _tokenize(corpus, drop_stopwords=True)
+            substr_bonus = sum(1.5 for term in raw_terms if term in corpus_low)
+            score = _weighted_overlap(q_tokens, c_tokens) + substr_bonus
+            if defect_matched:
+                score += 5.0
+        if score <= 0:
+            continue
+
+        aid = str(bc.get("analysis_id") or "")
+        short_id = aid.removeprefix("YMS-") or aid
+        eid = f"PITFALL-{short_id}"
+        tool_desc = " / ".join(x for x in (r_step, r_tool, r_chamber) if x)
+        note_part = f"（人工批注：{note}）" if note else ""
+        mechanism = (
+            f"[历史驳回避坑 · {reason}] 历史分析 {aid}（晶圆 {bc.get('wafer_id', '')}）曾将 {pat or '未知模式'} "
+            f"{f'归因至 {tool_desc} ' if tool_desc else ''}但被人工驳回{note_part}。"
+            f"原误判摘要：{summary[:140]}"
+        )
+        action_tip = f"避坑核查：历史同类案例曾因「{reason}」被驳回，请核实 WAT/SQL 与 FDC 实测数据后再下结论"
+        if note:
+            action_tip += f"；参考复核批注：{note}"
+
+        scored.append(
+            (
+                score,
+                {
+                    "evidence_id": eid,
+                    "source": "rejected_pitfall",
+                    "analysis_id": aid,
+                    "wafer_id": str(bc.get("wafer_id") or ""),
+                    "defect_type": pat,
+                    "root_step": r_step,
+                    "root_tool": r_tool,
+                    "root_chamber": r_chamber,
+                    "rejection_reason": reason,
+                    "reviewer_note": note,
+                    "title": f"驳回避坑提示 {aid}（{pat or '未分类'} · {reason}）",
+                    "mechanism": mechanism,
+                    "wat_signature": f"避坑警示 · 勿直接复刻原归因: {tool_desc or pat}",
+                    "recommended_actions": [action_tip],
+                    "score": round(score, 2),
+                },
+            )
+        )
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [item for _, item in scored[: int(top_k)]]
+
+
 def search_knowledge_and_cases(
     query: str,
     defect_type: str = "",
     sqlite_store: YmsSqliteStore | None = None,
     top_k: int = 4,
+    include_pitfalls: bool = True,
 ) -> list[dict[str, Any]]:
-    """Deterministic IDF-weighted lexical + CJK n-gram + exact defect_type search over YMS KB and verified cases."""
+    """Deterministic IDF-weighted lexical + CJK n-gram + exact defect_type search over YMS KB, verified cases, and rejected pitfalls."""
     combined = f"{query} {defect_type}".strip()
     raw_terms = _extract_query_terms(combined)
     q_tokens = _tokenize(combined, drop_stopwords=True)
@@ -320,4 +416,13 @@ def search_knowledge_and_cases(
                 )
 
     results.sort(key=lambda x: x[0], reverse=True)
-    return [item for _, item in results[:top_k]]
+    positive_hits = [item for _, item in results[:top_k]]
+    if include_pitfalls and sqlite_store is not None:
+        pitfalls = search_rejected_pitfalls(
+            query=query,
+            defect_type=defect_type,
+            sqlite_store=sqlite_store,
+            top_k=min(2, max(1, int(top_k))),
+        )
+        return positive_hits + pitfalls
+    return positive_hits

@@ -419,6 +419,7 @@ async def stream_yms_analysis(
         defect_type=final_pattern,
         sqlite_store=sdb,
         top_k=3,
+        include_pitfalls=False,
     )
 
     # --- Node 4: Bounded Investigator Agent (DeepSeek + Read-Only Tools) ---

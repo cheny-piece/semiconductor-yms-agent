@@ -311,6 +311,7 @@ class YmsSqliteStore:
         }
 
     def list_rejected_bad_cases(self, limit: int = 200) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(int(limit), 500))
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -321,7 +322,7 @@ class YmsSqliteStore:
                 ORDER BY updated_at DESC
                 LIMIT ?
                 """,
-                (limit,),
+                (safe_limit,),
             ).fetchall()
 
         bad_cases: list[dict[str, Any]] = []
@@ -334,6 +335,9 @@ class YmsSqliteStore:
                     rep = json.loads(raw_report)
                 except Exception:
                     rep = {}
+            hyps = rep.get("root_cause_hypotheses")
+            hyps_list = hyps if isinstance(hyps, list) else []
+            top_h = hyps_list[0] if hyps_list and isinstance(hyps_list[0], dict) else {}
             bad_cases.append(
                 {
                     "analysis_id": item["analysis_id"],
@@ -342,10 +346,15 @@ class YmsSqliteStore:
                     "vision_route": item["vision_route"],
                     "predicted_pattern": item["final_pattern"],
                     "yield_pct": item["yield_pct"],
+                    "severity": str(rep.get("severity") or ""),
+                    "generation_mode": str(rep.get("generation_mode") or ""),
                     "rejection_reason": item["rejection_reason"] or "未填写原因",
                     "reviewer_note": item["reviewer_note"] or "",
+                    "root_step": str(top_h.get("step_id") or ""),
+                    "root_tool": str(top_h.get("tool_id") or ""),
+                    "root_chamber": str(top_h.get("chamber_id") or ""),
                     "executive_summary": rep.get("executive_summary", ""),
-                    "root_cause_hypotheses": rep.get("root_cause_hypotheses", []),
+                    "root_cause_hypotheses": hyps_list,
                     "cited_evidence_ids": rep.get("cited_evidence_ids", []),
                     "created_at": item["created_at"],
                     "reviewed_at": item["updated_at"],

@@ -309,13 +309,22 @@ export default function YmsCaseKnowledgeView({
           {kbHits.length > 0 && (
             <div className="space-y-2 max-h-[280px] overflow-y-auto pr-1">
               {kbHits.map((h, idx) => (
-                <div key={idx} className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs space-y-1">
+                <div
+                  key={idx}
+                  className={`p-2.5 rounded-lg border text-xs space-y-1 ${
+                    h.source === "rejected_pitfall"
+                      ? "bg-amber-50/70 dark:bg-amber-950/20 border-amber-300 dark:border-amber-500/40"
+                      : "bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800"
+                  }`}
+                >
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-semibold text-slate-800 dark:text-slate-100">{h.title}</span>
                     <span
                       className={`font-mono text-[10px] px-1.5 py-0.5 rounded shrink-0 ${
                         h.source === "verified_case_memory"
                           ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300"
+                          : h.source === "rejected_pitfall"
+                          ? "bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300"
                           : "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/20 dark:text-indigo-300"
                       }`}
                     >
@@ -324,7 +333,15 @@ export default function YmsCaseKnowledgeView({
                   </div>
                   <p className="text-slate-600 dark:text-slate-400 leading-relaxed">{h.mechanism}</p>
                   {h.wat_signature && (
-                    <div className="text-[11px] text-sky-700 dark:text-sky-300">WAT/特征：{h.wat_signature}</div>
+                    <div
+                      className={`text-[11px] ${
+                        h.source === "rejected_pitfall"
+                          ? "text-amber-800 dark:text-amber-300"
+                          : "text-sky-700 dark:text-sky-300"
+                      }`}
+                    >
+                      {h.source === "rejected_pitfall" ? h.wat_signature : `WAT/特征：${h.wat_signature}`}
+                    </div>
                   )}
                 </div>
               ))}
