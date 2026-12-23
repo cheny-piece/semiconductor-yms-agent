@@ -32,9 +32,10 @@ export default function AgentRegistryView({ hub, loading, onRefresh, onSelectAge
           </p>
         </div>
         <button
+          type="button"
           onClick={onRefresh}
           disabled={loading}
-          className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-medium flex items-center gap-1.5 hover:bg-slate-100 dark:hover:bg-slate-800"
+          className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-200 font-medium flex items-center gap-1.5 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
           刷新实时探活
@@ -88,7 +89,7 @@ export default function AgentRegistryView({ hub, loading, onRefresh, onSelectAge
                 </div>
               </div>
 
-              <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">
+              <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="font-mono text-[11px] text-slate-500 flex items-center gap-1">
                   <Server className="w-3 h-3" />
                   id: {ag.id}
@@ -125,7 +126,7 @@ export default function AgentRegistryView({ hub, loading, onRefresh, onSelectAge
             <BarChart3 className="w-4 h-4 text-emerald-500" />
             平台 4 层实测评测基准与压测指标（可直接复现）
           </h3>
-          <div className="grid grid-cols-2 md:grid-cols-5 gap-3 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
             {bench.vision && (
               <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
                 <div className="text-[11px] text-slate-500">L1 大小模型视觉协同</div>

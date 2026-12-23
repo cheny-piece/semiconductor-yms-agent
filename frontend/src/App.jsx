@@ -60,6 +60,13 @@ const SEVERITY_BADGE = {
   critical: "bg-red-100 text-red-800 border-red-300 dark:bg-red-500/20 dark:text-red-300 dark:border-red-500/40",
 };
 
+const SEVERITY_ZH = {
+  normal: "正常",
+  medium: "中风险",
+  high: "高风险",
+  critical: "严重告警",
+};
+
 const REVIEW_STATUS_ZH = {
   pending_review: "待人工复核",
   confirmed: "已确认并沉淀",
@@ -143,6 +150,7 @@ function ToolCallCard({ tc }) {
     <div className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg p-3 text-xs">
       <div className="flex items-center justify-between gap-2">
         <button
+          type="button"
           onClick={() => setExpanded((v) => !v)}
           className="flex items-center gap-1.5 font-mono font-semibold text-sky-700 dark:text-sky-300 text-left"
         >
@@ -166,7 +174,7 @@ function ToolCallCard({ tc }) {
       </div>
 
       {isSql && tc.arguments?.sql && (
-        <pre className="bg-slate-900 text-emerald-300 rounded p-2 text-[11px] whitespace-pre-wrap break-all my-1.5">
+        <pre className="bg-slate-100 text-emerald-800 border border-slate-200 dark:bg-slate-900 dark:text-emerald-300 dark:border-slate-800 rounded p-2 text-[11px] font-mono whitespace-pre-wrap break-all my-1.5">
           {tc.arguments.sql}
         </pre>
       )}
@@ -675,13 +683,13 @@ export default function App() {
           <div className="flex flex-wrap items-center gap-2 text-xs">
             {health && activeView === "yms" && (
               <>
-                <span className={`px-2 py-0.5 rounded border font-medium ${health.onnx_ready ? "bg-emerald-50 border-emerald-300 text-emerald-700 dark:bg-emerald-500/15 dark:border-emerald-500/30 dark:text-emerald-300" : "bg-red-50 border-red-300 text-red-700"}`}>
+                <span className={`px-2 py-0.5 rounded border font-medium ${health.onnx_ready ? "bg-emerald-50 border-emerald-300 text-emerald-700 dark:bg-emerald-500/15 dark:border-emerald-500/30 dark:text-emerald-300" : "bg-red-50 border-red-300 text-red-700 dark:bg-red-500/15 dark:border-red-500/30 dark:text-red-300"}`}>
                   ONNX: Ready
                 </span>
-                <span className={`px-2 py-0.5 rounded border font-medium ${health.vlm_configured ? "bg-purple-50 border-purple-300 text-purple-700 dark:bg-purple-500/15 dark:border-purple-500/30 dark:text-purple-300" : "bg-slate-100 border-slate-300 text-slate-500"}`}>
+                <span className={`px-2 py-0.5 rounded border font-medium ${health.vlm_configured ? "bg-purple-50 border-purple-300 text-purple-700 dark:bg-purple-500/15 dark:border-purple-500/30 dark:text-purple-300" : "bg-slate-100 border-slate-300 text-slate-600 dark:bg-slate-800 dark:border-slate-700 dark:text-slate-300"}`}>
                   VLM: {health.vlm_configured ? health.vlm_model : "Fallback"}
                 </span>
-                <span className={`px-2 py-0.5 rounded border font-medium ${fdcOnline ? "bg-sky-50 border-sky-300 text-sky-700 dark:bg-sky-500/15 dark:border-sky-500/30 dark:text-sky-300" : "bg-slate-100 border-slate-300 text-slate-500 dark:bg-slate-800 dark:border-slate-700"}`}>
+                <span className={`px-2 py-0.5 rounded border font-medium ${fdcOnline ? "bg-sky-50 border-sky-300 text-sky-700 dark:bg-sky-500/15 dark:border-sky-500/30 dark:text-sky-300" : "bg-slate-100 border-slate-300 text-slate-600 dark:bg-slate-800 dark:border-slate-700 dark:text-slate-300"}`}>
                   FDC联动: {fdcOnline ? "已在线 (:8001)" : "离线降级"}
                 </span>
               </>
@@ -754,11 +762,12 @@ export default function App() {
                 </span>
                 {QUICK_DEMOS.map((demo) => (
                   <button
+                    type="button"
                     key={demo.waferId}
                     onClick={() => handleQuickDemo(demo)}
                     disabled={running}
                     title={demo.desc}
-                    className={`px-3 py-1 rounded-full border text-xs font-medium transition disabled:opacity-50 ${demo.accent}`}
+                    className={`px-3 py-1 rounded-full border text-xs font-medium transition disabled:opacity-50 disabled:cursor-not-allowed ${demo.accent}`}
                   >
                     {demo.label}
                   </button>
@@ -788,7 +797,7 @@ export default function App() {
                 name="yms-lot-select"
                 value={selectedLot}
                 onChange={(e) => handleLotChange(e.target.value)}
-                className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100"
+                className="max-w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
               >
                 {lots.map((l) => (
                   <option key={l.lot_id} value={l.lot_id}>
@@ -807,7 +816,7 @@ export default function App() {
                 name="yms-wafer-select"
                 value={selectedWaferId}
                 onChange={(e) => handleWaferChange(e.target.value)}
-                className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100"
+                className="max-w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
               >
                 {wafers.map((w) => (
                   <option key={w.wafer_id} value={w.wafer_id}>
@@ -832,6 +841,7 @@ export default function App() {
 
             {running ? (
               <button
+                type="button"
                 onClick={cancelYmsStream}
                 className="px-3.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm"
               >
@@ -840,9 +850,10 @@ export default function App() {
               </button>
             ) : (
               <button
+                type="button"
                 onClick={handleAnalyzeSelected}
                 disabled={!selectedWaferId}
-                className="px-3.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm"
+                className="px-3.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm"
               >
                 <Play className="w-3.5 h-3.5" />
                 开始归因
@@ -850,14 +861,16 @@ export default function App() {
             )}
 
             <button
+              type="button"
               onClick={() => fileInputRef.current?.click()}
               disabled={running}
-              className="px-3 py-1 rounded-lg bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1.5"
+              className="px-3 py-1 rounded-lg bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed border border-slate-300 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1.5"
             >
               <Upload className="w-3.5 h-3.5" />
               上传晶圆图 CSV
             </button>
             <button
+              type="button"
               onClick={() => {
                 if (!waferDetail?.wafer_map) return;
                 const csv = waferDetail.wafer_map.map((row) => row.join(",")).join("\n");
@@ -870,7 +883,7 @@ export default function App() {
                 URL.revokeObjectURL(url);
               }}
               disabled={!waferDetail?.wafer_map}
-              className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 flex items-center gap-1"
+              className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed border border-slate-300 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 flex items-center gap-1"
               title="导出当前晶圆图为标准 CSV 样例"
             >
               <Download className="w-3.5 h-3.5" />
@@ -902,7 +915,10 @@ export default function App() {
                 </div>
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 shadow-sm">
                   <div className="text-[11px] text-slate-500 dark:text-slate-400">ONNX Top-1</div>
-                  <div className="text-sm font-bold text-slate-900 dark:text-slate-100 mt-1 truncate">
+                  <div
+                    title={classifyData ? `${classifyData.top1_label} (${(classifyData.top1_prob * 100).toFixed(1)}%)` : undefined}
+                    className="text-sm font-bold text-slate-900 dark:text-slate-100 mt-1 truncate"
+                  >
                     {classifyData ? `${classifyData.top1_label} (${(classifyData.top1_prob * 100).toFixed(1)}%)` : "--"}
                   </div>
                 </div>
@@ -1042,7 +1058,7 @@ export default function App() {
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <span className={`text-xs px-2.5 py-0.5 rounded-full border font-semibold ${SEVERITY_BADGE[report.severity] || SEVERITY_BADGE.medium}`}>
-                        {report.severity?.toUpperCase()}
+                        {SEVERITY_ZH[report.severity] || report.severity?.toUpperCase()}
                       </span>
                       <span className="text-sm font-bold text-slate-900 dark:text-slate-100">
                         {report.defect_pattern}
@@ -1155,13 +1171,13 @@ export default function App() {
                             }
                           }}
                           placeholder="例如：更换聚焦环前能否先临时调整边缘工艺参数过渡？"
-                          className="flex-1 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs"
+                          className="flex-1 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
                         />
                         <button
                           type="button"
                           onClick={handleYmsFollowup}
-                          disabled={ymsFollowupBusy}
-                          className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-white text-xs font-medium"
+                          disabled={ymsFollowupBusy || !ymsFollowupInput.trim()}
+                          className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-medium"
                         >
                           {ymsFollowupBusy ? "追问中..." : "追问"}
                         </button>
@@ -1200,7 +1216,7 @@ export default function App() {
                           type="button"
                           onClick={() => handleReview("confirmed")}
                           disabled={reviewBusy || reviewStatus === "confirmed"}
-                          className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1"
+                          className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center gap-1"
                         >
                           <CheckCircle2 className="w-3.5 h-3.5" />
                           {reviewBusy ? "提交中..." : "确认归因并沉淀案例"}
@@ -1209,7 +1225,7 @@ export default function App() {
                           type="button"
                           onClick={() => setShowRejectBox((v) => !v)}
                           disabled={reviewBusy || reviewStatus === "rejected"}
-                          className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-800 hover:bg-red-50 dark:hover:bg-red-900/60 disabled:opacity-50 border border-slate-300 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1"
+                          className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-800 hover:bg-red-50 dark:hover:bg-red-900/60 disabled:opacity-50 disabled:cursor-not-allowed border border-slate-300 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1"
                         >
                           <XCircle className="w-3.5 h-3.5" />
                           驳回
@@ -1222,7 +1238,7 @@ export default function App() {
                             name="yms-reject-reason"
                             value={rejectReason}
                             onChange={(e) => setRejectReason(e.target.value)}
-                            className="bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 text-xs"
+                            className="bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
                           >
                             <option value="视觉误判">视觉误判</option>
                             <option value="共性归因偏差">共性归因偏差</option>
@@ -1233,7 +1249,7 @@ export default function App() {
                             type="button"
                             disabled={reviewBusy}
                             onClick={() => handleReview("rejected")}
-                            className="px-3 py-1 rounded bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white text-xs font-semibold"
+                            className="px-3 py-1 rounded bg-red-600 hover:bg-red-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold"
                           >
                             提交驳回标注
                           </button>

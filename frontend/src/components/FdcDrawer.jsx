@@ -47,7 +47,7 @@ function MiniSparkline({ name, points }) {
     <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
       <div className="flex items-center justify-between text-[11px] mb-1">
         <span className="font-mono font-bold text-slate-800 dark:text-slate-100">{name}</span>
-        <span className="text-slate-400">红=异常 · 绿带=±2σ基线</span>
+        <span className="text-slate-500 dark:text-slate-400">红=异常 · 绿带=±2σ基线</span>
       </div>
       <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-20">
         <path d={bandPath} fill="rgba(16,185,129,0.18)" />
@@ -265,7 +265,7 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
           )}
         </div>
 
-        <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50 dark:bg-slate-950">
+        <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-50 dark:bg-slate-950">
           <span className="text-[11px] text-slate-500">证据契约：FDC-01 · 按 Esc 关闭</span>
           <button
             type="button"

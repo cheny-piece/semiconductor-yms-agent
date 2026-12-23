@@ -22,9 +22,13 @@ export default function WaferMapCanvas({ waferMap, title, isDark }) {
     const ctx = canvas.getContext("2d");
     const rows = waferMap.length;
     const cols = waferMap[0].length;
+    const dpr = Math.max(1, Math.min(window.devicePixelRatio || 1, 3));
     const size = Math.round(288 * zoom);
-    canvas.width = size;
-    canvas.height = size;
+    canvas.width = Math.round(size * dpr);
+    canvas.height = Math.round(size * dpr);
+    canvas.style.width = `${size}px`;
+    canvas.style.height = `${size}px`;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     ctx.fillStyle = isDark ? "#020617" : "#f1f5f9";
     ctx.fillRect(0, 0, size, size);
@@ -67,7 +71,7 @@ export default function WaferMapCanvas({ waferMap, title, isDark }) {
 
   return (
     <div className="bg-white dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 rounded-xl p-4 shadow-sm">
-      <div className="flex items-center justify-between mb-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
         <div>
           <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
             {title || "晶圆缺陷热力图 (Wafer Map)"}
@@ -91,8 +95,9 @@ export default function WaferMapCanvas({ waferMap, title, isDark }) {
           </button>
           <button
             type="button"
+            disabled={zoom === 1}
             onClick={() => setZoom(1)}
-            className="p-1.5 rounded bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300"
+            className="p-1.5 rounded bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 disabled:opacity-40 disabled:cursor-not-allowed"
             title="重置缩放"
             aria-label="重置晶圆图缩放"
           >

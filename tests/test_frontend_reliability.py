@@ -225,3 +225,35 @@ def test_frontend_reliability_invariants_present() -> None:
     assert "abortRef.current !== controller" in app_jsx
     assert "abortRef.current === controller" in app_jsx
     assert "reviewBusy" in app_jsx
+
+
+def test_frontend_theme_hidpi_i18n_and_disabled_invariants() -> None:
+    app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
+    wafer_canvas = (FRONTEND_SRC / "components" / "WaferMapCanvas.jsx").read_text(encoding="utf-8")
+    fdc_view = (FRONTEND_SRC / "components" / "FdcWorkbenchView.jsx").read_text(encoding="utf-8")
+    registry_view = (FRONTEND_SRC / "components" / "AgentRegistryView.jsx").read_text(encoding="utf-8")
+    fdc_drawer = (FRONTEND_SRC / "components" / "FdcDrawer.jsx").read_text(encoding="utf-8")
+
+    # YMS-P2-02: Light/Dark SQL code block styling (no light-mode black-only pre block)
+    assert "bg-slate-100 text-emerald-800 border border-slate-200 dark:bg-slate-900 dark:text-emerald-300" in app_jsx
+
+    # YMS-P2-02: WaferMapCanvas high-DPI devicePixelRatio scaling & zoom reset disabled state
+    assert "window.devicePixelRatio" in wafer_canvas
+    assert "ctx.setTransform(dpr, 0, 0, dpr, 0, 0)" in wafer_canvas
+    assert "canvas.style.width" in wafer_canvas
+    assert "disabled={zoom === 1}" in wafer_canvas
+
+    # YMS-P2-02: Chinese severity & FDC mode localization
+    assert "SEVERITY_ZH" in app_jsx
+    assert "SEVERITY_ZH[report.severity]" in app_jsx
+    assert "MODE_ZH" in fdc_view
+    assert "MODE_ZH[analysisResult.mode]" in fdc_view
+
+    # YMS-P2-02: Disabled button feedback, FDC Enter guard, reviewBusy lock, and no raw slice(0, 220) trace leak
+    assert app_jsx.count("disabled:cursor-not-allowed") >= 6
+    assert fdc_view.count("disabled:cursor-not-allowed") >= 8
+    assert "!e.nativeEvent.isComposing && !streaming && selectedWafer" in fdc_view
+    assert "reviewBusy" in fdc_view
+    assert "slice(0, 220)" not in fdc_view
+    assert "disabled:opacity-50 disabled:cursor-not-allowed" in registry_view
+    assert "flex-wrap" in fdc_drawer
