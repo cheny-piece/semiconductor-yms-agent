@@ -760,3 +760,154 @@ def test_render_8d_markdown_embeds_fdc_sensors_pca_and_boundaries(tmp_path, monk
     assert "| 下游症状 | RF Tuner | rf_match | 5 | -- | spike |" in md
     assert "Vat Valve 漂移案例" in md
     assert "FDC-02 (ETCH_MAIN / ETCH-03 / CH-A)" in md
+
+
+def test_fdc_client_all_alarm_selection_and_error_branches(tmp_path, monkeypatch) -> None:
+    import httpx
+
+    # 1. Config corruption, non-dict entries, and empty identifier boundaries
+    bad_json_reg = tmp_path / "corrupt_registry.json"
+    bad_json_reg.write_text("{not-json", encoding="utf-8")
+    bad_cfg = replace(get_settings(), registry_path=bad_json_reg)
+    assert list_fdc_bridge_targets(settings=bad_cfg) == []
+    assert resolve_fdc_bridge_mapping("", "ETCH-03", "CH-A") is None
+    assert resolve_fdc_bridge_mapping("ETCH_MAIN", "", "CH-A") is None
+    assert resolve_fdc_bridge_mapping("ETCH_MAIN", "ETCH-03", "CH-A", settings=bad_cfg) is None
+
+    weird_reg = tmp_path / "weird_registry.json"
+    weird_reg.write_text(
+        json.dumps(
+            {
+                "fdc_equipment_bridge": {
+                    "BAD_STEP": "not-a-dict",
+                    "ETCH_MAIN": {
+                        "BAD_TOOL": ["not-a-dict"],
+                        "ETCH-02": {
+                            "profile_id": "lam9600",
+                            "machine_model": "LAM 9600",
+                            "preferred_experiment": "l31",
+                            "chambers": ["CH-A", "CH-B", "CH-C"],
+                            "chamber_wafer_map": {"CH-B": ["l3120"]},
+                            "chamber_subsystems": {"CH-C": ["rf_match"]},
+                        },
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    weird_cfg = replace(get_settings(), registry_path=weird_reg)
+    targets = list_fdc_bridge_targets(settings=weird_cfg)
+    assert len(targets) == 1 and targets[0]["tool_id"] == "ETCH-02"
+    mapping = resolve_fdc_bridge_mapping("ETCH_MAIN", "ETCH-02", "CH-B", settings=weird_cfg)
+    assert mapping is not None
+
+    # 2. _select_alarm_for_chamber all branches
+    assert fdc_client._select_alarm_for_chamber("not-a-list", "l31", "ETCH-02", "CH-A", mapping) == (None, "experiment_empty")
+    assert fdc_client._select_alarm_for_chamber(
+        ["bad-item", {"experiment": "l29", "wafer_id": "l2901"}, {"experiment": "l31", "tool_id": "ETCH-99", "wafer_id": "x"}],
+        "l31",
+        "ETCH-02",
+        "CH-A",
+        mapping,
+    ) == (None, "experiment_empty")
+
+    untagged_alarms = [
+        {"wafer_id": "l3111", "experiment": "l31", "subsystem": "temperature"},
+        {"wafer_id": "l3120", "experiment": "l31", "subsystem": "rf_match"},
+    ]
+    # No chamber -> tool_experiment_top
+    top_no_ch, mode_no_ch = fdc_client._select_alarm_for_chamber(untagged_alarms, "l31", "ETCH-02", "", mapping)
+    assert mode_no_ch == "tool_experiment_top" and top_no_ch["wafer_id"] == "l3111"
+    # chamber_wafer_map match & miss
+    top_prof, mode_prof = fdc_client._select_alarm_for_chamber(untagged_alarms, "l31", "ETCH-02", "CH-B", mapping)
+    assert mode_prof == "chamber_profile_match" and top_prof["wafer_id"] == "l3120"
+    assert fdc_client._select_alarm_for_chamber(
+        [{"wafer_id": "l3199", "experiment": "l31"}], "l31", "ETCH-02", "CH-B", mapping
+    ) == (None, "chamber_no_alarm")
+    # chamber_subsystems match -> fallback untagged -> no untagged
+    top_sub, mode_sub = fdc_client._select_alarm_for_chamber(untagged_alarms, "l31", "ETCH-02", "CH-C", mapping)
+    assert mode_sub == "chamber_subsystem_match" and top_sub["wafer_id"] == "l3120"
+    top_untag, mode_untag = fdc_client._select_alarm_for_chamber(
+        [{"wafer_id": "l3101", "experiment": "l31"}], "l31", "ETCH-02", "CH-A", mapping
+    )
+    assert mode_untag == "experiment_top_alarm" and top_untag["wafer_id"] == "l3101"
+
+    assert fdc_client._extract_cases_from_payload("unexpected") == []
+
+    # 3. Sync & Async: cases fetch error tolerance, root/symptom split without upstream_subs, empty async alarms, sync ReadTimeout
+    mode = "ok_without_causal_and_cases_fail"
+
+    class _SyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def get(self, url: str, params=None):
+            if mode == "timeout":
+                raise httpx.ReadTimeout("sync fdc timeout")
+            if url.endswith("/api/alarms"):
+                return _MockResponse([{"wafer_id": "l3120", "experiment": "l31", "chamber_id": "CH-B", "health_index": 40.0}])
+            if url.endswith("/api/wafers/l3120"):
+                return _MockResponse(
+                    {
+                        "top_contributors": [
+                            {"variable": "S1", "subsystem": "vacuum", "step": 1, "z_score": 5.0},
+                            {"variable": "S2", "subsystem": "rf", "step": 2, "z_score": 4.0},
+                            {"variable": "S3", "subsystem": "temp", "step": 3, "z_score": 3.0},
+                        ],
+                        "multivariate": {"t2": 20.0, "spe": 5.0, "is_mv_anomaly": False},
+                    }
+                )
+            if url.endswith("/api/knowledge/cases"):
+                raise RuntimeError("cases unavailable")
+            raise AssertionError(url)
+
+    class _AsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url: str, params=None):
+            if mode == "async_empty":
+                return _MockResponse([])
+            if url.endswith("/api/alarms"):
+                return _MockResponse([{"wafer_id": "l3120", "experiment": "l31", "chamber_id": "CH-B", "health_index": 40.0}])
+            if url.endswith("/api/wafers/l3120"):
+                return _MockResponse({"top_contributors": [{"variable": "S1", "z_score": 4.1}]})
+            if url.endswith("/api/knowledge/cases"):
+                raise RuntimeError("async cases unavailable")
+            raise AssertionError(url)
+
+    monkeypatch.setattr(fdc_client.httpx, "Client", _SyncClient)
+    monkeypatch.setattr(fdc_client.httpx, "AsyncClient", _AsyncClient)
+
+    sync_res = query_fdc_equipment_sync("ETCH_MAIN", "ETCH-02", "CH-B")
+    assert sync_res["status"] == "anomaly_detected"
+    assert len(sync_res["root_cause_sensors"]) == 2
+    assert len(sync_res["downstream_sensors"]) == 1
+    assert sync_res["related_cases"] == []
+
+    async_cases_err = asyncio.run(query_fdc_equipment_async("ETCH_MAIN", "ETCH-02", "CH-B"))
+    assert async_cases_err["status"] == "anomaly_detected"
+    assert async_cases_err["related_cases"] == []
+
+    mode = "async_empty"
+    async_empty = asyncio.run(query_fdc_equipment_async("ETCH_MAIN", "ETCH-02", "CH-B"))
+    assert async_empty["status"] == "no_active_alarms"
+    assert async_empty["alarm_match_mode"] == "experiment_empty"
+
+    mode = "timeout"
+    sync_timeout = query_fdc_equipment_sync("ETCH_MAIN", "ETCH-02", "CH-B")
+    assert sync_timeout["connected"] is False
+    assert sync_timeout["status"] == "fdc_unreachable"

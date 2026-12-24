@@ -35,6 +35,18 @@ def test_readme_metrics_match_model_and_eval_reports() -> None:
     assert f"{e2e['total_cases']}/{e2e['total_cases']}" in readme
     assert str(load_test["qps"]) in readme
 
+    # M2/M3 capability highlights documented in README.md match actual implementation
+    for capability_token in (
+        "Benjamini-Hochberg FDR",
+        "bad-cases/replay",
+        "PITFALL-*",
+        "/api/hub/observability",
+        "fdc_equipment_bridge",
+        "FDC-01",
+        "CUSTOM_UPLOAD",
+    ):
+        assert capability_token in readme
+
 
 def test_agent_registry_benchmark_contract_and_error_rate_formatting() -> None:
     registry_jsx = (PROJECT_ROOT / "frontend" / "src" / "components" / "AgentRegistryView.jsx").read_text(encoding="utf-8")

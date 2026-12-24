@@ -483,3 +483,126 @@ def test_bad_case_replay_boundary_resilience_and_composite_dual_chamber(tmp_path
     api_data = api_resp.json()
     assert api_data["composite_lot_cases"] == 1
     assert api_data["items"][0]["composite_unmasked"] is True
+
+
+def test_bad_case_replay_missing_onnx_exceptions_and_helper_branches(tmp_path, monkeypatch) -> None:
+    from app.agent import bad_case_replay as replay_mod
+    from app.vision.onnx_infer import VisionPrediction, WaferOnnxClassifier
+
+    # 1. _safe_yield_pct & _format_suspect_entry branches
+    assert replay_mod._safe_yield_pct(True) is None
+    assert replay_mod._safe_yield_pct(False) is None
+    assert replay_mod._safe_yield_pct("   ") is None
+    assert replay_mod._safe_yield_pct("1e500") is None
+    assert replay_mod._safe_yield_pct(84.567) == 84.57
+    formatted = replay_mod._format_suspect_entry(
+        {
+            "step_id": "CMP_POLISH",
+            "tool_id": "CMP-01",
+            "chamber_id": "PLATEN-2",
+            "p_value": 0.001,
+            "p_value_fdr": 0.004,
+            "yield_delta_pct": -11.2,
+            "composite_adjusted": True,
+            "is_significant": True,
+            "residual_p_value_fdr": 0.008,
+        }
+    )
+    assert formatted["residual_p_value_fdr"] == 0.008
+
+    # 2. load_bad_cases_jsonl blank lines, explicit root_*, and limit clamping
+    jsonl_path = tmp_path / "extra.jsonl"
+    jsonl_path.write_text(
+        "\n"
+        + json.dumps(
+            {
+                "analysis_id": "A-1",
+                "wafer_id": "W-1",
+                "lot_id": "L-1",
+                "root_step": "ETCH_MAIN",
+                "root_tool": "ETCH-03",
+                "root_chamber": "CH-B",
+            }
+        )
+        + "\n"
+        + json.dumps({"analysis_id": "A-2", "wafer_id": "W-2", "lot_id": "L-2"})
+        + "\n",
+        encoding="utf-8",
+    )
+    capped = replay_mod.load_bad_cases_jsonl(jsonl_path, limit=0)
+    assert len(capped) == 1
+    assert capped[0]["root_tool"] == "ETCH-03"
+    assert len(replay_mod.load_bad_cases_jsonl(jsonl_path, limit=999)) == 2
+
+    # 3. Missing ONNX model degrades cleanly without raising
+    sdb = YmsSqliteStore(tmp_path / "onnx_missing.db")
+    ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    monkeypatch.setattr(
+        WaferOnnxClassifier,
+        "get_instance",
+        classmethod(lambda _cls, _cfg=None: (_ for _ in ()).throw(FileNotFoundError("no onnx"))),
+    )
+    res_no_onnx = replay_mod.run_bad_case_replay(
+        sdb,
+        ddb,
+        get_settings(),
+        bad_cases=[{"analysis_id": "B-1", "wafer_id": "LOT-202612-01-W01", "lot_id": "LOT-202612-01"}],
+        limit=5,
+    )
+    assert res_no_onnx["onnx_available"] is False
+    assert res_no_onnx["replayed_with_duckdb"] == 0
+    assert res_no_onnx["skipped_missing_wafer"] == 1
+
+    # 4. DuckDB/commonality generic exceptions & truth-mismatch / missing true_pattern branches
+    class _StubClf:
+        def predict(self, _wm, settings=None):
+            return VisionPrediction(
+                top1_label="Scratch",
+                top1_prob=0.91,
+                top2_label="Edge-Ring",
+                top2_prob=0.05,
+                margin=0.86,
+                probabilities={"Scratch": 0.91},
+                needs_vlm_review=False,
+                vlm_trigger_reasons=[],
+                inference_ms=1.0,
+                feature_summary={},
+                feature_vector=[0.0] * 28,
+            )
+
+    monkeypatch.setattr(WaferOnnxClassifier, "get_instance", classmethod(lambda _cls, _cfg=None: _StubClf()))
+    monkeypatch.setattr(
+        replay_mod,
+        "run_lot_commonality_analysis",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("commonality failure")),
+    )
+
+    class _FakeDuckDB:
+        db_path = None
+
+        def get_wafer_record(self, wafer_id: str):
+            if wafer_id == "W-ERR":
+                raise RuntimeError("duckdb read error")
+            if wafer_id == "W-MISMATCH":
+                return {"wafer_id": wafer_id, "yield_pct": 80.0, "true_pattern": "Edge-Ring", "wafer_map": [[1, 2], [2, 1]]}
+            return {"wafer_id": wafer_id, "yield_pct": 82.0, "true_pattern": None, "wafer_map": [[1, 2], [2, 1]]}
+
+    res_mix = replay_mod.run_bad_case_replay(
+        sdb,
+        _FakeDuckDB(),  # type: ignore[arg-type]
+        get_settings(),
+        bad_cases=[
+            {"analysis_id": "M-1", "wafer_id": "W-MISMATCH", "lot_id": "LOT-ERR", "predicted_pattern": "Edge-Ring"},
+            {"analysis_id": "M-2", "wafer_id": "W-NOTRUTH", "lot_id": "LOT-ERR", "predicted_pattern": "Scratch"},
+            {"analysis_id": "M-3", "wafer_id": "W-ERR", "lot_id": "LOT-ERR", "rejection_reason": ""},
+        ],
+        limit=10,
+    )
+    assert res_mix["replayed_with_duckdb"] == 2
+    assert res_mix["skipped_missing_wafer"] == 1
+    assert res_mix["truth_evaluated_count"] == 1
+    assert res_mix["onnx_truth_match_count"] == 0
+    assert res_mix["onnx_truth_match_rate"] == 0.0
+    assert res_mix["items"][0]["onnx_matches_truth"] is False
+    assert res_mix["items"][1]["onnx_matches_truth"] is None
+    assert res_mix["items"][0]["replay_top_suspect"] is None

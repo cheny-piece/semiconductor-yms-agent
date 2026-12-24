@@ -19,13 +19,14 @@ flowchart LR
   VER --> UI["React + Vite + Tailwind 工作台<br/>亮/暗主题 · 交互式晶圆图 · HITL 案例库 · 8D导出"]
 ```
 
-## 5 大技术亮点
+## 6 大技术亮点
 
 1. **大小模型协同视觉路由（ONNX + VLM）**：基于 28 维晶圆空间特征（径向环密度、方位扇区熵、连通域主轴长宽比、4 方向划痕投影、复合缺陷指标）训练并导出 **7.1 MB（7,308.8 KB）** CPU ONNX 模型（8,942 片真实 WM-811K 训练 / 1,773 片测试 `Macro-F1 = 0.9222`；消融集 `P50 = 1.67 ms`）；正常晶圆走 **0-Token 快路径（`1.5 ms`）**，仅将 **35.2%** 低置信度/复合缺陷样本路由至 VLM 复核（较纯 VLM 降本 **64.8%**）。
-2. **确定性 MES 共性归因引擎**：对批次全量 `(step_id, tool_id, chamber_id)` 构建 2×2 列联表并运行 **Fisher 精确检验**，22ms 内输出带 `STAT-01..` 证据 ID 的 Top-K 嫌疑机台矩阵。
-3. **受控只读 Text-to-SQL（DuckDB + `sqlglot` AST 护栏）**：Agent 自主写 SQL 跨视图下钻 WAT 电性参数与机台 PM 历史；所有查询经 `sqlglot` AST 强校验（仅允许单条 `SELECT` 访问 4 个白名单视图，拦截全部写/DDL/系统语句与 DuckDB 文件读取函数，自动限制 `LIMIT <= 50`）。
-4. **证据链防幻觉校验 + 有界自修复**：后端强校验 JSON Schema 与所有 `evidence_ids` 真实性；校验失败触发最多 1 次有界 Reflection 自修复，彻底失败或无 API Key 时自动降级为确定性规则报告。
-5. **HITL 闭环与 8D 报告导出**：支持亮/暗双主题、一键体验典型场景、交互式可缩放 Canvas 晶圆图、实时 SSE SQL 轨迹展示、一键导出 Markdown 8D 报告，以及「确认归因并沉淀案例」回流至 SQLite WAL `Case Memory`。
+2. **确定性 MES 共性归因引擎（BH-FDR + 复合双腔室去掩蔽）**：对批次全量 `(step_id, tool_id, chamber_id)` 构建 2×2 列联表运行 **Fisher 精确检验**，并引入 **Benjamini-Hochberg FDR** 多重检验校正与**复合双腔室残差去掩蔽/良率差去稀释**，输出带 `STAT-01..`、`p_value_fdr` 与 `composite_adjusted` 标记的 Top-K 嫌疑机台矩阵。
+3. **受控只读 Text-to-SQL（DuckDB + `sqlglot` AST 护栏）**：Agent 自主写 SQL 跨视图下钻 WAT 电性参数与机台 PM 历史；所有查询经 `sqlglot` AST 强校验（仅允许单条 `SELECT` 访问 4 个白名单视图，拦截全部写/DDL/系统语句、`generate_series`/`range` 序列函数与 DuckDB 文件读取函数，自动限制 `LIMIT <= 50` 与 `memory_limit='256MB'`）。
+4. **证据链 + 实体落地双校验 & 有界自修复**：后端强校验 JSON Schema、所有 `evidence_ids` 真实性与 `(step_id, tool_id, chamber_id)` 实体落地性；校验失败触发最多 1 次有界 Reflection 自修复，彻底失败或无 API Key / 触发日熔断时自动降级为确定性规则报告。
+5. **YMS ↔ FDC 跨系统协同与在线可观测性**：基于 [`config/agent_registry.json`](config/agent_registry.json) `fdc_equipment_bridge` 动态映射刻蚀探针（如 `ETCH-02`→`l31`、`ETCH-03`→`l29`），按腔室精准匹配传感器告警并零开销拦截非刻蚀工序误调用；支持 8D 报告自动内嵌 `FDC-01` 上游根因传感器与 PCA `T²/SPE` 摘要，并在注册中心通过 `/api/hub/observability` 实时监控当日 LLM/VLM 原子配额余量、0-Token 快路径占比、VLM 路由率、人工确认率及延迟/Token 趋势。
+6. **HITL 闭环、Bad Case 回放飞轮与 8D 导出**：支持亮/暗双主题、交互式高分屏 Canvas 晶圆图、`CUSTOM_UPLOAD` 晶圆矩阵快照持久化回看、多轮追问（Markdown 加粗安全渲染）与一键导出 Markdown 8D 报告；人工确认案例回流 `Case Memory`，驳回记录通过 `/api/yms/analyses/bad-cases.jsonl` 与 `/api/yms/analyses/bad-cases/replay` 驱动离线回放评测，并自动将 `PITFALL-*` 避坑警示注入后续 RAG 检索。
 
 ---
 
@@ -82,6 +83,7 @@ cd frontend; npm install; npm run build; cd ..
 .\.venv\Scripts\python.exe -m scripts.eval_sql_trajectory
 .\.venv\Scripts\python.exe -m scripts.eval_e2e
 .\.venv\Scripts\python.exe -m scripts.load_test
+.\.venv\Scripts\python.exe -m scripts.replay_bad_cases
 ```
 
 ### 3. Docker 单容器部署（端口 `8002`）
