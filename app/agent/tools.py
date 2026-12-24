@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+from copy import deepcopy
 import math
 from typing import Any
 
 from app.analytics.duckdb_store import SqlGuardError, YmsDuckDBStore
 from app.agent.knowledge import search_knowledge_and_cases
+from app.config import Settings
 from app.db.sqlite_store import YmsSqliteStore
-from app.hub.fdc_client import query_fdc_equipment_sync
+from app.hub.fdc_client import (
+    list_fdc_bridge_targets,
+    query_fdc_equipment_sync,
+    resolve_fdc_bridge_mapping,
+)
 
 DUCKDB_SCHEMA_HINT = """
 可用只读 DuckDB 视图（仅允许 SELECT 查询这 4 个视图，严禁写操作或查原表）：
@@ -16,7 +22,33 @@ DUCKDB_SCHEMA_HINT = """
 4. v_wat_metrics(wafer_id, lot_id, vt_nmos_mv, contact_res_ohm, gate_ox_bdv_v, edge_cd_nm)
 """.strip()
 
-TOOL_SCHEMAS: list[dict[str, Any]] = [
+def _format_fdc_bridge_hint(settings: Settings | None = None) -> str:
+    targets = list_fdc_bridge_targets(settings=settings)
+    if not targets:
+        return "当前 config/agent_registry.json 未注册 FDC 探针映射，禁止盲目调用。"
+    items = []
+    for t in targets:
+        chs = "/".join(t["chambers"]) if t.get("chambers") else "*"
+        exp = t.get("preferred_experiment") or "-"
+        items.append(f"{t['step_id']}/{t['tool_id']}(腔室:{chs}->实验{exp})")
+    return f"仅允许调用已在 agent_registry.json 注册探针的刻蚀机台（{', '.join(items)}），非刻蚀工序或未注册机台将被拦截。"
+
+
+def build_tool_schemas(settings: Settings | None = None) -> list[dict[str, Any]]:
+    """Build tool schemas with dynamic FDC bridge targets from agent_registry.json."""
+    schemas = deepcopy(_BASE_TOOL_SCHEMAS)
+    fdc_hint = _format_fdc_bridge_hint(settings=settings)
+    for schema in schemas:
+        fn = schema.get("function") or {}
+        if fn.get("name") == "query_fdc_equipment_health":
+            fn["description"] = (
+                "跨服务调用 FDC（设备传感器波形排障 Agent）实时探针，获取嫌疑机台/腔室的底层传感器异常波形、PCA T²/SPE 与上游因果根因（FDC-01）。"
+                f"{fdc_hint} 调用时请尽量传入 chamber_id 以精准匹配该腔室告警。"
+            )
+    return schemas
+
+
+_BASE_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
@@ -84,20 +116,23 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "query_fdc_equipment_health",
             "description": (
                 "跨服务调用 FDC（设备传感器波形排障 Agent）实时探针，获取嫌疑机台/腔室的底层传感器异常波形、PCA T²/SPE 与上游因果根因。"
-                "当共性归因指向刻蚀机台（如 ETCH_MAIN / ETCH-03 / CH-B）时强烈建议调用以形成 YMS↔FDC 跨系统闭环证据（FDC-01）。"
+                "当共性归因指向已注册 FDC 探针的刻蚀机台时调用以形成 YMS↔FDC 跨系统闭环证据（FDC-01），并务必传入 chamber_id。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "step_id": {"type": "string", "description": "工序名，如 ETCH_MAIN"},
-                    "tool_id": {"type": "string", "description": "机台名，如 ETCH-03"},
-                    "chamber_id": {"type": "string", "description": "腔室名，如 CH-B"},
+                    "tool_id": {"type": "string", "description": "机台名，如 ETCH-03 或 ETCH-02"},
+                    "chamber_id": {"type": "string", "description": "腔室名，如 CH-A 或 CH-B"},
                 },
                 "required": ["step_id", "tool_id"],
             },
         },
     },
 ]
+
+
+TOOL_SCHEMAS: list[dict[str, Any]] = build_tool_schemas()
 
 
 class YmsToolExecutor:
@@ -109,11 +144,13 @@ class YmsToolExecutor:
         sqlite_store: YmsSqliteStore,
         current_wafer_id: str,
         current_feature_vec: list[float],
+        settings: Settings | None = None,
     ) -> None:
         self.duckdb_store = duckdb_store
         self.sqlite_store = sqlite_store
         self.current_wafer_id = current_wafer_id
         self.current_feature_vec = current_feature_vec
+        self.settings = settings
         self.sql_counter = 0
         self.hist_counter = 0
         self.sim_counter = 0
@@ -258,8 +295,35 @@ class YmsToolExecutor:
                     "error_type": "invalid_arguments",
                     "error": "Both 'step_id' and 'tool_id' must be non-empty strings.",
                 }
+            mapping = resolve_fdc_bridge_mapping(
+                step_id=step_id,
+                tool_id=tool_id,
+                chamber_id=chamber_id,
+                settings=self.settings,
+            )
+            if mapping is None:
+                return {
+                    "ok": False,
+                    "connected": False,
+                    "status": "not_connected",
+                    "error_type": "fdc_bridge_not_mapped",
+                    "step_id": step_id,
+                    "tool_id": tool_id,
+                    "chamber_id": chamber_id,
+                    "error": (
+                        f"已拦截无效 FDC 调用：工序 {step_id} / 机台 {tool_id}"
+                        + (f" / 腔室 {chamber_id}" if chamber_id else "")
+                        + " 未在 agent_registry.json 的 fdc_equipment_bridge 中注册探针映射（仅支持已注册的刻蚀机台）。"
+                    ),
+                    "supported_bridges": list_fdc_bridge_targets(settings=self.settings),
+                }
             try:
-                fdc_res = query_fdc_equipment_sync(step_id=step_id, tool_id=tool_id, chamber_id=chamber_id)
+                fdc_res = query_fdc_equipment_sync(
+                    step_id=step_id,
+                    tool_id=tool_id,
+                    chamber_id=chamber_id,
+                    settings=self.settings,
+                )
             except Exception as exc:
                 return {
                     "ok": False,

@@ -10,22 +10,195 @@ from app.http_pool import borrow_sync_client
 from app.hub.registry import load_registry_config
 
 
+def _load_fdc_bridge_config(settings: Settings | None = None) -> dict[str, Any]:
+    cfg = settings or get_settings()
+    try:
+        raw = load_registry_config(cfg.registry_path)
+    except (FileNotFoundError, OSError, ValueError):
+        return {}
+    bridge = raw.get("fdc_equipment_bridge")
+    return bridge if isinstance(bridge, dict) else {}
+
+
+def list_fdc_bridge_targets(settings: Settings | None = None) -> list[dict[str, Any]]:
+    """Return normalized FDC equipment bridge mappings from agent_registry.json."""
+    bridge = _load_fdc_bridge_config(settings=settings)
+    targets: list[dict[str, Any]] = []
+    for raw_step, step_map in bridge.items():
+        if not isinstance(step_map, dict):
+            continue
+        step_id = str(raw_step).strip().upper()
+        for raw_tool, tool_info in step_map.items():
+            if not isinstance(tool_info, dict):
+                continue
+            tool_id = str(raw_tool).strip().upper()
+            chambers = [
+                str(c).strip().upper()
+                for c in (tool_info.get("chambers") or [])
+                if str(c).strip()
+            ]
+            raw_ch_exps = tool_info.get("chamber_experiments")
+            chamber_experiments = (
+                {
+                    str(k).strip().upper(): str(v).strip()
+                    for k, v in raw_ch_exps.items()
+                    if str(k).strip() and str(v).strip()
+                }
+                if isinstance(raw_ch_exps, dict)
+                else {}
+            )
+            targets.append(
+                {
+                    "step_id": step_id,
+                    "tool_id": tool_id,
+                    "profile_id": str(tool_info.get("profile_id") or "").strip(),
+                    "machine_model": str(tool_info.get("machine_model") or "").strip(),
+                    "preferred_experiment": str(tool_info.get("preferred_experiment") or "").strip(),
+                    "chambers": chambers,
+                    "chamber_experiments": chamber_experiments,
+                }
+            )
+    targets.sort(key=lambda item: (item["step_id"], item["tool_id"]))
+    return targets
+
+
 def resolve_fdc_bridge_mapping(
     step_id: str,
     tool_id: str,
     chamber_id: str = "",
     settings: Settings | None = None,
 ) -> dict[str, Any] | None:
-    cfg = settings or get_settings()
-    raw = load_registry_config(cfg.registry_path)
-    bridge = raw.get("fdc_equipment_bridge") or {}
-    step_map = bridge.get(step_id.strip().upper()) or {}
-    tool_info = step_map.get(tool_id.strip().upper())
+    step_norm = str(step_id or "").strip().upper()
+    tool_norm = str(tool_id or "").strip().upper()
+    ch_norm = str(chamber_id or "").strip().upper()
+    if not step_norm or not tool_norm:
+        return None
+
+    bridge = _load_fdc_bridge_config(settings=settings)
+    step_map = None
+    for k, v in bridge.items():
+        if str(k).strip().upper() == step_norm and isinstance(v, dict):
+            step_map = v
+            break
+    if not step_map:
+        return None
+
+    tool_info = None
+    for k, v in step_map.items():
+        if str(k).strip().upper() == tool_norm and isinstance(v, dict):
+            tool_info = v
+            break
     if not tool_info:
         return None
-    if chamber_id and tool_info.get("chambers") and chamber_id.strip().upper() not in tool_info["chambers"]:
+
+    chambers = [
+        str(c).strip().upper()
+        for c in (tool_info.get("chambers") or [])
+        if str(c).strip()
+    ]
+    if ch_norm and chambers and ch_norm not in chambers:
         return None
-    return tool_info
+
+    raw_ch_exps = tool_info.get("chamber_experiments")
+    chamber_experiments = (
+        {
+            str(k).strip().upper(): str(v).strip()
+            for k, v in raw_ch_exps.items()
+            if str(k).strip() and str(v).strip()
+        }
+        if isinstance(raw_ch_exps, dict)
+        else {}
+    )
+    preferred_exp = (
+        chamber_experiments.get(ch_norm)
+        if ch_norm and ch_norm in chamber_experiments
+        else str(tool_info.get("preferred_experiment") or "").strip()
+    )
+
+    resolved = dict(tool_info)
+    resolved["step_id"] = step_norm
+    resolved["tool_id"] = tool_norm
+    resolved["chamber_id"] = ch_norm
+    resolved["chambers"] = chambers
+    resolved["chamber_experiments"] = chamber_experiments
+    resolved["preferred_experiment"] = preferred_exp
+    resolved["bridge_source"] = "agent_registry.json"
+    return resolved
+
+
+def _select_alarm_for_chamber(
+    alarms: Any,
+    exp_name: str,
+    tool_id: str,
+    chamber_id: str,
+    mapping: dict[str, Any],
+) -> tuple[dict[str, Any] | None, str]:
+    """Select the best FDC alarm scoped by experiment, tool_id, and chamber_id."""
+    if not isinstance(alarms, list):
+        return None, "experiment_empty"
+
+    exp_norm = str(exp_name or "").strip().lower()
+    tool_norm = str(tool_id or "").strip().upper()
+    ch_norm = str(chamber_id or "").strip().upper()
+
+    scoped: list[dict[str, Any]] = []
+    for item in alarms:
+        if not isinstance(item, dict):
+            continue
+        item_exp = str(item.get("experiment") or "").strip().lower()
+        if exp_norm and item_exp and item_exp != exp_norm:
+            continue
+        item_tool = str(item.get("tool_id") or item.get("tool") or "").strip().upper()
+        if tool_norm and item_tool and item_tool != tool_norm:
+            continue
+        scoped.append(item)
+
+    if not scoped:
+        return None, "experiment_empty"
+
+    if not ch_norm:
+        return scoped[0], "tool_experiment_top"
+
+    tagged = [a for a in scoped if str(a.get("chamber_id") or a.get("chamber") or "").strip()]
+    exact = [
+        a
+        for a in tagged
+        if str(a.get("chamber_id") or a.get("chamber") or "").strip().upper() == ch_norm
+    ]
+    if exact:
+        return exact[0], "chamber_exact"
+
+    if tagged and len(tagged) == len(scoped):
+        return None, "chamber_no_alarm"
+
+    # Optional chamber->wafer or chamber->subsystem hints in agent_registry.json
+    ch_wafer_map = mapping.get("chamber_wafer_map")
+    if isinstance(ch_wafer_map, dict):
+        norm_wmap = {
+            str(k).strip().upper(): {str(w).strip().lower() for w in (v if isinstance(v, list) else [v])}
+            for k, v in ch_wafer_map.items()
+        }
+        if ch_norm in norm_wmap:
+            matched_w = [a for a in scoped if str(a.get("wafer_id") or "").strip().lower() in norm_wmap[ch_norm]]
+            if matched_w:
+                return matched_w[0], "chamber_profile_match"
+            return None, "chamber_no_alarm"
+
+    ch_sub_map = mapping.get("chamber_subsystems")
+    if isinstance(ch_sub_map, dict):
+        norm_smap = {
+            str(k).strip().upper(): {str(s).strip().lower() for s in (v if isinstance(v, list) else [v])}
+            for k, v in ch_sub_map.items()
+        }
+        if ch_norm in norm_smap:
+            matched_s = [a for a in scoped if str(a.get("subsystem") or "").strip().lower() in norm_smap[ch_norm]]
+            if matched_s:
+                return matched_s[0], "chamber_subsystem_match"
+
+    untagged = [a for a in scoped if not str(a.get("chamber_id") or a.get("chamber") or "").strip()]
+    if untagged:
+        return untagged[0], "experiment_top_alarm"
+    return None, "chamber_no_alarm"
 
 
 def query_fdc_equipment_sync(
@@ -44,39 +217,52 @@ def query_fdc_equipment_sync(
             "step_id": step_id,
             "tool_id": tool_id,
             "chamber_id": chamber_id,
+            "bridge_source": "agent_registry.json",
             "message": (
-                f"工序 {step_id} / 机台 {tool_id} 暂未接入 FDC 实时传感器探针"
-                "（当前已接入 ETCH_MAIN 刻蚀 LAM 9600 探针，其他工序可通过 config/agent_registry.json 插件式扩展）。"
+                f"工序 {step_id} / 机台 {tool_id}"
+                + (f" / 腔室 {chamber_id}" if chamber_id else "")
+                + " 暂未接入 FDC 实时传感器探针"
+                "（当前仅对 config/agent_registry.json fdc_equipment_bridge 中注册的刻蚀机台开放探针联动）。"
             ),
         }
 
     base = cfg.fdc_base_url.rstrip("/")
+    exp_name = str(mapping.get("preferred_experiment") or "").strip()
     t0 = time.perf_counter()
     try:
         with borrow_sync_client(timeout=httpx.Timeout(connect=2.5, read=4.5, write=3.0, pool=2.5)) as client:
-            exp_name = mapping.get("preferred_experiment", "l29")
-            alarms_resp = client.get(f"{base}/api/alarms", params={"experiment": exp_name})
+            params = {"experiment": exp_name} if exp_name else None
+            alarms_resp = client.get(f"{base}/api/alarms", params=params)
             alarms_resp.raise_for_status()
             alarms = alarms_resp.json()
-            if not alarms:
-                alarms_resp = client.get(f"{base}/api/alarms")
-                alarms_resp.raise_for_status()
-                alarms = alarms_resp.json()
 
-            if not alarms:
+            top_alarm, match_mode = _select_alarm_for_chamber(
+                alarms=alarms,
+                exp_name=exp_name,
+                tool_id=mapping["tool_id"],
+                chamber_id=mapping["chamber_id"],
+                mapping=mapping,
+            )
+            if not top_alarm or not str(top_alarm.get("wafer_id") or "").strip():
+                msg = (
+                    f"FDC 实时探针在线（{mapping['tool_id']} / 实验 {exp_name or 'all'}），"
+                    f"当前腔室 {chamber_id or '-'} 未检出活跃传感器异常告警。"
+                )
                 return {
                     "connected": True,
                     "status": "no_active_alarms",
                     "step_id": step_id,
                     "tool_id": tool_id,
                     "chamber_id": chamber_id,
+                    "experiment": exp_name or None,
+                    "alarm_match_mode": match_mode,
+                    "bridge_source": "agent_registry.json",
                     "machine_model": mapping.get("machine_model"),
-                    "message": "FDC 实时探针在线，当前未检出活跃传感器异常告警。",
+                    "message": msg,
                     "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
                 }
 
-            top_alarm = alarms[0]
-            fdc_wid = str(top_alarm["wafer_id"])
+            fdc_wid = str(top_alarm["wafer_id"]).strip()
 
             wafer_resp = client.get(f"{base}/api/wafers/{fdc_wid}")
             wafer_resp.raise_for_status()
@@ -137,6 +323,8 @@ def query_fdc_equipment_sync(
             "tool_id": tool_id,
             "chamber_id": chamber_id,
             "machine_model": mapping.get("machine_model"),
+            "bridge_source": "agent_registry.json",
+            "alarm_match_mode": match_mode,
             "fdc_wafer_id": fdc_wid,
             "experiment": top_alarm.get("experiment", exp_name),
             "health_index": top_alarm.get("health_index", (detail.get("detection") or {}).get("health_index")),
@@ -166,6 +354,8 @@ def query_fdc_equipment_sync(
             "step_id": step_id,
             "tool_id": tool_id,
             "chamber_id": chamber_id,
+            "experiment": exp_name or None,
+            "bridge_source": "agent_registry.json",
             "machine_model": mapping.get("machine_model"),
             "error": f"{type(exc).__name__}: {exc}",
             "message": f"FDC 远端服务（{base}）当前不可达或超时，已自动降级不影响 YMS 归因。",

@@ -158,7 +158,17 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
             </div>
           )}
 
-          {data && data.connected && (
+          {data && data.connected && data.status === "no_active_alarms" && (
+            <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-300 dark:border-emerald-500/40 text-emerald-900 dark:text-emerald-200 space-y-2">
+              <div className="font-semibold flex items-center gap-1.5">
+                <Activity className="w-4 h-4" />
+                FDC 实时探针在线 · 当前腔室无活跃告警
+              </div>
+              <p className="leading-relaxed opacity-90">{data.message}</p>
+            </div>
+          )}
+
+          {data && data.connected && data.status !== "no_active_alarms" && (
             <>
               <div className="grid grid-cols-3 gap-2.5">
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">

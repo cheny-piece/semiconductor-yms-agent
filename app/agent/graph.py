@@ -12,13 +12,14 @@ import numpy as np
 from langgraph.graph import END, StateGraph
 
 from app.agent.knowledge import search_knowledge_and_cases
-from app.agent.tools import DUCKDB_SCHEMA_HINT, TOOL_SCHEMAS, YmsToolExecutor
+from app.agent.tools import DUCKDB_SCHEMA_HINT, YmsToolExecutor, build_tool_schemas
 from app.agent.verifier import build_deterministic_fallback_report, collect_valid_entities, verify_report
 from app.analytics.commonality import run_lot_commonality_analysis
 from app.analytics.duckdb_store import YmsDuckDBStore
 from app.config import Settings, get_settings
 from app.db.sqlite_store import YmsSqliteStore
 from app.http_pool import borrow_async_client
+from app.hub.fdc_client import list_fdc_bridge_targets, resolve_fdc_bridge_mapping
 from app.vision.onnx_infer import VisionPrediction, WaferOnnxClassifier
 from app.vision.vlm_reviewer import review_wafer_with_vlm
 
@@ -78,7 +79,7 @@ SYSTEM_PROMPT = f"""你是半导体晶圆厂资深 YMS（良率管理系统）�
 {DUCKDB_SCHEMA_HINT}
 
 严格规则：
-- 最多调用 3~4 次只读工具来交叉验证嫌疑机台（比如查嫌疑腔室 vs 其他腔室的 WAT 指标差异、查该机台近期 RF 时长与 PM 记录、查对应缺陷机理手册；若嫌疑工序为刻蚀 ETCH_MAIN，请调用 `query_fdc_equipment_health` 联动 FDC 设备波形服务拉取底层传感器异常证据 `FDC-01`）。
+- 最多调用 3~4 次只读工具来交叉验证嫌疑机台（比如查嫌疑腔室 vs 其他腔室的 WAT 指标差异、查该机台近期 RF 时长与 PM 记录、查对应缺陷机理手册；仅当嫌疑工序/机台命中上下文 `fdc_bridge_targets` 或 `matched_fdc_bridges` 中的刻蚀探针映射时，才调用 `query_fdc_equipment_health` 并务必传入 `step_id`、`tool_id` 与 `chamber_id` 拉取 `FDC-01`；对 CVD/CMP/LITHO 等非刻蚀或未注册探针的工序严禁无效调用 FDC 工具）。
 - **绝对禁止编造任何未出现在工具返回或初始证据中的 `evidence_id`、机台名、腔室名或数字**；未调用 `search_yms_knowledge` 时严禁引用 `KB-*` 或 `CASE-*`。
 - 当 `is_composite` 为 `true` 时，请在 `root_cause_hypotheses` 中尽量分别归因各缺陷分量对应的嫌疑工序/机台/腔室（每条假设的 `step_id`/`tool_id`/`chamber_id` 必须严格来自共性统计或工具实测证据）。
 - 当收集够证据后，直接输出**严格 JSON 对象**（不要 Markdown 代码块，不要多余解释），字段结构如下：
@@ -170,7 +171,7 @@ async def _call_deepseek_chat(
         "max_tokens": 1500,
     }
     if with_tools:
-        payload["tools"] = TOOL_SCHEMAS
+        payload["tools"] = build_tool_schemas(settings=settings)
         payload["tool_choice"] = "auto"
     elif json_mode:
         payload["response_format"] = {"type": "json_object"}
@@ -405,6 +406,7 @@ async def stream_yms_analysis(
         sqlite_store=sdb,
         current_wafer_id=wafer_id,
         current_feature_vec=pred.feature_vector,
+        settings=cfg,
     )
     executor.register_evidence("ONNX-01", onnx_payload)
     if vlm_result:
@@ -432,6 +434,32 @@ async def stream_yms_analysis(
         fallback_reason = "daily_llm_circuit_breaker"
     else:
         yield {"event": "stage", "data": {"analysis_id": analysis_id, "node": "investigator_agent", "message": f"DeepSeek Agent ({cfg.deepseek_model}) 正在自主调用只读 SQL 与知识工具求证..."}}
+        fdc_bridge_targets = list_fdc_bridge_targets(settings=cfg)
+        top_suspects = (commonality.get("suspects") or [])[:4]
+        sig_suspects = [s for s in top_suspects if isinstance(s, dict) and s.get("is_significant")]
+        bridge_candidates = sig_suspects if sig_suspects else top_suspects[:2]
+        matched_fdc_bridges: list[dict[str, Any]] = []
+        for s in bridge_candidates:
+            if not isinstance(s, dict):
+                continue
+            m = resolve_fdc_bridge_mapping(
+                step_id=str(s.get("step_id") or ""),
+                tool_id=str(s.get("tool_id") or ""),
+                chamber_id=str(s.get("chamber_id") or ""),
+                settings=cfg,
+            )
+            if m:
+                matched_fdc_bridges.append(
+                    {
+                        "evidence_id": s.get("evidence_id"),
+                        "step_id": m["step_id"],
+                        "tool_id": m["tool_id"],
+                        "chamber_id": m["chamber_id"],
+                        "preferred_experiment": m.get("preferred_experiment"),
+                        "machine_model": m.get("machine_model"),
+                        "is_significant": bool(s.get("is_significant")),
+                    }
+                )
         user_context = {
             "wafer_id": wafer_id,
             "lot_id": lot_id,
@@ -451,7 +479,9 @@ async def stream_yms_analysis(
                 "abnormal_wafers": commonality.get("abnormal_wafers", 0),
                 "normal_wafers": commonality.get("normal_wafers", 0),
             },
-            "commonality_top_suspects": (commonality.get("suspects") or [])[:4],
+            "commonality_top_suspects": top_suspects,
+            "fdc_bridge_targets": fdc_bridge_targets,
+            "matched_fdc_bridges": matched_fdc_bridges,
         }
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": SYSTEM_PROMPT},

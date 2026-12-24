@@ -132,9 +132,9 @@ function ToolCallCard({ tc }) {
     if (res.ok === false) return `安全护栏拦截 / 报错：${res.error}`;
     if (isSql) return `返回 ${res.row_count ?? rows.length} 行（${res.elapsed_ms ?? 0} ms）`;
     if (tc.tool === "query_fdc_equipment_health") {
-      return res.connected
-        ? `命中 FDC 晶圆 ${res.fdc_wafer_id} · 健康度 ${res.health_index} · Top ${res.top_variable}`
-        : res.message || "未接入 FDC 探针";
+      if (!res.connected) return res.message || res.error || "未接入 FDC 探针";
+      if (res.status === "no_active_alarms") return res.message || "FDC 在线，当前腔室无活跃告警";
+      return `命中 FDC 晶圆 ${res.fdc_wafer_id} · 健康度 ${res.health_index} · Top ${res.top_variable}`;
     }
     if (tc.tool === "inspect_commonality_detail") {
       return `拉取 ${res.step_id}/${res.tool_id} 近期 ${(res.recent_records || []).length} 条 PM 与良率记录`;
