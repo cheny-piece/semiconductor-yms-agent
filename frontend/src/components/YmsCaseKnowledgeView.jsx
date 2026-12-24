@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ArchiveRestore,
   ArrowUpRight,
@@ -90,6 +90,63 @@ export default function YmsCaseKnowledgeView({
   const [replayData, setReplayData] = useState(null);
   const [replayLoading, setReplayLoading] = useState(false);
   const [replayError, setReplayError] = useState("");
+
+  const revokeTriggerRefs = useRef({});
+  const revokeInputRef = useRef(null);
+  const rejectTriggerRefs = useRef({});
+  const rejectSelectRef = useRef(null);
+
+  const closeRevokePopover = (caseId, restoreFocus = false) => {
+    setRevokeTarget(null);
+    if (restoreFocus && caseId) {
+      window.setTimeout(() => {
+        const btn = revokeTriggerRefs.current[caseId];
+        if (btn && btn.isConnected && btn.getClientRects().length > 0) {
+          btn.focus({ preventScroll: true });
+        }
+      }, 0);
+    }
+  };
+
+  const closeRejectPopover = (analysisId, restoreFocus = false) => {
+    setRejectTargetId(null);
+    if (restoreFocus && analysisId) {
+      window.setTimeout(() => {
+        const btn = rejectTriggerRefs.current[analysisId];
+        if (btn && btn.isConnected && btn.getClientRects().length > 0) {
+          btn.focus({ preventScroll: true });
+        }
+      }, 0);
+    }
+  };
+
+  useEffect(() => {
+    if (!revokeTarget) return undefined;
+    const t = window.setTimeout(() => {
+      revokeInputRef.current?.focus({ preventScroll: true });
+    }, 0);
+    return () => window.clearTimeout(t);
+  }, [revokeTarget]);
+
+  useEffect(() => {
+    if (!rejectTargetId) return undefined;
+    const t = window.setTimeout(() => {
+      rejectSelectRef.current?.focus({ preventScroll: true });
+    }, 0);
+    return () => window.clearTimeout(t);
+  }, [rejectTargetId]);
+
+  useEffect(() => {
+    if (!revokeTarget && !rejectTargetId) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key !== "Escape" || e.isComposing) return;
+      e.preventDefault();
+      if (rejectTargetId) closeRejectPopover(rejectTargetId, true);
+      if (revokeTarget) closeRevokePopover(revokeTarget, true);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [revokeTarget, rejectTargetId]);
 
   const loadKb = async (q = "") => {
     setKbLoading(true);
@@ -301,7 +358,7 @@ export default function YmsCaseKnowledgeView({
   ];
 
   return (
-    <div className="p-5 max-w-[1500px] w-full mx-auto grid grid-cols-1 lg:grid-cols-12 gap-5">
+    <div className="p-3 sm:p-5 max-w-[1500px] w-full mx-auto grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5">
       {/* Left 7 cols: Knowledge Search (top) + Case Memory Governance (bottom) */}
       <section className="lg:col-span-7 space-y-4">
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 shadow-sm space-y-3">
@@ -335,13 +392,13 @@ export default function YmsCaseKnowledgeView({
               onChange={(e) => setKbQuery(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && loadKb(kbQuery)}
               placeholder="输入缺陷模式或工艺关键词（如 Edge-Ring 聚焦环 Scratch）"
-              className="flex-1 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs"
+              className="flex-1 min-w-0 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs"
             />
             <button
               type="button"
               onClick={() => loadKb(kbQuery)}
               disabled={kbLoading}
-              className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
+              className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {kbLoading ? "检索中..." : "检索"}
             </button>
@@ -409,7 +466,7 @@ export default function YmsCaseKnowledgeView({
               <BookOpen className="w-4 h-4 text-emerald-500" />
               YMS Case Memory 案例库治理（去重合并 · 软删除防记忆污染）
             </h3>
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => setCaseTab("active")}
@@ -512,7 +569,7 @@ export default function YmsCaseKnowledgeView({
                           </span>
                         )}
                       </div>
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
                           aria-expanded={isExpanded}
@@ -524,11 +581,20 @@ export default function YmsCaseKnowledgeView({
                         </button>
                         {!isRevoked ? (
                           <button
+                            ref={(el) => {
+                              if (el) revokeTriggerRefs.current[c.case_id] = el;
+                              else delete revokeTriggerRefs.current[c.case_id];
+                            }}
                             type="button"
                             aria-expanded={revokeTarget === c.case_id}
+                            aria-controls={`yms-revoke-panel-${c.case_id}`}
                             onClick={() => {
-                              setRevokeTarget(revokeTarget === c.case_id ? null : c.case_id);
-                              setRevokeReason("误操作沉淀或工艺已变更");
+                              if (revokeTarget === c.case_id) {
+                                closeRevokePopover(c.case_id, false);
+                              } else {
+                                setRevokeTarget(c.case_id);
+                                setRevokeReason("误操作沉淀或工艺已变更");
+                              }
                             }}
                             disabled={actionBusy}
                             className="px-2 py-0.5 rounded border border-red-300 dark:border-red-500/40 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 text-[11px] font-medium flex items-center gap-1 hover:bg-red-100 dark:hover:bg-red-900/40"
@@ -586,15 +652,34 @@ export default function YmsCaseKnowledgeView({
                     )}
 
                     {revokeTarget === c.case_id && !isRevoked && (
-                      <div className="mt-2.5 pt-2.5 border-t border-red-200 dark:border-red-900/50 flex flex-wrap items-center gap-2">
+                      <div
+                        id={`yms-revoke-panel-${c.case_id}`}
+                        role="region"
+                        aria-label={`作废案例 ${c.case_id} 确认`}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape" && !e.nativeEvent?.isComposing) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            closeRevokePopover(c.case_id, true);
+                          }
+                        }}
+                        className="mt-2.5 pt-2.5 border-t border-red-200 dark:border-red-900/50 flex flex-wrap items-center gap-2"
+                      >
                         <input
+                          ref={revokeInputRef}
                           id={`yms-revoke-reason-${c.case_id}`}
                           name={`yms-revoke-reason-${c.case_id}`}
                           aria-label="作废原因"
                           value={revokeReason}
                           onChange={(e) => setRevokeReason(e.target.value)}
-                          placeholder="输入作废原因（保留审计留痕）"
-                          className="flex-1 min-w-[200px] bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 rounded px-2.5 py-1 text-xs"
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && !e.nativeEvent?.isComposing && !actionBusy) {
+                              e.preventDefault();
+                              handleRevoke(c.case_id);
+                            }
+                          }}
+                          placeholder="输入作废原因（保留审计留痕 · Esc 取消）"
+                          className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[200px] bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 rounded px-2.5 py-1 text-xs"
                         />
                         <button
                           type="button"
@@ -606,7 +691,7 @@ export default function YmsCaseKnowledgeView({
                         </button>
                         <button
                           type="button"
-                          onClick={() => setRevokeTarget(null)}
+                          onClick={() => closeRevokePopover(c.case_id, true)}
                           className="px-2 py-1 rounded text-xs text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800"
                         >
                           取消
@@ -694,7 +779,7 @@ export default function YmsCaseKnowledgeView({
 
           {auditSummary && (
             <div className="space-y-2">
-              <div className="grid grid-cols-4 gap-1.5 text-center">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-center">
                 <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
                   <div className="text-[10px] text-slate-500">累计归因</div>
                   <div className="text-sm font-bold text-slate-800 dark:text-slate-100 font-mono">
@@ -744,7 +829,7 @@ export default function YmsCaseKnowledgeView({
                   <FlaskConical className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
                   Bad Case 离线回放预览（ONNX 真值复测 · PITFALL 避坑注入）
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
                     onClick={loadBadCaseReplay}
@@ -789,7 +874,7 @@ export default function YmsCaseKnowledgeView({
 
               {replayData && replayData.total_bad_cases > 0 && (
                 <div className="space-y-2.5">
-                  <div className="grid grid-cols-3 gap-1.5 text-center">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 text-center">
                     <div className="p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
                       <div className="text-[10px] text-slate-500">回放样本</div>
                       <div className="text-sm font-bold font-mono text-slate-800 dark:text-slate-100">
@@ -896,6 +981,11 @@ export default function YmsCaseKnowledgeView({
                                 {item.replay_top_suspect.p_value_fdr != null
                                   ? ` (q=${Number(item.replay_top_suspect.p_value_fdr).toExponential(1)})`
                                   : ""}
+                              </span>
+                            )}
+                            {item.composite_unmasked && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300 font-semibold">
+                                复合双腔室 ({(item.replay_significant_suspects || []).length})
                               </span>
                             )}
                             {(item.pitfall_evidence_ids || []).map((pid) => (
@@ -1057,7 +1147,7 @@ export default function YmsCaseKnowledgeView({
                         )}
 
                         {a.linked_case_id && (
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <span className="text-slate-500">已沉淀案例：</span>
                             <button
                               type="button"
@@ -1084,11 +1174,20 @@ export default function YmsCaseKnowledgeView({
                           )}
                           {a.status !== "fast_pass" && a.status !== "rejected" && (
                             <button
+                              ref={(el) => {
+                                if (el) rejectTriggerRefs.current[a.analysis_id] = el;
+                                else delete rejectTriggerRefs.current[a.analysis_id];
+                              }}
                               type="button"
                               aria-expanded={rejectTargetId === a.analysis_id}
+                              aria-controls={`yms-reject-panel-${a.analysis_id}`}
                               onClick={() => {
-                                setRejectTargetId(rejectTargetId === a.analysis_id ? null : a.analysis_id);
-                                setRejectReason(REJECT_REASONS[0]);
+                                if (rejectTargetId === a.analysis_id) {
+                                  closeRejectPopover(a.analysis_id, false);
+                                } else {
+                                  setRejectTargetId(a.analysis_id);
+                                  setRejectReason(REJECT_REASONS[0]);
+                                }
                               }}
                               disabled={isBusy}
                               className="px-2 py-1 rounded-md bg-white dark:bg-slate-800 hover:bg-red-50 dark:hover:bg-red-900/40 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 flex items-center gap-1"
@@ -1119,14 +1218,27 @@ export default function YmsCaseKnowledgeView({
                         </div>
 
                         {rejectTargetId === a.analysis_id && (
-                          <div className="pt-2 border-t border-red-200 dark:border-red-900/50 flex flex-wrap items-center gap-1.5">
+                          <div
+                            id={`yms-reject-panel-${a.analysis_id}`}
+                            role="region"
+                            aria-label={`驳回记录 ${a.analysis_id} 确认`}
+                            onKeyDown={(e) => {
+                              if (e.key === "Escape" && !e.nativeEvent?.isComposing) {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                closeRejectPopover(a.analysis_id, true);
+                              }
+                            }}
+                            className="pt-2 border-t border-red-200 dark:border-red-900/50 flex flex-wrap items-center gap-1.5"
+                          >
                             <select
+                              ref={rejectSelectRef}
                               id={`yms-inline-reject-${a.analysis_id}`}
                               name={`yms-inline-reject-${a.analysis_id}`}
                               aria-label="选择驳回原因"
                               value={rejectReason}
                               onChange={(e) => setRejectReason(e.target.value)}
-                              className="bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 rounded px-2 py-1 text-[11px]"
+                              className="w-full sm:w-auto max-w-full bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 rounded px-2 py-1 text-[11px]"
                             >
                               {REJECT_REASONS.map((r) => (
                                 <option key={r} value={r}>
@@ -1144,7 +1256,7 @@ export default function YmsCaseKnowledgeView({
                             </button>
                             <button
                               type="button"
-                              onClick={() => setRejectTargetId(null)}
+                              onClick={() => closeRejectPopover(a.analysis_id, true)}
                               className="px-2 py-1 rounded text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800"
                             >
                               取消

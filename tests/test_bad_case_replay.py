@@ -342,3 +342,144 @@ def test_replay_bad_cases_cli_export_and_offline_eval(tmp_path, monkeypatch) -> 
         assert False, "Expected FileNotFoundError for missing JSONL"
     except FileNotFoundError:
         pass
+
+
+def test_bad_case_replay_boundary_resilience_and_composite_dual_chamber(tmp_path, monkeypatch) -> None:
+    import duckdb
+    from app.agent.bad_case_replay import load_bad_cases_jsonl, run_bad_case_replay
+    from app.analytics.commonality import run_lot_commonality_analysis
+
+    sdb = YmsSqliteStore(tmp_path / "boundary_replay.db")
+    _seed_rejected_analysis(
+        sdb,
+        analysis_id="YMS-COMP-REJ-1",
+        wafer_id="COMP-LOT-W01",
+        lot_id="COMP-LOT",
+        predicted_pattern="Random",
+        step_id="LITHO_DUV",
+        tool_id="SCAN-03",
+        chamber_id="STAGE-1",
+        reason="共性归因偏差",
+        note="复合双腔室应同时检出 ETCH-03 CH-B 与 CMP-01 PLATEN-2",
+    )
+
+    # 1. Missing DuckDB file degrades gracefully (no FileNotFoundError) in both API helper & CLI
+    missing_ddb = YmsDuckDBStore(tmp_path / "missing_yms.duckdb")
+    missing_cfg = replace(get_settings(), sqlite_path=tmp_path / "boundary_replay.db", duckdb_path=tmp_path / "missing_yms.duckdb")
+    missing_res = run_bad_case_replay(sdb, missing_ddb, missing_cfg, limit=10)
+    assert missing_res["total_bad_cases"] == 1
+    assert missing_res["duckdb_available"] is False
+    assert missing_res["replayed_with_duckdb"] == 0
+    assert missing_res["skipped_missing_wafer"] == 1
+    assert missing_res["pitfall_injected_count"] == 1
+    json.dumps(missing_res, allow_nan=False)
+
+    monkeypatch.setattr("scripts.replay_bad_cases.get_settings", lambda: missing_cfg)
+    cli_out = tmp_path / "missing_ddb_report.json"
+    cli_missing_res = replay_cli_main(["--limit", "0", "--out", str(cli_out)])
+    assert cli_missing_res["duckdb_available"] is False
+    assert cli_out.exists()
+
+    # 2. Corrupt JSONL lines, non-numeric/NaN/Inf/percent yield_pct, and non-dict rows are sanitized
+    dirty_jsonl = tmp_path / "dirty_bad_cases.jsonl"
+    dirty_jsonl.write_text(
+        "\n".join(
+            [
+                "{not-valid-json",
+                "12345",
+                json.dumps({"analysis_id": "A-STR-YLD", "wafer_id": "W-NONE", "lot_id": "CUSTOM_UPLOAD", "predicted_pattern": "Center", "yield_pct": "81.5%", "rejection_reason": "视觉误判"}),
+                json.dumps({"analysis_id": "A-BAD-YLD", "wafer_id": "W-BAD", "lot_id": "CUSTOM_UPLOAD", "predicted_pattern": "Donut", "yield_pct": "N/A", "rejection_reason": "工艺建议不准确"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    loaded = load_bad_cases_jsonl(dirty_jsonl, limit=20)
+    assert len(loaded) == 2
+    assert loaded[0]["yield_pct"] == 81.5
+    assert loaded[1]["yield_pct"] is None
+
+    nan_cases = loaded + [
+        {"analysis_id": "A-NAN", "wafer_id": "W-NAN", "lot_id": "CUSTOM_UPLOAD", "predicted_pattern": "Scratch", "yield_pct": float("nan")},
+        {"analysis_id": "A-INF", "wafer_id": "W-INF", "lot_id": "CUSTOM_UPLOAD", "predicted_pattern": "Loc", "yield_pct": float("inf")},
+        "not-a-dict",  # type: ignore[list-item]
+    ]
+    sanitized_res = run_bad_case_replay(sdb, missing_ddb, missing_cfg, bad_cases=nan_cases, limit=20)
+    assert sanitized_res["total_bad_cases"] == 4
+    assert [it["original_yield_pct"] for it in sanitized_res["items"]] == [81.5, None, None, None]
+    json.dumps(sanitized_res, allow_nan=False)
+
+    # 3. Synthetic DuckDB with composite dual-chamber lot + NULL/NaN yield_pct + corrupt empty wafer_map
+    comp_db = tmp_path / "comp_boundary.duckdb"
+    conn = duckdb.connect(str(comp_db))
+    conn.execute(
+        """
+        CREATE TABLE wafers (
+            wafer_id VARCHAR PRIMARY KEY, lot_id VARCHAR, slot_no INTEGER,
+            product_code VARCHAR, yield_pct DOUBLE, total_dies INTEGER,
+            fail_dies INTEGER, is_abnormal BOOLEAN, true_pattern VARCHAR,
+            is_composite BOOLEAN, created_date VARCHAR,
+            wafer_map_json VARCHAR, feature_vec_json VARCHAR
+        );
+        CREATE TABLE lot_routing (
+            lot_id VARCHAR, wafer_id VARCHAR, step_seq INTEGER,
+            step_id VARCHAR, tool_id VARCHAR, chamber_id VARCHAR,
+            recipe_id VARCHAR, process_time VARCHAR
+        );
+        CREATE VIEW v_wafer_summary AS
+        SELECT wafer_id, lot_id, slot_no, product_code, yield_pct, total_dies, fail_dies,
+               is_abnormal, true_pattern, is_composite, created_date FROM wafers;
+        CREATE VIEW v_lot_routing AS SELECT * FROM lot_routing;
+        """
+    )
+    wafer_rows = []
+    routing_rows = []
+    valid_map = json.dumps([[0, 1, 1, 0], [1, 2, 2, 1], [1, 2, 2, 1], [0, 1, 1, 0]])
+    for slot in range(1, 25):
+        wid = f"COMP-LOT-W{slot:02d}"
+        is_a = slot <= 8
+        is_b = 9 <= slot <= 16
+        is_abn = is_a or is_b
+        # Intentionally inject NULL yield_pct on slot 1 and empty corrupt map on slot 1 to verify resilience
+        yld = None if slot == 1 else (72.0 if is_a else (84.0 if is_b else 98.2))
+        wmap = "[]" if slot == 1 else valid_map
+        wafer_rows.append(
+            (wid, "COMP-LOT", slot, "N7_TEST", yld, 12, 4 if is_abn else 0, is_abn, "Edge-Ring" if is_abn else "none", is_abn, "2026-12-24", wmap, "[]")
+        )
+        routing_rows.append(("COMP-LOT", wid, 20, "ETCH_MAIN", "ETCH-03" if is_a else "ETCH-02", "CH-B" if is_a else "CH-A", "RCP_E", "2026-12-24"))
+        routing_rows.append(("COMP-LOT", wid, 40, "CMP_POLISH", "CMP-01" if is_b else "CMP-02", "PLATEN-2" if is_b else "PLATEN-1", "RCP_C", "2026-12-24"))
+    conn.executemany("INSERT INTO wafers VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", wafer_rows)
+    conn.executemany("INSERT INTO lot_routing VALUES (?,?,?,?,?,?,?,?)", routing_rows)
+    conn.close()
+
+    comp_ddb = YmsDuckDBStore(comp_db)
+    commonality_res = run_lot_commonality_analysis(comp_ddb, lot_id="COMP-LOT", top_k=6)
+    assert commonality_res["composite_unmasked"] is True
+    sig_pairs = {(s["tool_id"], s["chamber_id"]) for s in commonality_res["suspects"] if s["is_significant"]}
+    assert ("ETCH-03", "CH-B") in sig_pairs
+    assert ("CMP-01", "PLATEN-2") in sig_pairs
+    json.dumps(commonality_res, allow_nan=False)
+
+    # Empty wafer_map on COMP-LOT-W01 is safely skipped while composite dual-chamber suspects are preserved
+    comp_cfg = replace(get_settings(), sqlite_path=tmp_path / "boundary_replay.db", duckdb_path=comp_db)
+    comp_replay = run_bad_case_replay(sdb, comp_ddb, comp_cfg, limit=10)
+    assert comp_replay["duckdb_available"] is True
+    assert comp_replay["replayed_with_duckdb"] == 0
+    assert comp_replay["skipped_missing_wafer"] == 1
+    assert comp_replay["composite_lot_cases"] == 1
+    item0 = comp_replay["items"][0]
+    assert item0["composite_unmasked"] is True
+    replay_pairs = {(s["tool_id"], s["chamber_id"]) for s in item0["replay_significant_suspects"]}
+    assert ("ETCH-03", "CH-B") in replay_pairs
+    assert ("CMP-01", "PLATEN-2") in replay_pairs
+    json.dumps(comp_replay, allow_nan=False)
+
+    # Write -> Read-Back via API endpoint with composite lot
+    monkeypatch.setattr(main_mod, "get_settings", lambda: comp_cfg)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    monkeypatch.setattr(main_mod.YmsDuckDBStore, "from_settings", lambda _cfg=None: comp_ddb)
+    api_resp = TestClient(app).get("/api/yms/analyses/bad-cases/replay?limit=10")
+    assert api_resp.status_code == 200
+    api_data = api_resp.json()
+    assert api_data["composite_lot_cases"] == 1
+    assert api_data["items"][0]["composite_unmasked"] is True

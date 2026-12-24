@@ -660,3 +660,42 @@ def test_custom_upload_wafer_snapshot_write_readback_and_replay_contracts(tmp_pa
     # 4. Frontend contract: App.jsx invokes extractWaferMapFromTrace in handleOpenAnalysisInWorkbench
     app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
     assert "extractWaferMapFromTrace(rec.trace, rec.report)" in app_jsx
+
+
+def test_fdc_drawer_focus_management_and_kb_popovers_a11y_contracts() -> None:
+    fdc_drawer = (FRONTEND_SRC / "components" / "FdcDrawer.jsx").read_text(encoding="utf-8")
+    kb_view = (FRONTEND_SRC / "components" / "YmsCaseKnowledgeView.jsx").read_text(encoding="utf-8")
+
+    # 1. FdcDrawer modal focus capture, initial focus, Tab trap, Esc close, and safe focus restore
+    for token in (
+        "dialogRef",
+        "closeBtnRef",
+        "previousFocusRef",
+        "skipRestoreFocusRef",
+        'aria-labelledby="fdc-drawer-title"',
+        'id="fdc-drawer-title"',
+        'e.key === "Escape"',
+        'e.key === "Tab"',
+        "prevEl.getClientRects().length > 0",
+        "prevEl.focus(",
+    ):
+        assert token in fdc_drawer
+
+    # 2. YmsCaseKnowledgeView inline revoke/reject popovers: Esc close, focus restore, ARIA & narrow-screen responsiveness
+    for token in (
+        "revokeTriggerRefs",
+        "revokeInputRef",
+        "rejectTriggerRefs",
+        "rejectSelectRef",
+        "closeRevokePopover",
+        "closeRejectPopover",
+        "yms-revoke-panel-",
+        "yms-reject-panel-",
+        'role="region"',
+        'e.key !== "Escape"',
+        "grid-cols-2 sm:grid-cols-4",
+        "grid-cols-1 sm:grid-cols-3",
+        "flex-1 min-w-0",
+        "composite_unmasked",
+    ):
+        assert token in kb_view

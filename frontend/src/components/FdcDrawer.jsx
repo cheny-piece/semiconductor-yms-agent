@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Activity, AlertTriangle, ExternalLink, Layers, Link2, Waves, X } from "lucide-react";
 
 const SUBSYSTEM_ZH = {
@@ -62,15 +62,77 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState(null);
   const [err, setErr] = useState("");
+  const dialogRef = useRef(null);
+  const closeBtnRef = useRef(null);
+  const previousFocusRef = useRef(null);
+  const skipRestoreFocusRef = useRef(false);
+  const isOpen = Boolean(target);
 
   useEffect(() => {
-    if (!target) return;
+    if (!isOpen) return undefined;
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusTimer = window.setTimeout(() => {
+      if (closeBtnRef.current && typeof closeBtnRef.current.focus === "function") {
+        closeBtnRef.current.focus({ preventScroll: true });
+      } else if (dialogRef.current && typeof dialogRef.current.focus === "function") {
+        dialogRef.current.focus({ preventScroll: true });
+      }
+    }, 0);
+    return () => {
+      window.clearTimeout(focusTimer);
+      const prevEl = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (
+        !skipRestoreFocusRef.current &&
+        prevEl &&
+        prevEl.isConnected &&
+        prevEl.getClientRects().length > 0 &&
+        typeof prevEl.focus === "function"
+      ) {
+        prevEl.focus({ preventScroll: true });
+      }
+      skipRestoreFocusRef.current = false;
+    };
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return undefined;
     const onKey = (e) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && !e.isComposing) {
+        e.preventDefault();
+        onClose();
+        return;
+      }
+      const container = dialogRef.current;
+      if (e.key === "Tab" && container) {
+        const focusables = Array.from(
+          container.querySelectorAll(
+            'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+          )
+        ).filter((el) => el instanceof HTMLElement && el.getClientRects().length > 0);
+        if (focusables.length === 0) {
+          e.preventDefault();
+          container.focus({ preventScroll: true });
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const activeEl = document.activeElement;
+        if (e.shiftKey) {
+          if (activeEl === first || !container.contains(activeEl)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (activeEl === last || !container.contains(activeEl)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [target, onClose]);
+  }, [isOpen, onClose]);
 
   useEffect(() => {
     if (!target) return;
@@ -109,27 +171,33 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
   return (
     <div className="fixed inset-0 z-40 flex justify-end bg-slate-950/40 backdrop-blur-[1px]" onClick={onClose}>
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
-        aria-label="FDC 跨服务机台波形与因果证据"
-        className="w-full max-w-lg bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 h-full flex flex-col shadow-2xl"
+        aria-labelledby="fdc-drawer-title"
+        className="w-full max-w-lg bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 h-full flex flex-col shadow-2xl focus:outline-none"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-          <div>
-            <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-slate-100">
-              <Link2 className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-              FDC 跨服务机台波形与因果证据
+        <div className="px-4 sm:px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div
+              id="fdc-drawer-title"
+              className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-slate-100"
+            >
+              <Link2 className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+              <span className="truncate">FDC 跨服务机台波形与因果证据</span>
             </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono">
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono truncate">
               {target.step_id} / {target.tool_id} / {target.chamber_id || "-"}
             </p>
           </div>
           <button
+            ref={closeBtnRef}
             type="button"
             onClick={onClose}
             aria-label="关闭 FDC 抽屉"
-            className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500"
+            className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
           >
             <X className="w-4 h-4" />
           </button>
@@ -170,7 +238,7 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
 
           {data && data.connected && data.status !== "no_active_alarms" && (
             <>
-              <div className="grid grid-cols-3 gap-2.5">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
                   <div className="text-[11px] text-slate-500">关联 FDC 晶圆</div>
                   <div className="text-sm font-bold font-mono text-indigo-700 dark:text-indigo-300 mt-0.5">
@@ -275,16 +343,17 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
           )}
         </div>
 
-        <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-50 dark:bg-slate-950">
+        <div className="px-4 sm:px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-50 dark:bg-slate-950">
           <span className="text-[11px] text-slate-500">证据契约：FDC-01 · 按 Esc 关闭</span>
           <button
             type="button"
             onClick={() => {
               const targetWid = data?.fdc_wafer_id || "";
+              skipRestoreFocusRef.current = true;
               onClose();
               onOpenFullFdc(targetWid);
             }}
-            className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5"
+            className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
           >
             <ExternalLink className="w-3.5 h-3.5" />
             带 {data?.fdc_wafer_id || "该晶圆"} 切入完整 FDC 工作台

@@ -1,10 +1,28 @@
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from scipy.stats import fisher_exact
 
 from app.analytics.duckdb_store import YmsDuckDBStore
+
+
+def _safe_yield_float(raw: Any) -> float | None:
+    """Parse yield percentage into a finite float, returning None for missing or non-numeric values."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        if isinstance(raw, str):
+            cleaned = raw.strip().rstrip("%").strip()
+            if not cleaned:
+                return None
+            val = float(cleaned)
+        else:
+            val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return val if math.isfinite(val) else None
 
 
 def _benjamini_hochberg(p_values: list[float]) -> list[float]:
@@ -51,8 +69,16 @@ def _evaluate_chamber_in_universe(
         p_val = float(p_raw)
         odds = 999.0 if odds_raw == float("inf") else float(odds_raw)
 
-    on_yields = [wafer_info[w]["yield_pct"] for w in u_w if w in wafer_info]
-    off_yields = [wafer_info[w]["yield_pct"] for w in universe if w not in u_w and w in wafer_info]
+    on_yields = [
+        wafer_info[w]["yield_pct"]
+        for w in u_w
+        if w in wafer_info and wafer_info[w]["yield_pct"] is not None
+    ]
+    off_yields = [
+        wafer_info[w]["yield_pct"]
+        for w in universe
+        if w not in u_w and w in wafer_info and wafer_info[w]["yield_pct"] is not None
+    ]
     mean_on = sum(on_yields) / len(on_yields) if on_yields else 0.0
     mean_off = sum(off_yields) / len(off_yields) if off_yields else mean_on
     yield_delta = round(mean_on - mean_off, 2)
@@ -101,7 +127,7 @@ def run_lot_commonality_analysis(
             }
 
         wafer_info = {
-            str(wid): {"yield_pct": float(yld), "is_abnormal": bool(abn)}
+            str(wid): {"yield_pct": _safe_yield_float(yld), "is_abnormal": bool(abn)}
             for wid, yld, abn in wafer_rows
         }
         abn_set = {w for w, info in wafer_info.items() if info["is_abnormal"]}
@@ -176,11 +202,12 @@ def run_lot_commonality_analysis(
     # When two independent chambers cause failures on disjoint or partially overlapping wafers,
     # each chamber's failures sit in the other's `b` cell and dilute `mean_yield_others`.
     composite_unmasked = False
-    mean_normal = (
-        sum(wafer_info[w]["yield_pct"] for w in norm_set) / len(norm_set)
-        if norm_set
-        else 0.0
-    )
+    normal_yields = [
+        wafer_info[w]["yield_pct"]
+        for w in norm_set
+        if wafer_info[w]["yield_pct"] is not None
+    ]
+    mean_normal = sum(normal_yields) / len(normal_yields) if normal_yields else 0.0
     if n_abn >= 5 and n_norm >= 2 and len(suspects) >= 2:
         anchor_idx = min(
             range(len(suspects)),
@@ -238,6 +265,7 @@ def run_lot_commonality_analysis(
                     clean_off_yields = [
                         wafer_info[w]["yield_pct"]
                         for w in (full_universe - chamber_items[idx_s][1] - competing_abn)
+                        if w in wafer_info and wafer_info[w]["yield_pct"] is not None
                     ]
                     mean_off_clean = (
                         sum(clean_off_yields) / len(clean_off_yields)
@@ -273,6 +301,7 @@ def run_lot_commonality_analysis(
                 clean_anchor_off = [
                     wafer_info[w]["yield_pct"]
                     for w in (full_universe - chamber_items[anchor_idx][1] - competing_for_anchor)
+                    if w in wafer_info and wafer_info[w]["yield_pct"] is not None
                 ]
                 mean_anchor_off = (
                     sum(clean_anchor_off) / len(clean_anchor_off)
