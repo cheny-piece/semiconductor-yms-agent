@@ -71,6 +71,7 @@ export default function YmsCaseKnowledgeView({
   const [kbHits, setKbHits] = useState([]);
   const [kbLoading, setKbLoading] = useState(false);
   const [kbSearched, setKbSearched] = useState(false);
+  const [kbError, setKbError] = useState("");
 
   const [recentAnalyses, setRecentAnalyses] = useState([]);
   const [auditSummary, setAuditSummary] = useState(null);
@@ -86,12 +87,17 @@ export default function YmsCaseKnowledgeView({
   const loadKb = async (q = "") => {
     setKbLoading(true);
     setKbSearched(true);
+    setKbError("");
     try {
       const r = await fetch(`/api/yms/knowledge/search?q=${encodeURIComponent(q)}&top_k=5`);
-      if (r.ok) {
-        const d = await r.json();
-        setKbHits(d.results || []);
+      if (!r.ok) {
+        const d = await r.json().catch(() => ({}));
+        throw new Error(typeof d?.detail === "string" ? d.detail : `HTTP ${r.status}`);
       }
+      const d = await r.json();
+      setKbHits(d.results || []);
+    } catch (e) {
+      setKbError(`知识库检索失败：${e.message}`);
     } finally {
       setKbLoading(false);
     }
@@ -104,13 +110,15 @@ export default function YmsCaseKnowledgeView({
       const params = new URLSearchParams({ limit: "20" });
       if (st && st !== "all") params.set("status", st);
       const r = await fetch(`/api/yms/analyses?${params.toString()}`);
-      if (r.ok) {
-        const d = await r.json();
-        setRecentAnalyses(d.analyses || []);
-        if (d.summary) setAuditSummary(d.summary);
+      if (!r.ok) {
+        const d = await r.json().catch(() => ({}));
+        throw new Error(typeof d?.detail === "string" ? d.detail : `HTTP ${r.status}`);
       }
-    } catch {
-      // ignore
+      const d = await r.json();
+      setRecentAnalyses(d.analyses || []);
+      if (d.summary) setAuditSummary(d.summary);
+    } catch (e) {
+      setAuditActionMsg({ text: `审计队列加载失败：${e.message}`, isError: true });
     } finally {
       setAuditLoading(false);
     }
@@ -271,12 +279,14 @@ export default function YmsCaseKnowledgeView({
             <div className="flex flex-wrap items-center gap-1">
               {KB_QUICK_TAGS.map((tag) => (
                 <button
+                  type="button"
                   key={tag}
+                  disabled={kbLoading}
                   onClick={() => {
                     setKbQuery(tag);
                     loadKb(tag);
                   }}
-                  className="px-2 py-0.5 rounded-full bg-slate-100 hover:bg-indigo-100 dark:bg-slate-800 dark:hover:bg-indigo-500/20 text-[10px] text-slate-600 dark:text-slate-300"
+                  className="px-2 py-0.5 rounded-full bg-slate-100 hover:bg-indigo-100 dark:bg-slate-800 dark:hover:bg-indigo-500/20 text-[10px] text-slate-600 dark:text-slate-300 disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {tag}
                 </button>
@@ -294,14 +304,20 @@ export default function YmsCaseKnowledgeView({
               className="flex-1 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs"
             />
             <button
+              type="button"
               onClick={() => loadKb(kbQuery)}
               disabled={kbLoading}
-              className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold disabled:opacity-50"
+              className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {kbLoading ? "检索中..." : "检索"}
             </button>
           </div>
-          {kbSearched && !kbLoading && kbHits.length === 0 && (
+          {kbError && (
+            <div className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-500/40 text-xs text-red-700 dark:text-red-200">
+              {kbError}
+            </div>
+          )}
+          {kbSearched && !kbLoading && !kbError && kbHits.length === 0 && (
             <div className="p-3 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 text-xs text-slate-500 text-center">
               未检索到与「{kbQuery.trim() || "当前条件"}」相关的工艺机理手册或生效案例。
             </div>
@@ -357,6 +373,7 @@ export default function YmsCaseKnowledgeView({
             </h3>
             <div className="flex items-center gap-1.5">
               <button
+                type="button"
                 onClick={() => setCaseTab("active")}
                 className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold transition ${
                   caseTab === "active"
@@ -367,6 +384,7 @@ export default function YmsCaseKnowledgeView({
                 生效中 ({activeCases.length})
               </button>
               <button
+                type="button"
                 onClick={() => setCaseTab("revoked")}
                 className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold transition ${
                   caseTab === "revoked"
@@ -377,11 +395,13 @@ export default function YmsCaseKnowledgeView({
                 已作废 ({revokedCases.length})
               </button>
               <button
+                type="button"
                 onClick={() => {
                   onRefreshCases();
                   loadRecentAnalyses(auditFilter);
                 }}
-                className="px-2 py-0.5 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 flex items-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-800"
+                disabled={auditLoading}
+                className="px-2 py-0.5 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 flex items-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <RefreshCw className={`w-3 h-3 ${auditLoading ? "animate-spin" : ""}`} />
                 刷新
@@ -571,7 +591,7 @@ export default function YmsCaseKnowledgeView({
               0-Token 快路径: <span className="font-bold">≥ 96%</span>
             </div>
             <div className="p-2 rounded bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-              Fisher 共性显著: <span className="font-bold">p &lt; 0.05</span>
+              BH-FDR 显著: <span className="font-bold">q &lt; 0.05</span>
             </div>
           </div>
           <p className="text-[11px] text-slate-500 dark:text-slate-400">

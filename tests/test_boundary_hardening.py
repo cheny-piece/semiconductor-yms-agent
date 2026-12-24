@@ -463,3 +463,76 @@ def test_stream_yms_recovers_when_llm_calls_blocked_sql_and_weird_tool_args(tmp_
     read_resp = client.get(f"/api/yms/analyses/{aid}")
     assert read_resp.status_code == 200
     assert read_resp.json()["report"]["cited_evidence_ids"] == ["ONNX-01", "STAT-01", "SIM-01"]
+
+
+@pytest.mark.parametrize(
+    "bad_csv",
+    [
+        "x,y,status\nabc,1,fail\n",
+        "x,y,status\nnan,1,pass\n",
+        "x,y,status\n1,inf,fail\n",
+        "x,y,status\n1,1,nan\n",
+        "x,y,status\n1,1,bad_status\n",
+        "1,nan\n0,1\n",
+        "1,inf\n0,1\n",
+    ],
+)
+def test_parse_wafer_csv_rejects_non_finite_and_bad_coordinates(bad_csv: str) -> None:
+    from app.vision.features import parse_wafer_csv
+
+    with pytest.raises(ValueError, match="CSV"):
+        parse_wafer_csv(bad_csv)
+
+    client = TestClient(app)
+    resp = client.post("/api/yms/analyses/stream", json={"csv_text": bad_csv, "wafer_id": "   "})
+    assert resp.status_code == 422
+    assert "CSV" in resp.json()["detail"]
+
+
+def test_fdc_proxy_sse_propagates_upstream_http_error(monkeypatch) -> None:
+    class _FakeErrStreamResp:
+        status_code = 422
+        headers = {"content-type": "application/json"}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def aread(self) -> bytes:
+            return b'{"detail":"Invalid CSV waveform header"}'
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def stream(self, method: str, url: str, headers=None, content=None):
+            return _FakeErrStreamResp()
+
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr(
+        main_mod,
+        "get_settings",
+        lambda: SimpleNamespace(
+            fdc_base_url="http://fdc.invalid:8001",
+            fdc_admin_api_key="",
+        ),
+    )
+
+    client = TestClient(app)
+    resp = client.post(
+        "/fdc-proxy/api/uploads/analyze/stream",
+        json={"filename": "bad.csv", "content_base64": "e30=", "question": "test"},
+    )
+    assert resp.status_code == 200
+    assert "text/event-stream" in resp.headers["content-type"]
+    assert '"stage": "error"' in resp.text
+    assert "HTTP 422" in resp.text
+    assert "Invalid CSV waveform header" in resp.text

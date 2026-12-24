@@ -163,8 +163,8 @@ async def analyze_wafer_stream(req: AnalyzeRequest) -> StreamingResponse:
             wafer_map = await asyncio.to_thread(parse_wafer_csv, req.csv_text)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        wafer_id = req.wafer_id or "CUSTOM-WAFER"
-        lot_id = req.lot_id or "CUSTOM_UPLOAD"
+        wafer_id = (req.wafer_id or "").strip() or "CUSTOM-WAFER"
+        lot_id = (req.lot_id or "").strip() or "CUSTOM_UPLOAD"
     elif req.wafer_id:
         rec = await asyncio.to_thread(ddb.get_wafer_record, req.wafer_id)
         if rec is None:
@@ -793,6 +793,25 @@ async def fdc_reverse_proxy(request: Request, subpath: str = "") -> Response:
                     async with client.stream(
                         request.method, target_url, headers=req_headers, content=body
                     ) as upstream:
+                        if upstream.status_code >= 400:
+                            err_raw = (await upstream.aread()).decode("utf-8", errors="replace").strip()
+                            err_detail = err_raw[:300]
+                            try:
+                                parsed_err = json.loads(err_raw)
+                                if isinstance(parsed_err, dict) and parsed_err.get("detail"):
+                                    d_val = parsed_err["detail"]
+                                    err_detail = d_val if isinstance(d_val, str) else json.dumps(d_val, ensure_ascii=False)
+                            except Exception:
+                                pass
+                            err_evt = json.dumps(
+                                {
+                                    "stage": "error",
+                                    "message": f"FDC 上游返回 HTTP {upstream.status_code}: {err_detail or '请求失败'}",
+                                },
+                                ensure_ascii=False,
+                            )
+                            yield f"data: {err_evt}\n\n".encode("utf-8")
+                            return
                         async for chunk in upstream.aiter_bytes():
                             yield chunk
             except Exception as exc:

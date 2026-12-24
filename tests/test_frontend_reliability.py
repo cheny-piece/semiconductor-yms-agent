@@ -373,3 +373,91 @@ def test_keep_alive_and_followup_markdown_bold_rendering(tmp_path, monkeypatch) 
     rb = client.get("/api/yms/analyses/YMS-MD-001")
     assert rb.status_code == 200
     assert rb.json()["wafer_id"] == "LOT-202612-01-W01"
+
+
+def _run_extract_replay_from_trace(trace) -> dict:
+    node = _find_node()
+    if not node:
+        pytest.skip("Node.js runtime not found")
+    util_url = (FRONTEND_SRC / "utils" / "traceReplay.js").resolve().as_uri()
+    script = (
+        f"import {{ extractReplayFromTrace }} from '{util_url}';"
+        "const input = JSON.parse(process.argv[1]);"
+        "console.log(JSON.stringify(extractReplayFromTrace(input)));"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script, json.dumps(trace)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def test_workbench_trace_replay_dynamic_fdc_tools_and_error_surfacing(tmp_path, monkeypatch) -> None:
+    # 1. Boundary & empty states for extractReplayFromTrace
+    assert _run_extract_replay_from_trace(None) == {
+        "classifyData": None,
+        "vlmData": None,
+        "commonalityData": None,
+        "toolCalls": [],
+    }
+    assert _run_extract_replay_from_trace([None, {"node": "unknown", "data": {}}, {"node": "tool_call"}]) == {
+        "classifyData": None,
+        "vlmData": None,
+        "commonalityData": None,
+        "toolCalls": [],
+    }
+
+    # 2. Happy path & Write -> Read-back: persisted trace rehydrates ONNX/VLM/commonality/toolCalls
+    sample_trace = [
+        {"node": "ingest_and_classify", "data": {"evidence_id": "ONNX-01", "top1_label": "Edge-Ring"}},
+        {"node": "vlm_review", "data": {"evidence_id": "VLM-01", "final_label": "Edge-Ring"}},
+        {"node": "commonality_engine", "data": {"lot_id": "LOT-202612-01", "suspects": [{"tool_id": "ETCH-03"}]}},
+        {"node": "tool_call", "data": {"step": 1, "tool": "run_readonly_sql", "result": {"ok": True}}},
+        {"node": "tool_call", "data": {"step": 2, "tool": "query_fdc_equipment_health", "result": {"connected": True}}},
+    ]
+    db_path = tmp_path / "replay_trace.db"
+    store = YmsSqliteStore(db_path)
+    store.save_analysis(
+        analysis_id="YMS-REPLAY-01",
+        wafer_id="LOT-202612-01-W01",
+        lot_id="LOT-202612-01",
+        vision_route="vlm_reviewed",
+        final_pattern="Edge-Ring",
+        yield_pct=78.5,
+        status="pending_review",
+        report={"defect_pattern": "Edge-Ring", "executive_summary": "ETCH-03 CH-B 边缘环异常"},
+        trace=sample_trace,
+        usage={"llm_calls": 1, "vlm_calls": 1, "total_tokens": 200, "total_latency_ms": 320},
+    )
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: store)
+    client = TestClient(app)
+    rec = client.get("/api/yms/analyses/YMS-REPLAY-01").json()
+    replayed = _run_extract_replay_from_trace(rec["trace"])
+    assert replayed["classifyData"]["top1_label"] == "Edge-Ring"
+    assert replayed["vlmData"]["evidence_id"] == "VLM-01"
+    assert replayed["commonalityData"]["suspects"][0]["tool_id"] == "ETCH-03"
+    assert len(replayed["toolCalls"]) == 2
+
+    # 3. /api/hub/agents exposes dynamic fdc_bridge_tools from agent_registry.json
+    hub_resp = client.get("/api/hub/agents")
+    assert hub_resp.status_code == 200
+    hub_data = hub_resp.json()
+    assert "ETCH-02" in hub_data.get("fdc_bridge_tools", [])
+    assert "ETCH-03" in hub_data.get("fdc_bridge_tools", [])
+
+    # 4. Frontend contracts: trace rehydration, dynamic bridge tools, BH-FDR label, error states
+    app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
+    kb_view = (FRONTEND_SRC / "components" / "YmsCaseKnowledgeView.jsx").read_text(encoding="utf-8")
+    fdc_view = (FRONTEND_SRC / "components" / "FdcWorkbenchView.jsx").read_text(encoding="utf-8")
+
+    assert "extractReplayFromTrace" in app_jsx
+    assert "hubSummary?.fdc_bridge_tools" in app_jsx
+    assert "setErrorMsg(`工作台回看加载失败:" in app_jsx
+    assert "BH-FDR 显著:" in kb_view
+    assert "Fisher 共性显著: p < 0.05" not in kb_view
+    assert "setKbError" in kb_view and "审计队列加载失败" in kb_view
+    assert "setKbError" in fdc_view and "settingsBusy" in fdc_view
+    assert "catch (e)" in fdc_view

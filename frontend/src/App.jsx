@@ -34,6 +34,7 @@ import FdcWorkbenchView from "./components/FdcWorkbenchView.jsx";
 import YmsCaseKnowledgeView from "./components/YmsCaseKnowledgeView.jsx";
 import { parseWaferCsvLocal } from "./utils/waferCsv.js";
 import { InlineBoldText } from "./utils/formatText.jsx";
+import { extractReplayFromTrace } from "./utils/traceReplay.js";
 
 const ROUTE_BADGE = {
   onnx_fast_pass: {
@@ -75,7 +76,7 @@ const REVIEW_STATUS_ZH = {
   fast_pass: "0-Token 已放行",
 };
 
-const MAPPED_FDC_TOOLS = new Set(["ETCH-03", "ETCH-02"]);
+const DEFAULT_MAPPED_FDC_TOOLS = ["ETCH-03", "ETCH-02"];
 
 const QUICK_DEMOS = [
   {
@@ -537,7 +538,11 @@ export default function App() {
     if (!analysisId) return;
     try {
       const resp = await fetch(`/api/yms/analyses/${encodeURIComponent(analysisId)}`);
-      if (!resp.ok) return;
+      if (!resp.ok) {
+        const body = await resp.json().catch(() => ({}));
+        const msg = typeof body?.detail === "string" ? body.detail : `HTTP ${resp.status}`;
+        throw new Error(msg);
+      }
       const rec = await resp.json();
       resetAnalysis();
       if (rec.lot_id && lots.some((l) => l.lot_id === rec.lot_id)) {
@@ -545,6 +550,11 @@ export default function App() {
         setSelectedLot(rec.lot_id);
       }
       if (rec.wafer_id) setSelectedWaferId(rec.wafer_id);
+      const replayed = extractReplayFromTrace(rec.trace);
+      if (replayed.classifyData) setClassifyData(replayed.classifyData);
+      if (replayed.vlmData) setVlmData(replayed.vlmData);
+      if (replayed.commonalityData) setCommonalityData(replayed.commonalityData);
+      if (replayed.toolCalls.length > 0) setToolCalls(replayed.toolCalls);
       setDoneData({
         analysis_id: rec.analysis_id,
         wafer_id: rec.wafer_id,
@@ -556,8 +566,8 @@ export default function App() {
       });
       setReviewStatus(rec.status || "pending_review");
       setYmsSubTab("diagnose");
-    } catch {
-      // ignore
+    } catch (e) {
+      setErrorMsg(`工作台回看加载失败: ${e.message}`);
     }
   };
 
@@ -592,6 +602,12 @@ export default function App() {
   const report = doneData?.report;
   const routeInfo = doneData ? ROUTE_BADGE[doneData.vision_route] || ROUTE_BADGE.onnx_only : null;
   const fdcOnline = hubSummary?.agents?.some((a) => a.id === "fdc-agent" && a.live_status === "online");
+  const mappedFdcTools = new Set(
+    (Array.isArray(hubSummary?.fdc_bridge_tools) && hubSummary.fdc_bridge_tools.length > 0
+      ? hubSummary.fdc_bridge_tools
+      : DEFAULT_MAPPED_FDC_TOOLS
+    ).map((t) => String(t).trim().toUpperCase())
+  );
   const onnxEntries = Object.entries(classifyData?.probabilities || {});
 
   const navItems = [
@@ -1001,7 +1017,7 @@ export default function App() {
                       </thead>
                       <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
                         {commonalityData.suspects.map((s) => {
-                          const hasFdc = MAPPED_FDC_TOOLS.has(s.tool_id);
+                          const hasFdc = mappedFdcTools.has(String(s.tool_id || "").trim().toUpperCase());
                           return (
                             <tr
                               key={s.evidence_id}
@@ -1136,7 +1152,7 @@ export default function App() {
                                     {eid}
                                   </span>
                                 ))}
-                                {MAPPED_FDC_TOOLS.has(h.tool_id) && (
+                                {mappedFdcTools.has(String(h.tool_id || "").trim().toUpperCase()) && (
                                   <button
                                     onClick={() => setFdcDrawerTarget(h)}
                                     className="px-2 py-0.5 rounded-md bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-medium flex items-center gap-1"

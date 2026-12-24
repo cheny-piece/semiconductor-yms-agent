@@ -185,6 +185,8 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
 
   const [kbQuery, setKbQuery] = useState("Pressure Vat Valve 闭环");
   const [kbHits, setKbHits] = useState([]);
+  const [kbLoading, setKbLoading] = useState(false);
+  const [kbError, setKbError] = useState("");
   const [kbSearched, setKbSearched] = useState(false);
   const [fdcCases, setFdcCases] = useState([]);
   const [fdcRevokedCases, setFdcRevokedCases] = useState([]);
@@ -197,6 +199,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
   const [fdcCaseMsg, setFdcCaseMsg] = useState({ text: "", isError: false });
   const [fdcSettings, setFdcSettings] = useState(null);
   const [auditSummary, setAuditSummary] = useState(null);
+  const [settingsBusy, setSettingsBusy] = useState(false);
   const [settingsMsg, setSettingsMsg] = useState({ text: "", isError: false });
 
   const fileInputRef = useRef(null);
@@ -646,36 +649,54 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
 
   const handleKbSearch = async (overrideQuery) => {
     const q = (typeof overrideQuery === "string" ? overrideQuery : kbQuery).trim();
-    if (!q) return;
+    if (!q || kbLoading) return;
+    setKbLoading(true);
     setKbSearched(true);
-    const r = await fetch(`/fdc-proxy/api/knowledge/search?q=${encodeURIComponent(q)}&top_k=5`);
-    if (r.ok) {
+    setKbError("");
+    try {
+      const r = await fetch(`/fdc-proxy/api/knowledge/search?q=${encodeURIComponent(q)}&top_k=5`);
+      if (!r.ok) {
+        const d = await r.json().catch(() => ({}));
+        throw new Error(typeof d?.detail === "string" ? d.detail : `HTTP ${r.status}`);
+      }
       const d = await r.json();
       setKbHits(Array.isArray(d) ? d : d.results || d.hits || []);
+    } catch (e) {
+      setKbError(`FDC 知识检索失败：${e.message}`);
+    } finally {
+      setKbLoading(false);
     }
   };
 
   const applyThresholdPreset = async (mode) => {
+    if (settingsBusy) return;
+    setSettingsBusy(true);
     setSettingsMsg({ text: "", isError: false });
     const body =
       mode === "conservative"
         ? { ref_window: 12, z_threshold: 6.5, l2_threshold: 3.5, top3_threshold: 3.8 }
         : { ref_window: 12, z_threshold: 5.5, l2_threshold: 3.0, top3_threshold: 3.2 };
-    const r = await fetch("/fdc-proxy/api/settings", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    if (r.ok) {
-      setFdcSettings(await r.json());
-      setSettingsMsg({
-        text: mode === "conservative" ? "已切换为「保守低误报」阈值档位" : "已切换为「标准均衡」阈值档位",
-        isError: false,
+    try {
+      const r = await fetch("/fdc-proxy/api/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
       });
-    } else {
-      const d = await r.json().catch(() => ({}));
-      const msg = d?.detail?.message || d?.detail || `HTTP ${r.status}`;
-      setSettingsMsg({ text: `阈值保存失败：${msg}`, isError: true });
+      if (r.ok) {
+        setFdcSettings(await r.json());
+        setSettingsMsg({
+          text: mode === "conservative" ? "已切换为「保守低误报」阈值档位" : "已切换为「标准均衡」阈值档位",
+          isError: false,
+        });
+      } else {
+        const d = await r.json().catch(() => ({}));
+        const msg = d?.detail?.message || d?.detail || `HTTP ${r.status}`;
+        setSettingsMsg({ text: `阈值保存失败：${msg}`, isError: true });
+      }
+    } catch (e) {
+      setSettingsMsg({ text: `阈值保存异常：${e.message}`, isError: true });
+    } finally {
+      setSettingsBusy(false);
     }
   };
 
@@ -772,13 +793,20 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                   className="flex-1 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs"
                 />
                 <button
+                  type="button"
                   onClick={() => handleKbSearch()}
-                  className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold"
+                  disabled={kbLoading || !kbQuery.trim()}
+                  className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold"
                 >
-                  检索
+                  {kbLoading ? "检索中..." : "检索"}
                 </button>
               </div>
-              {kbSearched && kbHits.length === 0 && (
+              {kbError && (
+                <div className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-500/40 text-xs text-red-700 dark:text-red-200">
+                  {kbError}
+                </div>
+              )}
+              {kbSearched && !kbLoading && !kbError && kbHits.length === 0 && (
                 <div className="p-3 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 text-xs text-slate-500 text-center">
                   未检索到与「{kbQuery.trim() || "当前条件"}」相关的维修手册或历史案例。
                 </div>
@@ -1013,14 +1041,18 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
               )}
               <div className="flex gap-2">
                 <button
+                  type="button"
+                  disabled={settingsBusy}
                   onClick={() => applyThresholdPreset("conservative")}
-                  className="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-medium"
+                  className="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed text-xs font-medium"
                 >
                   保守低误报 (6.5σ)
                 </button>
                 <button
+                  type="button"
+                  disabled={settingsBusy}
                   onClick={() => applyThresholdPreset("balanced")}
-                  className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold"
+                  className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold"
                 >
                   标准均衡 (5.5σ)
                 </button>

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import io
+import math
 from typing import Any
 
 import numpy as np
@@ -66,20 +67,29 @@ def parse_wafer_csv(csv_text: str, max_dim: int = 128) -> np.ndarray:
     # Case 1: coordinate table (x, y, status)
     if len(first_parts) >= 3 and any(h in first_parts[0] for h in ("x", "col", "die_x")):
         coords: list[tuple[int, int, int]] = []
-        for ln in lines[1:]:
-            parts = [p.strip() for p in ln.split(",")]
-            if len(parts) < 3:
-                continue
-            x, y = int(float(parts[0])), int(float(parts[1]))
-            val_raw = parts[2].lower()
-            if val_raw in {"fail", "f", "defect", "2"}:
-                v = 2
-            elif val_raw in {"pass", "p", "ok", "1"}:
-                v = 1
-            else:
-                v = int(float(val_raw))
-                v = 2 if v >= 2 else (1 if v == 1 else 0)
-            coords.append((x, y, v))
+        try:
+            for ln in lines[1:]:
+                parts = [p.strip() for p in ln.split(",")]
+                if len(parts) < 3:
+                    continue
+                fx, fy = float(parts[0]), float(parts[1])
+                if not (math.isfinite(fx) and math.isfinite(fy)):
+                    raise ValueError("Non-finite coordinate")
+                x, y = int(fx), int(fy)
+                val_raw = parts[2].lower()
+                if val_raw in {"fail", "f", "defect", "2"}:
+                    v = 2
+                elif val_raw in {"pass", "p", "ok", "1"}:
+                    v = 1
+                else:
+                    fv = float(val_raw)
+                    if not math.isfinite(fv):
+                        raise ValueError("Non-finite die status")
+                    iv = int(fv)
+                    v = 2 if iv >= 2 else (1 if iv == 1 else 0)
+                coords.append((x, y, v))
+        except (ValueError, OverflowError) as exc:
+            raise ValueError("CSV 文件格式不符合要求，请上传晶圆图 CSV（0/1/2 矩阵或 x,y,status 坐标表）。") from exc
         if not coords:
             raise ValueError("No valid coordinate rows found in wafer CSV.")
         xs = [c[0] for c in coords]
@@ -102,8 +112,14 @@ def parse_wafer_csv(csv_text: str, max_dim: int = 128) -> np.ndarray:
             parts = [p.strip() for p in ln.split(",") if p.strip() != ""]
             if not parts:
                 continue
-            rows.append([int(float(p)) for p in parts])
-    except ValueError as exc:
+            parsed_row: list[int] = []
+            for p in parts:
+                fv = float(p)
+                if not math.isfinite(fv):
+                    raise ValueError("Non-finite matrix value")
+                parsed_row.append(int(fv))
+            rows.append(parsed_row)
+    except (ValueError, OverflowError) as exc:
         raise ValueError("CSV 文件格式不符合要求，请上传晶圆图 CSV（0/1/2 矩阵或 x,y,status 坐标表）。") from exc
     if not rows:
         raise ValueError("No valid matrix rows found in wafer CSV.")

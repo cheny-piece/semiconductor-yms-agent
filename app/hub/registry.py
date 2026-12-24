@@ -76,10 +76,23 @@ async def get_hub_agents_status(settings: Settings | None = None) -> dict[str, A
         for (idx, _), res in zip(ext_tasks, probed):
             results[idx] = res
 
+    bridge = raw.get("fdc_equipment_bridge")
+    fdc_bridge_tools: list[str] = []
+    if isinstance(bridge, dict):
+        tool_set = {
+            str(tool_id).strip().upper()
+            for step_map in bridge.values()
+            if isinstance(step_map, dict)
+            for tool_id in step_map.keys()
+            if str(tool_id).strip()
+        }
+        fdc_bridge_tools = sorted(tool_set)
+
     return {
         "platform_name": raw.get("platform_name", "Fab AI Agent Hub"),
         "schema_version": raw.get("schema_version", "a2a-fab-v1"),
         "online_count": sum(1 for a in results if a.get("live_status") == "online"),
         "total_registered": len(results),
+        "fdc_bridge_tools": fdc_bridge_tools,
         "agents": results,
     }
