@@ -1014,9 +1014,35 @@ export default function App() {
                               <td className="py-1.5 font-mono text-[11px]">{s.evidence_id}</td>
                               <td className="font-medium">
                                 {s.tool_id} / <span className="font-bold">{s.chamber_id}</span>
+                                {s.composite_adjusted && (
+                                  <span
+                                    title="复合双腔室去稀释校正"
+                                    className="ml-1 inline-block px-1 py-0.2 rounded bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-200 text-[9px] font-normal"
+                                  >
+                                    复合校正
+                                  </span>
+                                )}
                               </td>
-                              <td className="text-right">{s.yield_delta_pct}%</td>
-                              <td className="text-right font-mono">{s.p_value}</td>
+                              <td
+                                className="text-right"
+                                title={
+                                  s.yield_delta_raw_pct != null && s.yield_delta_raw_pct !== s.yield_delta_pct
+                                    ? `去稀释良率Δ ${s.yield_delta_pct}%（未校正原始Δ ${s.yield_delta_raw_pct}%）`
+                                    : undefined
+                                }
+                              >
+                                {s.yield_delta_pct}%
+                              </td>
+                              <td
+                                className="text-right font-mono"
+                                title={
+                                  s.p_value_fdr != null
+                                    ? `Fisher p=${s.p_value} · BH-FDR q=${s.p_value_fdr}${s.residual_p_value_fdr != null ? ` · 残差 q=${s.residual_p_value_fdr}` : ""}`
+                                    : undefined
+                                }
+                              >
+                                {s.p_value}
+                              </td>
                               <td className="text-right">
                                 {hasFdc ? (
                                   <button

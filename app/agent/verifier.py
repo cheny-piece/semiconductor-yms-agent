@@ -150,7 +150,9 @@ def build_deterministic_fallback_report(
                 "chamber_id": s["chamber_id"],
                 "confidence": 0.9 if s.get("is_significant") else 0.6,
                 "rationale": (
-                    f"Fisher精确检验 p={s['p_value']}, OddsRatio={s['odds_ratio']}, "
+                    f"Fisher精确检验 p={s['p_value']}"
+                    + (f" (FDR q={s['p_value_fdr']})" if s.get("p_value_fdr") is not None else "")
+                    + f", OddsRatio={s['odds_ratio']}, "
                     f"异常覆盖率 {s['abnormal_coverage']*100:.1f}%, 腔室良率差 {s['yield_delta_pct']}%"
                 ),
                 "evidence_ids": [eid],
