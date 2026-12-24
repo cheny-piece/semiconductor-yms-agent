@@ -199,3 +199,89 @@ def test_stream_yms_analysis_offloads_blocking_work_and_persists(tmp_path) -> No
     assert saved is not None
     assert saved["wafer_id"] == rec["wafer_id"]
     assert saved["report"]["defect_pattern"] == done_data["report"]["defect_pattern"]
+
+
+def test_http_pool_facade_methods_timeouts_and_sync_recovery(monkeypatch) -> None:
+    import app.http_pool as http_pool
+
+    recorded_async: list[tuple[str, str, float | None]] = []
+
+    def _async_handler(request: httpx.Request) -> httpx.Response:
+        timeout_ext = request.extensions.get("timeout", {})
+        recorded_async.append((request.method, request.url.path, timeout_ext.get("read")))
+        return httpx.Response(200, json={"method": request.method, "path": request.url.path})
+
+    async def _exercise_async_facade() -> None:
+        loop = asyncio.get_running_loop()
+        await close_shared_async_clients()
+        mock_async_client = httpx.AsyncClient(transport=httpx.MockTransport(_async_handler))
+        http_pool._LOOP_CLIENTS[loop] = mock_async_client
+        try:
+            async with borrow_async_client(timeout=15.0) as view:
+                assert view._with_timeout({"timeout": 3.0})["timeout"] == 3.0
+                r_get = await view.get("https://pool.invalid/items")
+                r_post = await view.post("https://pool.invalid/items", json={"a": 1}, timeout=4.0)
+                r_put = await view.put("https://pool.invalid/items/1", json={"a": 2})
+                r_del = await view.delete("https://pool.invalid/items/1")
+                r_req = await view.request("PATCH", "https://pool.invalid/items/1")
+                async with view.stream("GET", "https://pool.invalid/stream") as r_stream:
+                    assert r_stream.status_code == 200
+                assert all(r.status_code == 200 for r in (r_get, r_post, r_put, r_del, r_req))
+        finally:
+            await close_shared_async_clients()
+        assert mock_async_client.is_closed
+
+    asyncio.run(_exercise_async_facade())
+    assert [m for m, _, _ in recorded_async] == ["GET", "POST", "PUT", "DELETE", "PATCH", "GET"]
+
+    # Sync facade methods + closed-client recovery + monkeypatch branch
+    recorded_sync: list[tuple[str, str]] = []
+
+    def _sync_handler(request: httpx.Request) -> httpx.Response:
+        recorded_sync.append((request.method, request.url.path))
+        return httpx.Response(200, json={"ok": True})
+
+    close_shared_sync_client()
+    mock_sync_client = httpx.Client(transport=httpx.MockTransport(_sync_handler))
+    http_pool._SYNC_CLIENT = mock_sync_client
+    try:
+        with borrow_sync_client(timeout=6.0) as s_view:
+            assert s_view._with_timeout({"timeout": 2.0})["timeout"] == 2.0
+            assert s_view.get("https://pool.invalid/alarms").status_code == 200
+            assert s_view.post("https://pool.invalid/alarms", json={"q": 1}, timeout=2.0).status_code == 200
+    finally:
+        close_shared_sync_client()
+    assert mock_sync_client.is_closed
+    assert recorded_sync == [("GET", "/alarms"), ("POST", "/alarms")]
+
+    # Closed sync client recovery
+    with borrow_sync_client(timeout=5.0) as s_first:
+        raw_first = s_first._client
+    raw_first.close()
+    try:
+        with borrow_sync_client(timeout=5.0) as s_recreated:
+            assert s_recreated._client is not raw_first
+            assert not s_recreated._client.is_closed
+    finally:
+        close_shared_sync_client()
+
+    # Monkeypatched httpx.Client branch
+    sync_closed = False
+
+    class _FakeSync:
+        def __init__(self, *args, **kwargs) -> None:
+            self.timeout = kwargs.get("timeout")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            nonlocal sync_closed
+            sync_closed = True
+            return False
+
+    monkeypatch.setattr(httpx, "Client", _FakeSync)
+    with borrow_sync_client(timeout=4.5) as fake_sync:
+        assert isinstance(fake_sync, _FakeSync)
+        assert fake_sync.timeout == 4.5
+    assert sync_closed is True

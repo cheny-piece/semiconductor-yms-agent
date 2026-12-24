@@ -494,3 +494,268 @@ def test_stream_yms_rejects_uncalled_kb_and_fake_entity_then_recovers_and_persis
     saved = sdb.get_analysis(done_data["analysis_id"])
     assert saved is not None
     assert saved["report"]["root_cause_hypotheses"][0]["tool_id"] == "ETCH-03"
+
+
+def test_graph_helpers_and_stream_branches_vlm_custom_breaker_and_fallbacks(tmp_path, monkeypatch) -> None:
+    from dataclasses import replace as dc_replace
+    from app.config import get_settings
+    from app.vision.onnx_infer import VisionPrediction, WaferOnnxClassifier
+
+    # 1. _extract_json_obj variants
+    assert graph_mod._extract_json_obj('```json\n{"defect_pattern": "Scratch"}\n```') == {"defect_pattern": "Scratch"}
+    assert graph_mod._extract_json_obj("[1, 2, 3]") is None
+    assert graph_mod._extract_json_obj('思考后输出：{"severity": "high"} 完毕') == {"severity": "high"}
+    assert graph_mod._extract_json_obj("文本 {bad-json}") is None
+    assert graph_mod._extract_json_obj("no json object") is None
+
+    # 2. _format_tool_result_for_llm: small pass-through, documents truncation, and double truncation to 2 items
+    small_res = {"ok": True, "evidence_id": "SQL-01", "rows": [{"a": 1}]}
+    assert json.loads(graph_mod._format_tool_result_for_llm(small_res, max_chars=2400))["evidence_id"] == "SQL-01"
+
+    docs_payload = {
+        "ok": True,
+        "documents": [
+            {
+                "evidence_id": f"KB-{i:02d}",
+                "defect_type": "Edge-Ring",
+                "title": f"Title-{i}",
+                "mechanism": "M" * 400,
+                "wat_signature": "vt",
+                "recommended_actions": ["a1", "a2", "a3"],
+            }
+            for i in range(5)
+        ],
+        "rows": [{"id": i, "payload": "Z" * 160} for i in range(10)],
+    }
+    formatted_docs = json.loads(graph_mod._format_tool_result_for_llm(docs_payload, max_chars=1250))
+    assert len(formatted_docs["documents"]) == 3
+    assert len(formatted_docs["documents"][0]["mechanism"]) == 200
+    assert len(formatted_docs["documents"][0]["recommended_actions"]) == 2
+    assert len(formatted_docs["rows"]) == 2
+    assert formatted_docs["rows_truncated"] is True
+
+    ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    rec = ddb.get_wafer_record("LOT-202612-01-W01")
+    assert rec is not None
+    wafer_map = np.asarray(rec["wafer_map"], dtype=np.uint8)
+
+    # 3. VLM review branch + composite secondary_label merge + CUSTOM_UPLOAD + LLM circuit breaker
+    sdb_vlm = YmsSqliteStore(tmp_path / "graph_vlm_branches.db")
+    low_conf_pred = VisionPrediction(
+        top1_label="Edge-Ring",
+        top1_prob=0.68,
+        top2_label="Scratch",
+        top2_prob=0.25,
+        margin=0.43,
+        probabilities={"Edge-Ring": 0.68, "Scratch": 0.25},
+        needs_vlm_review=True,
+        vlm_trigger_reasons=["low_confidence"],
+        inference_ms=1.2,
+        feature_summary={
+            "radial_ring_fail_rates": [0.02, 0.04, 0.1, 0.2, 0.72],
+            "edge_coverage_ratio": 0.75,
+            "scratch_line_peak": 0.45,
+            "composite_score": 0.35,
+            "yield_pct": 80.5,
+        },
+        feature_vector=[0.1] * 28,
+    )
+    monkeypatch.setattr(WaferOnnxClassifier, "predict", lambda _self, _wm, settings=None: low_conf_pred)
+
+    async def _fake_vlm_review(_wm, _pred, settings=None):
+        return {
+            "evidence_id": "VLM-01",
+            "route": "vlm_reviewed",
+            "model": "glm-4v-flash",
+            "final_label": "Edge-Ring",
+            "is_composite": True,
+            "secondary_label": "Scratch",
+            "visual_observation": "边缘环叠加划痕",
+            "confidence": 0.89,
+            "latency_ms": 15.0,
+            "usage": {"total_tokens": 55},
+        }
+
+    monkeypatch.setattr(graph_mod, "review_wafer_with_vlm", _fake_vlm_review)
+
+    async def _collect_stream(**kwargs) -> list[dict]:
+        evts = []
+        async for ev in graph_mod.stream_yms_analysis(**kwargs):
+            evts.append(ev)
+        return evts
+
+    cfg_vlm_and_llm_breaker = dc_replace(
+        get_settings(),
+        deepseek_api_key="test-key",
+        vlm_api_key="test-vlm-key",
+        vision_vlm_enabled=True,
+        sqlite_path=tmp_path / "graph_vlm_branches.db",
+        max_daily_vlm_calls=5,
+        max_daily_llm_calls=0,  # trigger daily_llm_circuit_breaker
+    )
+    vlm_events = asyncio.run(
+        _collect_stream(
+            wafer_map=wafer_map,
+            wafer_id="CUSTOM-01",
+            lot_id="CUSTOM_UPLOAD",
+            force_deep=True,
+            settings=cfg_vlm_and_llm_breaker,
+            duckdb_store=ddb,
+            sqlite_store=sdb_vlm,
+        )
+    )
+    vlm_evt = next(e["data"] for e in vlm_events if e["event"] == "vlm_review")
+    assert vlm_evt["route"] == "vlm_reviewed"
+    comm_evt = next(e["data"] for e in vlm_events if e["event"] == "commonality")
+    assert comm_evt == {"lot_id": "CUSTOM_UPLOAD", "total_wafers": 1, "abnormal_wafers": 1, "normal_wafers": 0, "suspects": []}
+    done_vlm = next(e["data"] for e in vlm_events if e["event"] == "done")
+    assert done_vlm["vision_route"] == "vlm_reviewed"
+    assert done_vlm["report"]["defect_pattern"] == "Edge-Ring+Scratch"
+    assert done_vlm["report"]["generation_mode"] == "deterministic_fallback:daily_llm_circuit_breaker"
+    assert done_vlm["usage"]["vlm_calls"] == 1
+    assert done_vlm["usage"]["total_tokens"] == 55
+
+    # 3b. VLM disabled & VLM daily breaker must NOT crash on SimpleNamespace or burn VLM quota
+    ns_vlm_disabled = SimpleNamespace(
+        deepseek_api_key="",
+        deepseek_base_url="https://example.invalid/v1",
+        deepseek_model="deepseek-chat",
+        vlm_api_key="key-present",
+        vlm_base_url="https://example.invalid/v1",
+        vlm_model="glm-4v-flash",
+        vision_vlm_enabled=False,
+        vision_vlm_confidence_threshold=0.78,
+        vision_vlm_margin_threshold=0.18,
+        onnx_model_path=BASE_DIR / "models" / "wafer_classifier.onnx",
+        duckdb_path=BASE_DIR / "data" / "yms_analytics.duckdb",
+        sqlite_path=tmp_path / "graph_vlm_disabled.db",
+        registry_path=BASE_DIR / "config" / "agent_registry.json",
+        fdc_base_url="http://127.0.0.1:8001",
+        fdc_admin_api_key="",
+        max_daily_llm_calls=10,
+        max_daily_vlm_calls=0,
+        normal_yield_fast_pass_threshold=96.0,
+        max_agent_steps=2,
+    )
+    sdb_disabled = YmsSqliteStore(tmp_path / "graph_vlm_disabled.db")
+    disabled_evts = asyncio.run(
+        _collect_stream(
+            wafer_map=wafer_map,
+            wafer_id=rec["wafer_id"],
+            lot_id=rec["lot_id"],
+            force_deep=True,
+            settings=ns_vlm_disabled,
+            duckdb_store=ddb,
+            sqlite_store=sdb_disabled,
+        )
+    )
+    assert next(e["data"] for e in disabled_evts if e["event"] == "vlm_review")["route"] == "text_fallback"
+    assert sdb_disabled.get_observability_summary()["daily_quota"]["vlm_used"] == 0
+
+    ns_vlm_breaker = SimpleNamespace(**{**ns_vlm_disabled.__dict__, "vision_vlm_enabled": True})
+    breaker_evts = asyncio.run(
+        _collect_stream(
+            wafer_map=wafer_map,
+            wafer_id=rec["wafer_id"],
+            lot_id=rec["lot_id"],
+            force_deep=True,
+            settings=ns_vlm_breaker,
+            duckdb_store=ddb,
+            sqlite_store=sdb_disabled,
+        )
+    )
+    vlm_breaker_data = next(e["data"] for e in breaker_evts if e["event"] == "vlm_review")
+    assert "daily_vlm_circuit_breaker" in vlm_breaker_data["visual_observation"]
+
+    # 4. Malformed tool JSON args + double verify failure -> deterministic fallback & llm_runtime_error fallback
+    llm_mode = "double_verify_fail"
+    step_call = 0
+
+    class _FakeResp:
+        def __init__(self, msg: dict) -> None:
+            self._msg = msg
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"choices": [{"message": self._msg}], "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20}}
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, *args, **kwargs):
+            nonlocal step_call
+            if llm_mode == "runtime_error":
+                raise httpx.ReadTimeout("simulated deepseek timeout")
+            step_call += 1
+            if step_call == 1:
+                return _FakeResp(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "tc-bad-json",
+                                "type": "function",
+                                "function": {"name": "find_similar_wafers", "arguments": "{not-json"},
+                            }
+                        ],
+                    }
+                )
+            # Both initial answer and reflect_retry return invalid report (missing required fields / unverified ID)
+            return _FakeResp({"role": "assistant", "content": '{"defect_pattern": "Edge-Ring", "cited_evidence_ids": ["FAKE-99"]}'})
+
+    monkeypatch.setattr(graph_mod.httpx, "AsyncClient", _FakeAsyncClient)
+    cfg_llm = dc_replace(
+        get_settings(),
+        deepseek_api_key="test-key",
+        vlm_api_key="",
+        vision_vlm_enabled=False,
+        sqlite_path=tmp_path / "graph_llm_fallbacks.db",
+        max_daily_llm_calls=50,
+        max_agent_steps=2,
+    )
+    sdb_llm = YmsSqliteStore(tmp_path / "graph_llm_fallbacks.db")
+
+    fail_evts = asyncio.run(
+        _collect_stream(
+            wafer_map=wafer_map,
+            wafer_id=rec["wafer_id"],
+            lot_id=rec["lot_id"],
+            force_deep=True,
+            settings=cfg_llm,
+            duckdb_store=ddb,
+            sqlite_store=sdb_llm,
+        )
+    )
+    verify_list = [e["data"] for e in fail_evts if e["event"] == "verify"]
+    assert len(verify_list) == 2
+    assert verify_list[0]["passed"] is False and verify_list[0]["attempt"] == 1
+    assert verify_list[1]["passed"] is False and verify_list[1]["attempt"] == 2
+    done_fail = next(e["data"] for e in fail_evts if e["event"] == "done")
+    assert done_fail["report"]["generation_mode"].startswith("deterministic_fallback:verification_failed:")
+    assert sdb_llm.get_analysis(done_fail["analysis_id"]) is not None
+
+    llm_mode = "runtime_error"
+    err_evts = asyncio.run(
+        _collect_stream(
+            wafer_map=wafer_map,
+            wafer_id=rec["wafer_id"],
+            lot_id=rec["lot_id"],
+            force_deep=True,
+            settings=cfg_llm,
+            duckdb_store=ddb,
+            sqlite_store=sdb_llm,
+        )
+    )
+    done_err = next(e["data"] for e in err_evts if e["event"] == "done")
+    assert done_err["report"]["generation_mode"] == "deterministic_fallback:llm_runtime_error:ReadTimeout"
+    assert sdb_llm.get_analysis(done_err["analysis_id"]) is not None

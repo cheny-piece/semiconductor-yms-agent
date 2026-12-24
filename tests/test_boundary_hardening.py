@@ -693,3 +693,164 @@ def test_parse_wafer_csv_row_limits_and_early_stop(monkeypatch) -> None:
     api_resp = client.post("/api/yms/analyses/stream", json={"csv_text": f"{huge_row}\n{huge_row}\n"})
     assert api_resp.status_code == 422
     assert "128x128" in api_resp.json()["detail"]
+
+
+def test_vlm_reviewer_all_branches_and_fallbacks(monkeypatch) -> None:
+    import httpx
+
+    # 1. _extract_json_object boundaries: dict, non-dict JSON, prose+JSON, malformed braces, plain text
+    assert vlm_reviewer._extract_json_object('{"final_label":"Scratch"}') == {"final_label": "Scratch"}
+    assert vlm_reviewer._extract_json_object("[1, 2, 3]") is None
+    assert vlm_reviewer._extract_json_object('复核结果如下：\n```json\n{"final_label": "Center"}\n```') == {
+        "final_label": "Center"
+    }
+    assert vlm_reviewer._extract_json_object("prefix {not valid json} suffix") is None
+    assert vlm_reviewer._extract_json_object("plain text without json") is None
+
+    pred = VisionPrediction(
+        top1_label="Edge-Ring",
+        top1_prob=0.72,
+        top2_label="Scratch",
+        top2_prob=0.22,
+        margin=0.50,
+        probabilities={"Edge-Ring": 0.72, "Scratch": 0.22},
+        needs_vlm_review=True,
+        vlm_trigger_reasons=["low_confidence", "composite_pattern"],
+        inference_ms=1.8,
+        feature_summary={
+            "radial_ring_fail_rates": [0.05, 0.08, 0.12, 0.22, 0.75],
+            "edge_coverage_ratio": 0.80,
+            "scratch_line_peak": 0.61,
+            "composite_score": 0.65,
+        },
+        feature_vector=[0.0] * 28,
+    )
+    wafer = np.ones((24, 24), dtype=np.uint8)
+
+    # 2. Disabled / unconfigured VLM falls back deterministically with composite secondary hint
+    disabled_cfg = SimpleNamespace(
+        vision_vlm_enabled=False,
+        vlm_api_key="key-unused",
+        vlm_base_url="https://example.invalid/v1",
+        vlm_model="glm-4v-flash",
+    )
+    res_disabled = asyncio.run(vlm_reviewer.review_wafer_with_vlm(wafer, pred, settings=disabled_cfg))
+    assert res_disabled["route"] == "text_fallback"
+    assert "vlm_not_configured" in res_disabled["visual_observation"]
+    assert res_disabled["is_composite"] is True
+    assert res_disabled["secondary_label"] == "Scratch"
+
+    no_key_cfg = SimpleNamespace(
+        vision_vlm_enabled=True,
+        vlm_api_key="",
+        vlm_base_url="https://example.invalid/v1",
+        vlm_model="glm-4v-flash",
+    )
+    res_no_key = asyncio.run(vlm_reviewer.review_wafer_with_vlm(wafer, pred, settings=no_key_cfg))
+    assert res_no_key["route"] == "text_fallback"
+
+    # 3. Happy path & field normalization variants via monkeypatched AsyncClient
+    mode = "valid_composite"
+
+    class _FakeResp:
+        def __init__(self, payload: dict) -> None:
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, *args, **kwargs):
+            if mode == "valid_composite":
+                return _FakeResp(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": json.dumps(
+                                        {
+                                            "final_label": "Edge-Ring",
+                                            "is_composite": True,
+                                            "secondary_label": "Scratch",
+                                            "visual_observation": "边缘环叠加斜向划痕",
+                                            "confidence": 0.91,
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                }
+                            }
+                        ],
+                        "usage": {"total_tokens": 88},
+                    }
+                )
+            if mode == "out_of_range_and_unknown_label":
+                return _FakeResp(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": json.dumps(
+                                        {
+                                            "final_label": "NotAClass",
+                                            "is_composite": 1,
+                                            "secondary_label": "Edge-Ring",  # equals fallback final_label -> None
+                                            "visual_observation": "",
+                                            "confidence": 1.8,
+                                        }
+                                    )
+                                }
+                            }
+                        ],
+                        "usage": {"total_tokens": 12},
+                    }
+                )
+            if mode == "malformed_choices":
+                return _FakeResp({"choices": []})
+            raise httpx.ReadTimeout("simulated VLM timeout")
+
+    monkeypatch.setattr(vlm_reviewer.httpx, "AsyncClient", _FakeAsyncClient)
+    enabled_cfg = SimpleNamespace(
+        vision_vlm_enabled=True,
+        vlm_api_key="test-vlm-key",
+        vlm_base_url="https://example.invalid/v1",
+        vlm_model="glm-4v-flash",
+    )
+
+    res_ok = asyncio.run(vlm_reviewer.review_wafer_with_vlm(wafer, pred, settings=enabled_cfg))
+    assert res_ok["route"] == "vlm_reviewed"
+    assert res_ok["final_label"] == "Edge-Ring"
+    assert res_ok["secondary_label"] == "Scratch"
+    assert res_ok["is_composite"] is True
+    assert abs(res_ok["confidence"] - 0.91) < 1e-6
+    assert res_ok["usage"] == {"total_tokens": 88}
+
+    mode = "out_of_range_and_unknown_label"
+    res_norm = asyncio.run(vlm_reviewer.review_wafer_with_vlm(wafer, pred, settings=enabled_cfg))
+    assert res_norm["route"] == "vlm_reviewed"
+    assert res_norm["final_label"] == "Edge-Ring"
+    assert res_norm["secondary_label"] is None
+    assert res_norm["is_composite"] is True
+    assert abs(res_norm["confidence"] - 0.80) < 1e-6
+    assert res_norm["visual_observation"].startswith("{")
+
+    mode = "malformed_choices"
+    res_malformed = asyncio.run(vlm_reviewer.review_wafer_with_vlm(wafer, pred, settings=enabled_cfg))
+    assert res_malformed["route"] == "text_fallback"
+    assert "vlm_error:IndexError" in res_malformed["visual_observation"]
+
+    mode = "timeout"
+    res_timeout = asyncio.run(vlm_reviewer.review_wafer_with_vlm(wafer, pred, settings=enabled_cfg))
+    assert res_timeout["route"] == "text_fallback"
+    assert "vlm_error:ReadTimeout" in res_timeout["visual_observation"]

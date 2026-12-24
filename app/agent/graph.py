@@ -20,7 +20,7 @@ from app.db.sqlite_store import YmsSqliteStore
 from app.http_pool import borrow_async_client
 from app.hub.fdc_client import list_fdc_bridge_targets, resolve_fdc_bridge_mapping
 from app.vision.onnx_infer import VisionPrediction, WaferOnnxClassifier
-from app.vision.vlm_reviewer import review_wafer_with_vlm
+from app.vision.vlm_reviewer import _text_feature_fallback, review_wafer_with_vlm
 
 
 def _extract_json_obj(text: str) -> dict[str, Any] | None:
@@ -283,12 +283,11 @@ async def stream_yms_analysis(
                 "message": f"触发视觉复核（{', '.join(pred.vlm_trigger_reasons)}），正在路由至 {cfg.vlm_model}...",
             },
         }
-        allow_vlm = (
-            await asyncio.to_thread(sdb.check_and_increment_usage, "vlm", cfg.max_daily_vlm_calls)
-            if cfg.vlm_api_key
-            else False
-        )
-        if allow_vlm:
+        if not cfg.vision_vlm_enabled or not cfg.vlm_api_key:
+            vlm_result = _text_feature_fallback(pred, reason="vlm_not_configured")
+        elif not await asyncio.to_thread(sdb.check_and_increment_usage, "vlm", cfg.max_daily_vlm_calls):
+            vlm_result = _text_feature_fallback(pred, reason="daily_vlm_circuit_breaker")
+        else:
             vlm_result = await review_wafer_with_vlm(wafer_map, pred, settings=cfg)
             if vlm_result.get("route") == "vlm_reviewed":
                 usage_totals["vlm_calls"] += 1
@@ -296,12 +295,6 @@ async def stream_yms_analysis(
                 t_tok = int(v_usage.get("total_tokens") or 0)
                 usage_totals["total_tokens"] += t_tok
                 await asyncio.to_thread(sdb.add_tokens, t_tok)
-        else:
-            vlm_result = await review_wafer_with_vlm(
-                wafer_map,
-                pred,
-                settings=Settings(**{**cfg.__dict__, "vision_vlm_enabled": False}),
-            )
 
         vision_route = str(vlm_result["route"])
         final_pattern = str(vlm_result["final_label"])

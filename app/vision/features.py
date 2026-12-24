@@ -378,7 +378,7 @@ def render_wafer_png_base64(wafer_map: np.ndarray, size: int = 256) -> str:
     rgb[arr == 0] = (15, 23, 42)
     rgb[arr == 1] = (16, 185, 129)
     rgb[arr == 2] = (239, 68, 68)
-    img = Image.fromarray(rgb, mode="RGB").resize((size, size), resample=Image.NEAREST)
+    img = Image.fromarray(rgb).resize((size, size), resample=Image.NEAREST)
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return base64.b64encode(buf.getvalue()).decode("ascii")
