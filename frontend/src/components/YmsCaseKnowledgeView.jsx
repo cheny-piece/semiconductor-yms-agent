@@ -419,7 +419,7 @@ export default function YmsCaseKnowledgeView({
                     : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
                 }`}
               >
-                生效中 ({activeCases.length})
+                生效中 ({casesData?.active_count ?? activeCases.length})
               </button>
               <button
                 type="button"
@@ -430,7 +430,7 @@ export default function YmsCaseKnowledgeView({
                     : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
                 }`}
               >
-                已作废 ({revokedCases.length})
+                已作废 ({casesData?.revoked_count ?? revokedCases.length})
               </button>
               <button
                 type="button"
@@ -538,6 +538,7 @@ export default function YmsCaseKnowledgeView({
                           </button>
                         ) : (
                           <button
+                            type="button"
                             onClick={() => handleRestore(c.case_id)}
                             disabled={actionBusy}
                             className="px-2 py-0.5 rounded border border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 text-[11px] font-medium flex items-center gap-1 hover:bg-emerald-100"
@@ -572,6 +573,7 @@ export default function YmsCaseKnowledgeView({
                           </span>
                           {c.analysis_id && (
                             <button
+                              type="button"
                               onClick={() => locateAnalysis(c.analysis_id)}
                               className="font-sans text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-0.5"
                             >
@@ -595,6 +597,7 @@ export default function YmsCaseKnowledgeView({
                           className="flex-1 min-w-[200px] bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 rounded px-2.5 py-1 text-xs"
                         />
                         <button
+                          type="button"
                           onClick={() => handleRevoke(c.case_id)}
                           disabled={actionBusy}
                           className="px-3 py-1 rounded bg-red-600 hover:bg-red-500 text-white text-xs font-semibold disabled:opacity-50"
@@ -602,6 +605,7 @@ export default function YmsCaseKnowledgeView({
                           确认作废
                         </button>
                         <button
+                          type="button"
                           onClick={() => setRevokeTarget(null)}
                           className="px-2 py-1 rounded text-xs text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800"
                         >
@@ -928,6 +932,7 @@ export default function YmsCaseKnowledgeView({
           <div className="flex flex-wrap items-center gap-1">
             {filterTabs.map((tab) => (
               <button
+                type="button"
                 key={tab.id}
                 onClick={() => setAuditFilter(tab.id)}
                 className={`px-2 py-0.5 rounded-lg text-[11px] font-medium transition ${

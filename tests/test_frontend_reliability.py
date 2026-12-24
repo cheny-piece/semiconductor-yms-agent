@@ -523,3 +523,23 @@ def test_wafer_csv_limits_a11y_focus_and_responsive_sidebar() -> None:
     assert "aria-expanded={isExpanded}" in fdc_view
     assert "aria-expanded={fdcRevokeTarget === cid}" in fdc_view
     assert 'role="alert"' in fdc_view and 'aria-live="polite"' in fdc_view
+
+
+def test_custom_upload_replay_and_case_count_and_fdc_error_contracts() -> None:
+    app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
+    kb_view = (FRONTEND_SRC / "components" / "YmsCaseKnowledgeView.jsx").read_text(encoding="utf-8")
+    fdc_view = (FRONTEND_SRC / "components" / "FdcWorkbenchView.jsx").read_text(encoding="utf-8")
+
+    # 1. CUSTOM_UPLOAD workbench replay must not trigger /api/yms/wafers/ 404 or keep stale waferMap
+    assert "isDuckDbLot" in app_jsx
+    assert 'product_code: "CSV 上传（历史回看）"' in app_jsx
+    assert "wafer_map: null" in app_jsx
+
+    # 2. YmsCaseKnowledgeView uses SQL COUNT totals instead of limit=50 slice lengths
+    assert "casesData?.active_count ?? activeCases.length" in kb_view
+    assert "casesData?.revoked_count ?? revokedCases.length" in kb_view
+
+    # 3. FdcWorkbenchView handles network errors in revoke/restore & enforces 2MB CSV upload limit
+    assert "作废请求异常：" in fdc_view
+    assert "恢复请求异常：" in fdc_view
+    assert "CSV 文件大小超过 2MB 限制" in fdc_view

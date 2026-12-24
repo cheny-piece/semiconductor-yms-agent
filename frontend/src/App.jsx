@@ -564,11 +564,20 @@ export default function App() {
       }
       const rec = await resp.json();
       resetAnalysis();
-      if (rec.lot_id && lots.some((l) => l.lot_id === rec.lot_id)) {
+      const isDuckDbLot = Boolean(rec.lot_id && lots.some((l) => l.lot_id === rec.lot_id));
+      if (isDuckDbLot) {
         pendingWaferRef.current = rec.wafer_id;
         setSelectedLot(rec.lot_id);
+        if (rec.wafer_id) setSelectedWaferId(rec.wafer_id);
+      } else {
+        setWaferDetail({
+          wafer_id: rec.wafer_id || "CUSTOM-WAFER",
+          lot_id: rec.lot_id || "CUSTOM_UPLOAD",
+          product_code: "CSV 上传（历史回看）",
+          yield_pct: rec.yield_pct,
+          wafer_map: null,
+        });
       }
-      if (rec.wafer_id) setSelectedWaferId(rec.wafer_id);
       const replayed = extractReplayFromTrace(rec.trace);
       if (replayed.classifyData) setClassifyData(replayed.classifyData);
       if (replayed.vlmData) setVlmData(replayed.vlmData);
@@ -704,6 +713,7 @@ export default function App() {
 
         <div className="p-2 border-t border-slate-200 dark:border-slate-800 space-y-1">
           <button
+            type="button"
             onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
             className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
             title="切换亮色/暗色主题"
@@ -776,6 +786,7 @@ export default function App() {
           <div className="border-b border-slate-200 dark:border-slate-800/80 bg-white dark:bg-slate-900/60 px-5 py-2 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
               <button
+                type="button"
                 onClick={() => setYmsSubTab("diagnose")}
                 className={`px-3 py-1 rounded-lg text-xs font-semibold transition ${
                   ymsSubTab === "diagnose"
@@ -786,6 +797,7 @@ export default function App() {
                 🔍 良率归因工作台
               </button>
               <button
+                type="button"
                 onClick={() => {
                   setYmsSubTab("kb_cases");
                   refreshCases();
@@ -1093,6 +1105,7 @@ export default function App() {
                               <td className="text-right">
                                 {hasFdc ? (
                                   <button
+                                    type="button"
                                     onClick={() => setFdcDrawerTarget(s)}
                                     className="px-1.5 py-0.5 rounded bg-indigo-100 hover:bg-indigo-200 text-indigo-800 dark:bg-indigo-500/20 dark:text-indigo-200 text-[10px] font-medium"
                                   >
@@ -1193,6 +1206,7 @@ export default function App() {
                                 ))}
                                 {mappedFdcTools.has(String(h.tool_id || "").trim().toUpperCase()) && (
                                   <button
+                                    type="button"
                                     onClick={() => setFdcDrawerTarget(h)}
                                     className="px-2 py-0.5 rounded-md bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-medium flex items-center gap-1"
                                   >

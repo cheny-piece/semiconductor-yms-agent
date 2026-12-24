@@ -854,3 +854,121 @@ def test_vlm_reviewer_all_branches_and_fallbacks(monkeypatch) -> None:
     res_timeout = asyncio.run(vlm_reviewer.review_wafer_with_vlm(wafer, pred, settings=enabled_cfg))
     assert res_timeout["route"] == "text_fallback"
     assert "vlm_error:ReadTimeout" in res_timeout["visual_observation"]
+
+
+def test_duckdb_corrupt_wafer_json_and_fdc_case_revoke_atomicity(tmp_path, monkeypatch) -> None:
+    import duckdb
+    from app.analytics.duckdb_store import YmsDuckDBStore
+
+    # 1. DuckDB get_wafer_record handles corrupted/non-list/NULL JSON without 500 crash
+    ddb_path = tmp_path / "corrupt_wafer.duckdb"
+    conn = duckdb.connect(str(ddb_path))
+    conn.execute(
+        """
+        CREATE TABLE wafers (
+            wafer_id VARCHAR PRIMARY KEY, lot_id VARCHAR, slot_no INTEGER,
+            product_code VARCHAR, yield_pct DOUBLE, total_dies INTEGER,
+            fail_dies INTEGER, is_abnormal BOOLEAN, true_pattern VARCHAR,
+            is_composite BOOLEAN, created_date VARCHAR,
+            wafer_map_json VARCHAR, feature_vec_json VARCHAR
+        );
+        CREATE VIEW v_wafer_summary AS
+        SELECT wafer_id, lot_id, slot_no, product_code, yield_pct, total_dies, fail_dies,
+               is_abnormal, true_pattern, is_composite, created_date FROM wafers;
+        """
+    )
+    conn.execute(
+        "INSERT INTO wafers VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("W-BAD-JSON", "LOT-X", 1, "PROD", 88.0, 100, 12, True, "Edge-Ring", False, "2026-12-24", "{bad-json", '{"not":"a-list"}'),
+    )
+    conn.execute(
+        "INSERT INTO wafers VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("W-GOOD-JSON", "LOT-X", 2, "PROD", 98.0, 100, 2, False, "none", False, "2026-12-24", "[[1,1],[1,2]]", "[0.1, 0.2]"),
+    )
+    conn.close()
+
+    ddb = YmsDuckDBStore(ddb_path)
+    bad_rec = ddb.get_wafer_record("W-BAD-JSON")
+    assert bad_rec is not None
+    assert bad_rec["wafer_map"] == []
+    assert bad_rec["feature_vec"] == []
+
+    good_rec = ddb.get_wafer_record("W-GOOD-JSON")
+    assert good_rec is not None
+    assert good_rec["wafer_map"] == [[1, 1], [1, 2]]
+    assert good_rec["feature_vec"] == [0.1, 0.2]
+
+    # 2. FDC case revoke must NOT write to sqlite archive if upstream DELETE fails (Write -> Read-back atomicity)
+    db_path = tmp_path / "fdc_revoke_atomic.db"
+    store = YmsSqliteStore(db_path)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: store)
+    monkeypatch.setattr(
+        main_mod,
+        "get_settings",
+        lambda: SimpleNamespace(
+            fdc_base_url="http://fdc.invalid:8001",
+            fdc_admin_api_key="admin-secret",
+            sqlite_path=db_path,
+        ),
+    )
+
+    upstream_chunks = [{"chunk_id": "case-etch-01", "title": "RF Match Drift", "subsystem": "rf_match", "text": "body"}]
+    delete_status = 502
+
+    class _MockResp:
+        def __init__(self, status_code: int, payload=None, text: str = "") -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text
+
+        def json(self):
+            return self._payload
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url: str, **kwargs):
+            return _MockResp(200, payload=list(upstream_chunks))
+
+        async def delete(self, url: str, **kwargs):
+            if delete_status >= 400:
+                return _MockResp(delete_status, text="upstream delete failed")
+            upstream_chunks.clear()
+            return _MockResp(200, payload={"deleted": True})
+
+        async def post(self, url: str, **kwargs):
+            body = kwargs.get("json") or {}
+            upstream_chunks.append({"chunk_id": body["chunk_id"], "title": body["title"], "subsystem": body["subsystem"], "text": body["body"]})
+            return _MockResp(201, payload={"created": True})
+
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", _FakeAsyncClient)
+    client = TestClient(app)
+
+    # Negative: upstream DELETE fails -> revoke returns 502 and case MUST NOT appear in revoked list
+    fail_resp = client.post("/api/hub/fdc/cases/case-etch-01/revoke", json={"reason": "test fail"})
+    assert fail_resp.status_code == 502
+    assert store.get_archived_fdc_case("case-etch-01") is None
+    cases_after_fail = client.get("/api/hub/fdc/cases").json()
+    assert cases_after_fail["active_count"] == 1
+    assert cases_after_fail["revoked_count"] == 0
+
+    # Happy path + Write -> Read-back: upstream DELETE succeeds -> archived in revoked, then restore returns to active
+    delete_status = 200
+    ok_resp = client.post("/api/hub/fdc/cases/case-etch-01/revoke", json={"reason": "obsolete"})
+    assert ok_resp.status_code == 200
+    cases_after_revoke = client.get("/api/hub/fdc/cases").json()
+    assert cases_after_revoke["active_count"] == 0
+    assert cases_after_revoke["revoked_count"] == 1
+
+    restore_resp = client.post("/api/hub/fdc/cases/case-etch-01/restore")
+    assert restore_resp.status_code == 200
+    cases_after_restore = client.get("/api/hub/fdc/cases").json()
+    assert cases_after_restore["active_count"] == 1
+    assert cases_after_restore["revoked_count"] == 0

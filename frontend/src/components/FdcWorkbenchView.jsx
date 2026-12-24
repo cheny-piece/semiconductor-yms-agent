@@ -262,6 +262,8 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
         const d = await r.json().catch(() => ({}));
         setFdcCaseMsg({ text: `作废失败：${d.detail || `HTTP ${r.status}`}`, isError: true });
       }
+    } catch (e) {
+      setFdcCaseMsg({ text: `作废请求异常：${e.message}`, isError: true });
     } finally {
       setFdcCaseBusy(false);
     }
@@ -285,6 +287,8 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
         const d = await r.json().catch(() => ({}));
         setFdcCaseMsg({ text: `恢复失败：${d.detail || `HTTP ${r.status}`}`, isError: true });
       }
+    } catch (e) {
+      setFdcCaseMsg({ text: `恢复请求异常：${e.message}`, isError: true });
     } finally {
       setFdcCaseBusy(false);
     }
@@ -436,6 +440,11 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
   const handleUploadCsv = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      setErr("CSV 文件大小超过 2MB 限制，请精简后重试。");
+      e.target.value = "";
+      return;
+    }
     const reader = new FileReader();
     reader.onload = async () => {
       const text = String(reader.result || "");

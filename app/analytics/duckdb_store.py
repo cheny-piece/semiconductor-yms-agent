@@ -144,8 +144,18 @@ class YmsDuckDBStore:
                 "is_composite", "created_date", "wafer_map_json", "feature_vec_json",
             ]
             rec = dict(zip(cols, row))
-            rec["wafer_map"] = json.loads(rec.pop("wafer_map_json"))
-            rec["feature_vec"] = json.loads(rec.pop("feature_vec_json"))
+            raw_map = rec.pop("wafer_map_json", None)
+            raw_vec = rec.pop("feature_vec_json", None)
+            try:
+                parsed_map = json.loads(raw_map) if raw_map else []
+                rec["wafer_map"] = parsed_map if isinstance(parsed_map, list) else []
+            except (json.JSONDecodeError, TypeError, ValueError):
+                rec["wafer_map"] = []
+            try:
+                parsed_vec = json.loads(raw_vec) if raw_vec else []
+                rec["feature_vec"] = parsed_vec if isinstance(parsed_vec, list) else []
+            except (json.JSONDecodeError, TypeError, ValueError):
+                rec["feature_vec"] = []
             return rec
 
     def get_wafer_routing(self, wafer_id: str) -> list[dict[str, Any]]:

@@ -425,6 +425,13 @@ async def hub_fdc_revoke_case(chunk_id: str, req: CaseRevokeRequest) -> dict[str
                 raise HTTPException(status_code=404, detail=f"未找到 FDC 案例 {chunk_id}。")
 
             body = str(target.get("text") or target.get("body") or "")
+            del_headers = {"X-API-Key": cfg.fdc_admin_api_key} if cfg.fdc_admin_api_key else {}
+            del_resp = await client.delete(f"{base}/api/knowledge/chunks/{chunk_id}", headers=del_headers)
+            if del_resp.status_code not in (200, 204):
+                raise HTTPException(
+                    status_code=del_resp.status_code,
+                    detail=f"FDC 索引摘除失败：{del_resp.text[:200]}",
+                )
             archived = await asyncio.to_thread(
                 sdb.archive_fdc_case,
                 chunk_id=chunk_id,
@@ -433,13 +440,6 @@ async def hub_fdc_revoke_case(chunk_id: str, req: CaseRevokeRequest) -> dict[str
                 body=body,
                 reason=req.reason or "误操作或结论已过时",
             )
-            del_headers = {"X-API-Key": cfg.fdc_admin_api_key} if cfg.fdc_admin_api_key else {}
-            del_resp = await client.delete(f"{base}/api/knowledge/chunks/{chunk_id}", headers=del_headers)
-            if del_resp.status_code not in (200, 204):
-                raise HTTPException(
-                    status_code=del_resp.status_code,
-                    detail=f"FDC 索引摘除失败：{del_resp.text[:200]}",
-                )
             return {"case": archived}
     except HTTPException:
         raise
