@@ -5,11 +5,10 @@ import json
 import re
 import time
 import uuid
-from typing import Any, AsyncGenerator, Optional, TypedDict
+from typing import Any, AsyncGenerator
 
 import httpx
 import numpy as np
-from langgraph.graph import END, StateGraph
 
 from app.agent.knowledge import search_knowledge_and_cases
 from app.agent.tools import DUCKDB_SCHEMA_HINT, YmsToolExecutor, build_tool_schemas
@@ -22,28 +21,6 @@ from app.http_pool import borrow_async_client
 from app.hub.fdc_client import list_fdc_bridge_targets, resolve_fdc_bridge_mapping
 from app.vision.onnx_infer import VisionPrediction, WaferOnnxClassifier
 from app.vision.vlm_reviewer import review_wafer_with_vlm
-
-
-class YmsAgentState(TypedDict, total=False):
-    analysis_id: str
-    wafer_id: str
-    lot_id: str
-    wafer_map: Any
-    force_deep: bool
-    vision_route: str
-    onnx_pred: dict[str, Any]
-    vlm_review: Optional[dict[str, Any]]
-    final_pattern: str
-    is_composite: bool
-    yield_pct: float
-    commonality: dict[str, Any]
-    tool_trace: list[dict[str, Any]]
-    raw_llm_report: Optional[dict[str, Any]]
-    verified_report: Optional[dict[str, Any]]
-    validation_errors: list[str]
-    retry_count: int
-    status: str
-    usage: dict[str, Any]
 
 
 def _extract_json_obj(text: str) -> dict[str, Any] | None:
@@ -188,53 +165,6 @@ async def _call_deepseek_chat(
         )
         resp.raise_for_status()
         return resp.json()
-
-
-def build_yms_state_graph() -> Any:
-    """Build a compiled LangGraph StateGraph documenting the deterministic-first YMS workflow."""
-    graph = StateGraph(YmsAgentState)
-    graph.add_node("ingest_and_classify", lambda s: s)
-    graph.add_node("fast_pass", lambda s: s)
-    graph.add_node("vlm_review", lambda s: s)
-    graph.add_node("commonality_engine", lambda s: s)
-    graph.add_node("investigator_agent", lambda s: s)
-    graph.add_node("verify_grounding", lambda s: s)
-    graph.add_node("reflect_retry", lambda s: s)
-    graph.add_node("safe_fallback", lambda s: s)
-
-    graph.set_entry_point("ingest_and_classify")
-    graph.add_conditional_edges(
-        "ingest_and_classify",
-        lambda s: (
-            "fast_pass"
-            if (s.get("status") == "fast_pass")
-            else ("vlm_review" if s.get("vision_route") == "vlm_pending" else "commonality_engine")
-        ),
-        {
-            "fast_pass": "fast_pass",
-            "vlm_review": "vlm_review",
-            "commonality_engine": "commonality_engine",
-        },
-    )
-    graph.add_edge("fast_pass", END)
-    graph.add_edge("vlm_review", "commonality_engine")
-    graph.add_edge("commonality_engine", "investigator_agent")
-    graph.add_edge("investigator_agent", "verify_grounding")
-    graph.add_conditional_edges(
-        "verify_grounding",
-        lambda s: (
-            "done"
-            if s.get("verified_report")
-            else ("reflect_retry" if int(s.get("retry_count", 0)) < 1 else "safe_fallback")
-        ),
-        {"done": END, "reflect_retry": "reflect_retry", "safe_fallback": "safe_fallback"},
-    )
-    graph.add_edge("reflect_retry", "verify_grounding")
-    graph.add_edge("safe_fallback", END)
-    return graph.compile()
-
-
-COMPILED_YMS_GRAPH = build_yms_state_graph()
 
 
 async def stream_yms_analysis(

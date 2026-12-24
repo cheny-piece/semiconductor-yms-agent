@@ -69,7 +69,6 @@ class Settings:
     # Limits & Guardrails
     max_daily_llm_calls: int
     max_daily_vlm_calls: int
-    enable_offline_fallback: bool
     normal_yield_fast_pass_threshold: float = 96.0
     max_agent_steps: int = 4
 
@@ -98,5 +97,4 @@ def get_settings() -> Settings:
         fdc_admin_api_key=os.getenv("FDC_ADMIN_API_KEY", "").strip(),
         max_daily_llm_calls=_as_int(os.getenv("MAX_DAILY_LLM_CALLS"), 500),
         max_daily_vlm_calls=_as_int(os.getenv("MAX_DAILY_VLM_CALLS"), 200),
-        enable_offline_fallback=_as_bool(os.getenv("ENABLE_OFFLINE_FALLBACK"), True),
     )

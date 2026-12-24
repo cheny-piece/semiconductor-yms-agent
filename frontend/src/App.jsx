@@ -33,6 +33,7 @@ import AgentRegistryView from "./components/AgentRegistryView.jsx";
 import FdcWorkbenchView from "./components/FdcWorkbenchView.jsx";
 import YmsCaseKnowledgeView from "./components/YmsCaseKnowledgeView.jsx";
 import { parseWaferCsvLocal } from "./utils/waferCsv.js";
+import { InlineBoldText } from "./utils/formatText.jsx";
 
 const ROUTE_BADGE = {
   onnx_fast_pass: {
@@ -776,17 +777,16 @@ export default function App() {
             )}
           </div>
 
-          {ymsSubTab === "kb_cases" && (
+          <div className={ymsSubTab === "kb_cases" ? "flex-1" : "hidden"}>
             <YmsCaseKnowledgeView
               casesData={casesData}
               onRefreshCases={refreshCases}
               active={activeView === "yms" && ymsSubTab === "kb_cases"}
               onOpenAnalysisInWorkbench={handleOpenAnalysisInWorkbench}
             />
-          )}
+          </div>
 
-          {ymsSubTab === "diagnose" && (
-          <>
+          <div className={ymsSubTab === "diagnose" ? "flex-1 flex flex-col" : "hidden"}>
           <div className="border-b border-slate-200 dark:border-slate-800/80 bg-slate-100/70 dark:bg-slate-900/40 px-5 py-2 flex flex-wrap items-center gap-3">
             <div className="flex items-center gap-2">
               <label htmlFor="yms-lot-select" className="text-xs font-medium text-slate-600 dark:text-slate-400">
@@ -1181,7 +1181,9 @@ export default function App() {
                       {ymsFollowups.map((f, i) => (
                         <div key={i} className="text-xs bg-slate-50 dark:bg-slate-950 rounded-lg p-2.5 border border-slate-200 dark:border-slate-800 space-y-1">
                           <div className="font-semibold text-indigo-700 dark:text-indigo-300">问：{f.q}</div>
-                          <div className="text-slate-700 dark:text-slate-300 whitespace-pre-wrap">{f.a}</div>
+                          <div className="text-slate-700 dark:text-slate-300 whitespace-pre-wrap">
+                            <InlineBoldText text={f.a} />
+                          </div>
                         </div>
                       ))}
                       <div className="flex gap-2">
@@ -1320,8 +1322,7 @@ export default function App() {
               )}
             </section>
           </main>
-          </>
-          )}
+          </div>
         </div>
       </div>
 

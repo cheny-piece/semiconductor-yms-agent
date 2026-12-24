@@ -19,9 +19,9 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app/ ./app/
+COPY config/ ./config/
 COPY scripts/ ./scripts/
 COPY models/ ./models/
-COPY docs/ ./docs/
 COPY pytest.ini ./
 COPY --from=frontend-builder /build/frontend/dist ./frontend/dist
 

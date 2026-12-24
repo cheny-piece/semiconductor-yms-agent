@@ -24,6 +24,7 @@ import {
   XCircle,
   Zap,
 } from "lucide-react";
+import { InlineBoldText } from "../utils/formatText.jsx";
 
 const SUBSYSTEM_ZH = {
   vacuum_pressure: "真空压力子系统",
@@ -1578,7 +1579,9 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                       {followups.map((f, i) => (
                         <div key={i} className="text-xs bg-slate-50 dark:bg-slate-950 rounded-lg p-2.5 border border-slate-200 dark:border-slate-800 space-y-1">
                           <div className="font-semibold text-indigo-700 dark:text-indigo-300">问：{f.q}</div>
-                          <div className="text-slate-700 dark:text-slate-300 whitespace-pre-wrap">{f.a}</div>
+                          <div className="text-slate-700 dark:text-slate-300 whitespace-pre-wrap">
+                            <InlineBoldText text={f.a} />
+                          </div>
                         </div>
                       ))}
                       <div className="flex gap-2">

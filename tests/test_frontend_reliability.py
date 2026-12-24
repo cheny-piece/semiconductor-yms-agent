@@ -257,3 +257,119 @@ def test_frontend_theme_hidpi_i18n_and_disabled_invariants() -> None:
     assert "slice(0, 220)" not in fdc_view
     assert "disabled:opacity-50 disabled:cursor-not-allowed" in registry_view
     assert "flex-wrap" in fdc_drawer
+
+
+def _run_split_inline_bold(raw_text) -> list[dict]:
+    node = _find_node()
+    if not node:
+        pytest.skip("Node.js runtime not found")
+    util_url = (FRONTEND_SRC / "utils" / "formatText.js").resolve().as_uri()
+    script = (
+        f"import {{ splitInlineBoldSegments }} from '{util_url}';"
+        "const input = JSON.parse(process.argv[1]);"
+        "console.log(JSON.stringify(splitInlineBoldSegments(input)));"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script, json.dumps(raw_text)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def test_keep_alive_and_followup_markdown_bold_rendering(tmp_path, monkeypatch) -> None:
+    # 1. Happy path: inline **bold** segments parsed accurately in Node
+    segs = _run_split_inline_bold("建议先核查 **CH-B** 的 RF 时长（**360h**）并更换聚焦环。")
+    assert [s["text"] for s in segs if s["bold"]] == ["CH-B", "360h"]
+    assert "".join(s["text"] for s in segs) == "建议先核查 CH-B 的 RF 时长（360h）并更换聚焦环。"
+
+    # 2. Boundary & empty states: null, empty, stars-only, unclosed, space-padded
+    assert _run_split_inline_bold("") == []
+    assert _run_split_inline_bold(None) == []
+    for edge in ("   ", "****", "*****", "**unclosed", "** padded **"):
+        edge_segs = _run_split_inline_bold(edge)
+        assert all(not s["bold"] for s in edge_segs)
+        assert "".join(s["text"] for s in edge_segs) == edge
+
+    # 3. Negative / XSS safety: raw HTML inside **...** remains literal text, zero dangerouslySetInnerHTML
+    xss_segs = _run_split_inline_bold("**<script>alert(1)</script>**")
+    assert xss_segs == [{"text": "<script>alert(1)</script>", "bold": True}]
+
+    app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
+    fdc_view = (FRONTEND_SRC / "components" / "FdcWorkbenchView.jsx").read_text(encoding="utf-8")
+    fmt_jsx = (FRONTEND_SRC / "utils" / "formatText.jsx").read_text(encoding="utf-8")
+    for src in (app_jsx, fdc_view, fmt_jsx):
+        assert "dangerouslySetInnerHTML" not in src
+
+    # 4. Frontend contracts: YmsCaseKnowledgeView Keep-Alive + InlineBoldText in both follow-ups
+    assert 'ymsSubTab === "kb_cases" &&' not in app_jsx
+    assert 'ymsSubTab === "kb_cases" ? "flex-1" : "hidden"' in app_jsx
+    assert 'ymsSubTab === "diagnose" ? "flex-1 flex flex-col" : "hidden"' in app_jsx
+    assert 'active={activeView === "yms" && ymsSubTab === "kb_cases"}' in app_jsx
+    assert "<InlineBoldText text={f.a} />" in app_jsx
+    assert "<InlineBoldText text={f.a} />" in fdc_view
+
+    # 5. Write -> Read-back: follow-up preserves **bold** markdown for UI rendering
+    db_path = tmp_path / "followup_md.db"
+    store = YmsSqliteStore(db_path)
+    store.save_analysis(
+        analysis_id="YMS-MD-001",
+        wafer_id="LOT-202612-01-W01",
+        lot_id="LOT-202612-01",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=79.1,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "ETCH-03 CH-B 边缘环异常",
+            "root_cause_hypotheses": [],
+            "eight_d_draft": {"d5_corrective_actions": ["更换聚焦环"]},
+            "cited_evidence_ids": ["STAT-01"],
+        },
+        trace=[],
+        usage={},
+    )
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: store)
+    monkeypatch.setattr(
+        main_mod,
+        "get_settings",
+        lambda: SimpleNamespace(
+            deepseek_api_key="test-key",
+            deepseek_base_url="https://example.invalid/v1",
+            deepseek_model="deepseek-chat",
+            sqlite_path=db_path,
+        ),
+    )
+
+    class _FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"choices": [{"message": {"content": "基于 **STAT-01**，建议先核查 **360h** RF 时长。"}}]}
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, *args, **kwargs):
+            return _FakeResp()
+
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", _FakeAsyncClient)
+    client = TestClient(app)
+    fu = client.post("/api/yms/analyses/YMS-MD-001/followup", json={"question": "请重点标出关键数值"})
+    assert fu.status_code == 200
+    assert "**STAT-01**" in fu.json()["answer"]
+    assert "**360h**" in fu.json()["answer"]
+    rb = client.get("/api/yms/analyses/YMS-MD-001")
+    assert rb.status_code == 200
+    assert rb.json()["wafer_id"] == "LOT-202612-01-W01"

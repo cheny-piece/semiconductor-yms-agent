@@ -64,3 +64,43 @@ def test_synthetic_dead_code_removed_and_generator_works() -> None:
     grid = synthetic.generate_synthetic_wafer("Edge-Ring", rng=np.random.default_rng(1), size=24)
     assert grid.shape == (24, 24)
     assert int((grid == 2).sum()) > 0
+
+
+def test_vlm_defaults_dockerfile_and_placeholder_graph_hygiene(monkeypatch) -> None:
+    from app.agent import graph as graph_mod
+    from app.config import Settings, get_settings
+
+    # 1. Align .env.example VLM defaults with Settings defaults & ensure dead flag removed
+    env_example = (PROJECT_ROOT / ".env.example").read_text(encoding="utf-8")
+    env_kv: dict[str, str] = {}
+    for raw_line in env_example.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        env_kv[k.strip()] = v.strip()
+
+    monkeypatch.delenv("VLM_BASE_URL", raising=False)
+    monkeypatch.delenv("VLM_MODEL", raising=False)
+    get_settings.cache_clear()
+    try:
+        cfg = get_settings()
+    finally:
+        get_settings.cache_clear()
+
+    assert env_kv["VLM_BASE_URL"] == "https://open.bigmodel.cn/api/paas/v4"
+    assert env_kv["VLM_MODEL"] == "glm-4v-flash"
+    assert cfg.vlm_base_url == env_kv["VLM_BASE_URL"]
+    assert cfg.vlm_model == env_kv["VLM_MODEL"]
+    assert "ENABLE_OFFLINE_FALLBACK" not in env_kv
+    assert "enable_offline_fallback" not in Settings.__dataclass_fields__
+
+    # 2. Dockerfile copies config/ (agent_registry.json) and removes nonexistent docs/ copy
+    dockerfile = (PROJECT_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "COPY docs/ ./docs/" not in dockerfile
+    assert "COPY config/ ./config/" in dockerfile
+
+    # 3. graph.py placeholder no-op StateGraph removed while stream_yms_analysis remains callable
+    for removed_symbol in ("build_yms_state_graph", "COMPILED_YMS_GRAPH", "YmsAgentState", "StateGraph"):
+        assert not hasattr(graph_mod, removed_symbol)
+    assert callable(graph_mod.stream_yms_analysis)
