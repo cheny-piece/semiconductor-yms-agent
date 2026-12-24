@@ -22,7 +22,7 @@ from app.analytics.duckdb_store import YmsDuckDBStore
 from app.config import get_settings
 from app.db.sqlite_store import YmsSqliteStore
 from app.http_pool import borrow_async_client, close_shared_async_clients, close_shared_sync_client
-from app.hub.fdc_client import query_fdc_equipment_sync
+from app.hub.fdc_client import query_fdc_equipment_async, query_fdc_equipment_sync
 from app.hub.registry import get_hub_agents_status
 from app.vision.features import parse_wafer_csv
 from app.vision.onnx_infer import WaferOnnxClassifier
@@ -101,11 +101,11 @@ def favicon() -> Response:
     return Response(content=_FAVICON_SVG, media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})
 
 
-@app.get("/health")
-def health_check() -> dict[str, Any]:
-    cfg = get_settings()
+def _check_health_sync(cfg: Any) -> dict[str, Any]:
     ddb = YmsDuckDBStore.from_settings(cfg)
     sdb = YmsSqliteStore.from_settings(cfg)
+    duckdb_ready = ddb.is_ready()
+    sqlite_ready = sdb.is_ready()
     onnx_ready = False
     try:
         WaferOnnxClassifier.get_instance(cfg)
@@ -114,9 +114,9 @@ def health_check() -> dict[str, Any]:
         onnx_ready = False
 
     return {
-        "status": "ok" if (ddb.is_ready() and sdb.is_ready() and onnx_ready) else "degraded",
-        "duckdb_ready": ddb.is_ready(),
-        "sqlite_ready": sdb.is_ready(),
+        "status": "ok" if (duckdb_ready and sqlite_ready and onnx_ready) else "degraded",
+        "duckdb_ready": duckdb_ready,
+        "sqlite_ready": sqlite_ready,
         "onnx_ready": onnx_ready,
         "deepseek_configured": bool(cfg.deepseek_api_key),
         "vlm_configured": bool(cfg.vlm_api_key and cfg.vision_vlm_enabled),
@@ -125,28 +125,42 @@ def health_check() -> dict[str, Any]:
     }
 
 
+@app.get("/health")
+async def health_check() -> dict[str, Any]:
+    cfg = get_settings()
+    return await asyncio.to_thread(_check_health_sync, cfg)
+
+
 @app.get("/api/yms/lots")
-def list_lots() -> dict[str, Any]:
+async def list_lots() -> dict[str, Any]:
     ddb = YmsDuckDBStore.from_settings()
-    return {"lots": ddb.list_lots()}
+    lots = await asyncio.to_thread(ddb.list_lots)
+    return {"lots": lots}
 
 
 @app.get("/api/yms/lots/{lot_id}/wafers")
-def list_lot_wafers(lot_id: str) -> dict[str, Any]:
+async def list_lot_wafers(lot_id: str) -> dict[str, Any]:
     ddb = YmsDuckDBStore.from_settings()
-    wafers = ddb.list_wafers(lot_id)
+    wafers = await asyncio.to_thread(ddb.list_wafers, lot_id)
     if not wafers:
         raise HTTPException(status_code=404, detail=f"Lot '{lot_id}' not found.")
     return {"lot_id": lot_id, "wafers": wafers}
 
 
 @app.get("/api/yms/wafers/{wafer_id}")
-def get_wafer_detail(wafer_id: str) -> dict[str, Any]:
+async def get_wafer_detail(wafer_id: str) -> dict[str, Any]:
     ddb = YmsDuckDBStore.from_settings()
-    rec = ddb.get_wafer_record(wafer_id)
+
+    def _query() -> dict[str, Any] | None:
+        rec = ddb.get_wafer_record(wafer_id)
+        if rec is None:
+            return None
+        rec["routing"] = ddb.get_wafer_routing(wafer_id)
+        return rec
+
+    rec = await asyncio.to_thread(_query)
     if rec is None:
         raise HTTPException(status_code=404, detail=f"Wafer '{wafer_id}' not found.")
-    rec["routing"] = ddb.get_wafer_routing(wafer_id)
     return rec
 
 
@@ -201,22 +215,26 @@ async def analyze_wafer_stream(req: AnalyzeRequest) -> StreamingResponse:
 
 
 @app.get("/api/yms/analyses")
-def list_analyses(
+async def list_analyses(
     limit: int = Query(default=20, ge=1, le=50),
     status: str = "all",
 ) -> dict[str, Any]:
     sdb = YmsSqliteStore.from_settings()
     filter_status = status if status in {"pending_review", "confirmed", "rejected", "fast_pass"} else None
-    return {
-        "analyses": sdb.list_recent_analyses(limit=limit, status=filter_status),
-        "summary": sdb.get_audit_summary(),
-    }
+
+    def _query() -> dict[str, Any]:
+        return {
+            "analyses": sdb.list_recent_analyses(limit=limit, status=filter_status),
+            "summary": sdb.get_audit_summary(),
+        }
+
+    return await asyncio.to_thread(_query)
 
 
 @app.get("/api/yms/analyses/bad-cases.jsonl", response_class=PlainTextResponse)
-def export_rejected_bad_cases() -> PlainTextResponse:
+async def export_rejected_bad_cases() -> PlainTextResponse:
     sdb = YmsSqliteStore.from_settings()
-    bad_cases = sdb.list_rejected_bad_cases(limit=200)
+    bad_cases = await asyncio.to_thread(sdb.list_rejected_bad_cases, limit=200)
     lines = [json.dumps(item, ensure_ascii=False) for item in bad_cases]
     content = "\n".join(lines) + ("\n" if lines else "")
     return PlainTextResponse(
@@ -238,19 +256,20 @@ async def preview_rejected_bad_cases_replay(
 
 
 @app.get("/api/yms/analyses/{analysis_id}")
-def get_analysis(analysis_id: str) -> dict[str, Any]:
+async def get_analysis(analysis_id: str) -> dict[str, Any]:
     sdb = YmsSqliteStore.from_settings()
-    rec = sdb.get_analysis(analysis_id)
+    rec = await asyncio.to_thread(sdb.get_analysis, analysis_id)
     if rec is None:
         raise HTTPException(status_code=404, detail=f"Analysis '{analysis_id}' not found.")
     return rec
 
 
 @app.post("/api/yms/analyses/{analysis_id}/review")
-def review_analysis(analysis_id: str, req: ReviewRequest) -> dict[str, Any]:
+async def review_analysis(analysis_id: str, req: ReviewRequest) -> dict[str, Any]:
     sdb = YmsSqliteStore.from_settings()
     try:
-        return sdb.submit_review(
+        return await asyncio.to_thread(
+            sdb.submit_review,
             analysis_id=analysis_id,
             decision=req.decision,
             rejection_reason=req.rejection_reason,
@@ -263,9 +282,9 @@ def review_analysis(analysis_id: str, req: ReviewRequest) -> dict[str, Any]:
 
 
 @app.get("/api/yms/analyses/{analysis_id}/report.md", response_class=PlainTextResponse)
-def export_8d_report(analysis_id: str) -> PlainTextResponse:
+async def export_8d_report(analysis_id: str) -> PlainTextResponse:
     sdb = YmsSqliteStore.from_settings()
-    rec = sdb.get_analysis(analysis_id)
+    rec = await asyncio.to_thread(sdb.get_analysis, analysis_id)
     if rec is None:
         raise HTTPException(status_code=404, detail=f"Analysis '{analysis_id}' not found.")
     md = render_8d_markdown(rec)
@@ -295,27 +314,31 @@ async def list_cases(status: str = "all") -> dict[str, Any]:
 
 
 @app.post("/api/yms/cases/{case_id}/revoke")
-def revoke_yms_case(case_id: str, req: CaseRevokeRequest) -> dict[str, Any]:
+async def revoke_yms_case(case_id: str, req: CaseRevokeRequest) -> dict[str, Any]:
     sdb = YmsSqliteStore.from_settings()
     try:
-        updated = sdb.revoke_verified_case(case_id, reason=req.reason or "误操作或结论已过时")
+        updated = await asyncio.to_thread(
+            sdb.revoke_verified_case,
+            case_id,
+            reason=req.reason or "误操作或结论已过时",
+        )
         return {"case": updated}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.post("/api/yms/cases/{case_id}/restore")
-def restore_yms_case(case_id: str) -> dict[str, Any]:
+async def restore_yms_case(case_id: str) -> dict[str, Any]:
     sdb = YmsSqliteStore.from_settings()
     try:
-        updated = sdb.restore_verified_case(case_id)
+        updated = await asyncio.to_thread(sdb.restore_verified_case, case_id)
         return {"case": updated}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.get("/api/yms/knowledge/search")
-def yms_knowledge_search(
+async def yms_knowledge_search(
     q: str = "",
     defect_type: str = "",
     top_k: int = Query(default=6, ge=1, le=12),
@@ -336,7 +359,8 @@ def yms_knowledge_search(
             for d in YMS_KNOWLEDGE_DOCS[: min(top_k, 12)]
         ]
         return {"results": docs}
-    hits = search_knowledge_and_cases(
+    hits = await asyncio.to_thread(
+        search_knowledge_and_cases,
         query=q.strip() or defect_type.strip(),
         defect_type=defect_type.strip(),
         sqlite_store=sdb,
@@ -465,8 +489,8 @@ async def hub_agents() -> dict[str, Any]:
 
 
 @app.get("/api/hub/fdc/diagnostics")
-def hub_fdc_diagnostics(step_id: str, tool_id: str, chamber_id: str = "") -> dict[str, Any]:
-    return query_fdc_equipment_sync(step_id=step_id, tool_id=tool_id, chamber_id=chamber_id)
+async def hub_fdc_diagnostics(step_id: str, tool_id: str, chamber_id: str = "") -> dict[str, Any]:
+    return await query_fdc_equipment_async(step_id=step_id, tool_id=tool_id, chamber_id=chamber_id)
 
 
 def _compact_tool_result(result: dict[str, Any], row_limit: int = 8) -> dict[str, Any]:
@@ -668,9 +692,7 @@ async def yms_followup(analysis_id: str, req: FollowupRequest) -> dict[str, Any]
         }
 
 
-@app.get("/api/hub/benchmarks")
-def hub_benchmarks() -> dict[str, Any]:
-    """Expose reproducible 4-layer evaluation and load-test reports for in-app inspection."""
+def _read_benchmarks_sync() -> dict[str, Any]:
     from app.config import BASE_DIR
 
     reports_dir = BASE_DIR / "reports"
@@ -692,6 +714,12 @@ def hub_benchmarks() -> dict[str, Any]:
         else:
             out[key] = None
     return out
+
+
+@app.get("/api/hub/benchmarks")
+async def hub_benchmarks() -> dict[str, Any]:
+    """Expose reproducible 4-layer evaluation and load-test reports for in-app inspection."""
+    return await asyncio.to_thread(_read_benchmarks_sync)
 
 
 @app.get("/api/hub/observability")

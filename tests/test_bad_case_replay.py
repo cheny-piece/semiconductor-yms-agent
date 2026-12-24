@@ -260,9 +260,10 @@ def test_bad_cases_replay_api_write_readback_and_boundary_cases(tmp_path, monkey
     assert live_item["onnx_matches_truth"] is True
     assert live_item["replay_top_suspect"]["tool_id"] == "ETCH-03"
     assert live_item["replay_top_suspect"]["chamber_id"] == "CH-B"
+    assert live_item["replay_top_suspect"]["p_value_fdr"] is not None
     assert live_item["pitfall_injected"] is True
 
-    # Read-back 3: Knowledge search API surfaces rejected pitfall + UI contract check
+    # Read-back 3: Knowledge search API surfaces rejected pitfall + UI replay preview contract check
     kb_resp = client.get("/api/yms/knowledge/search?q=Scratch%20CMP-01&defect_type=Scratch")
     assert kb_resp.status_code == 200
     kb_results = kb_resp.json()["results"]
@@ -270,7 +271,26 @@ def test_bad_cases_replay_api_write_readback_and_boundary_cases(tmp_path, monkey
     assert pitfall_hit["title"] and pitfall_hit["mechanism"] and pitfall_hit["wat_signature"]
 
     kb_jsx = (PROJECT_ROOT / "frontend" / "src" / "components" / "YmsCaseKnowledgeView.jsx").read_text(encoding="utf-8")
-    assert "rejected_pitfall" in kb_jsx
+    for token in (
+        "rejected_pitfall",
+        "/api/yms/analyses/bad-cases/replay",
+        "onnx_truth_match_rate",
+        "pitfall_injection_rate",
+        "rejection_breakdown",
+        "replay_top_suspect",
+        "pitfall_evidence_ids",
+        "replayError",
+        "replayData.total_bad_cases === 0",
+    ):
+        assert token in kb_jsx
+
+    # Read-back 4: Export 8D markdown report & single analysis via async routes
+    detail_resp = client.get("/api/yms/analyses/YMS-BAD-LIVE-1")
+    assert detail_resp.status_code == 200
+    assert detail_resp.json()["status"] == "rejected"
+    md_resp = client.get("/api/yms/analyses/YMS-BAD-LIVE-1/report.md")
+    assert md_resp.status_code == 200
+    assert "YMS-BAD-LIVE-1" in md_resp.text
 
 
 def test_replay_bad_cases_cli_export_and_offline_eval(tmp_path, monkeypatch) -> None:

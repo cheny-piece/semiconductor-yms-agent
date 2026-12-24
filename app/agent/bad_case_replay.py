@@ -128,6 +128,7 @@ def run_bad_case_replay(
                     "tool_id": s0.get("tool_id"),
                     "chamber_id": s0.get("chamber_id"),
                     "p_value": s0.get("p_value"),
+                    "p_value_fdr": s0.get("p_value_fdr"),
                     "is_significant": bool(s0.get("is_significant")),
                 }
 

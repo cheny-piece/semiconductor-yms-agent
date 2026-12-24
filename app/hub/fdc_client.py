@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any
 
 import httpx
 
 from app.config import Settings, get_settings
-from app.http_pool import borrow_sync_client
+from app.http_pool import borrow_async_client, borrow_sync_client
 from app.hub.registry import load_registry_config
 
 
@@ -201,6 +202,166 @@ def _select_alarm_for_chamber(
     return None, "chamber_no_alarm"
 
 
+def _build_not_connected_result(step_id: str, tool_id: str, chamber_id: str) -> dict[str, Any]:
+    return {
+        "connected": False,
+        "status": "not_connected",
+        "step_id": step_id,
+        "tool_id": tool_id,
+        "chamber_id": chamber_id,
+        "bridge_source": "agent_registry.json",
+        "message": (
+            f"工序 {step_id} / 机台 {tool_id}"
+            + (f" / 腔室 {chamber_id}" if chamber_id else "")
+            + " 暂未接入 FDC 实时传感器探针"
+            "（当前仅对 config/agent_registry.json fdc_equipment_bridge 中注册的刻蚀机台开放探针联动）。"
+        ),
+    }
+
+
+def _build_no_active_alarms_result(
+    *,
+    step_id: str,
+    tool_id: str,
+    chamber_id: str,
+    exp_name: str,
+    match_mode: str,
+    mapping: dict[str, Any],
+    started_at: float,
+) -> dict[str, Any]:
+    msg = (
+        f"FDC 实时探针在线（{mapping['tool_id']} / 实验 {exp_name or 'all'}），"
+        f"当前腔室 {chamber_id or '-'} 未检出活跃传感器异常告警。"
+    )
+    return {
+        "connected": True,
+        "status": "no_active_alarms",
+        "step_id": step_id,
+        "tool_id": tool_id,
+        "chamber_id": chamber_id,
+        "experiment": exp_name or None,
+        "alarm_match_mode": match_mode,
+        "bridge_source": "agent_registry.json",
+        "machine_model": mapping.get("machine_model"),
+        "message": msg,
+        "latency_ms": round((time.perf_counter() - started_at) * 1000.0, 1),
+    }
+
+
+def _extract_cases_from_payload(raw_cases: Any) -> list[dict[str, Any]]:
+    if isinstance(raw_cases, list):
+        return raw_cases[:3]
+    if isinstance(raw_cases, dict):
+        return (raw_cases.get("cases") or raw_cases.get("items") or [])[:3]
+    return []
+
+
+def _build_fdc_anomaly_result(
+    *,
+    step_id: str,
+    tool_id: str,
+    chamber_id: str,
+    exp_name: str,
+    match_mode: str,
+    fdc_wid: str,
+    top_alarm: dict[str, Any],
+    detail: dict[str, Any],
+    cases: list[dict[str, Any]],
+    mapping: dict[str, Any],
+    started_at: float,
+) -> dict[str, Any]:
+    contributors = detail.get("top_contributors") or detail.get("anomalies") or []
+    causal = detail.get("causal_analysis") or detail.get("causal_summary") or {}
+    pca = detail.get("multivariate") or detail.get("pca") or {}
+    upstream_subs = set(causal.get("likely_upstream_roots") or [])
+
+    root_sensors = []
+    downstream_sensors = []
+    for a in contributors[:8]:
+        var_name = a.get("variable") or a.get("sensor") or ""
+        sub = str(a.get("subsystem") or "")
+        is_root = (sub in upstream_subs) if upstream_subs else (len(root_sensors) < 2)
+        entry = {
+            "variable": var_name,
+            "subsystem": sub,
+            "step": a.get("step"),
+            "max_z": a.get("z_score") or a.get("max_abs_z") or a.get("score"),
+            "shape": a.get("shape") or a.get("pattern") or "",
+            "shape_label": a.get("shape_label") or "",
+            "role": "root" if is_root else "symptom",
+        }
+        if is_root:
+            root_sensors.append(entry)
+        else:
+            downstream_sensors.append(entry)
+
+    raw_plots = detail.get("plot_series") or {}
+    sparklines: list[dict[str, Any]] = []
+    for s_name, pts in list(raw_plots.items())[:2]:
+        if isinstance(pts, list) and pts:
+            sorted_pts = sorted(pts, key=lambda p: float(p.get("time", 0.0)))
+            stride = max(1, len(sorted_pts) // 48)
+            sparklines.append({"name": s_name, "points": sorted_pts[::stride]})
+
+    return {
+        "connected": True,
+        "status": "anomaly_detected",
+        "step_id": step_id,
+        "tool_id": tool_id,
+        "chamber_id": chamber_id,
+        "machine_model": mapping.get("machine_model"),
+        "bridge_source": "agent_registry.json",
+        "alarm_match_mode": match_mode,
+        "fdc_wafer_id": fdc_wid,
+        "experiment": top_alarm.get("experiment", exp_name),
+        "health_index": top_alarm.get("health_index", (detail.get("detection") or {}).get("health_index")),
+        "top_variable": top_alarm.get("top_variable"),
+        "primary_subsystem": top_alarm.get("subsystem") or ((detail.get("top_subsystems") or [""])[0]),
+        "pca": {
+            "t2": pca.get("t2"),
+            "spe": pca.get("spe"),
+            "t2_threshold": pca.get("t2_threshold"),
+            "spe_threshold": pca.get("spe_threshold"),
+            "is_mv_anomaly": pca.get("is_mv_anomaly"),
+        },
+        "root_cause_sensors": root_sensors[:4],
+        "downstream_sensors": downstream_sensors[:4],
+        "sparklines": sparklines,
+        "causal_summary": {
+            "likely_upstream_roots": causal.get("likely_upstream_roots") or [],
+            "likely_downstream_symptoms": causal.get("likely_downstream_symptoms") or [],
+        },
+        "related_cases": cases,
+        "latency_ms": round((time.perf_counter() - started_at) * 1000.0, 1),
+    }
+
+
+def _build_fdc_unreachable_result(
+    *,
+    step_id: str,
+    tool_id: str,
+    chamber_id: str,
+    exp_name: str,
+    mapping: dict[str, Any],
+    base: str,
+    exc: Exception,
+    started_at: float,
+) -> dict[str, Any]:
+    return {
+        "connected": False,
+        "status": "fdc_unreachable",
+        "step_id": step_id,
+        "tool_id": tool_id,
+        "chamber_id": chamber_id,
+        "experiment": exp_name or None,
+        "bridge_source": "agent_registry.json",
+        "machine_model": mapping.get("machine_model"),
+        "error": f"{type(exc).__name__}: {exc}",
+        "message": f"FDC 远端服务（{base}）当前不可达或超时，已自动降级不影响 YMS 归因。",
+        "latency_ms": round((time.perf_counter() - started_at) * 1000.0, 1),
+    }
+
+
 def query_fdc_equipment_sync(
     step_id: str,
     tool_id: str,
@@ -211,20 +372,7 @@ def query_fdc_equipment_sync(
     cfg = settings or get_settings()
     mapping = resolve_fdc_bridge_mapping(step_id, tool_id, chamber_id, settings=cfg)
     if mapping is None:
-        return {
-            "connected": False,
-            "status": "not_connected",
-            "step_id": step_id,
-            "tool_id": tool_id,
-            "chamber_id": chamber_id,
-            "bridge_source": "agent_registry.json",
-            "message": (
-                f"工序 {step_id} / 机台 {tool_id}"
-                + (f" / 腔室 {chamber_id}" if chamber_id else "")
-                + " 暂未接入 FDC 实时传感器探针"
-                "（当前仅对 config/agent_registry.json fdc_equipment_bridge 中注册的刻蚀机台开放探针联动）。"
-            ),
-        }
+        return _build_not_connected_result(step_id, tool_id, chamber_id)
 
     base = cfg.fdc_base_url.rstrip("/")
     exp_name = str(mapping.get("preferred_experiment") or "").strip()
@@ -244,23 +392,15 @@ def query_fdc_equipment_sync(
                 mapping=mapping,
             )
             if not top_alarm or not str(top_alarm.get("wafer_id") or "").strip():
-                msg = (
-                    f"FDC 实时探针在线（{mapping['tool_id']} / 实验 {exp_name or 'all'}），"
-                    f"当前腔室 {chamber_id or '-'} 未检出活跃传感器异常告警。"
+                return _build_no_active_alarms_result(
+                    step_id=step_id,
+                    tool_id=tool_id,
+                    chamber_id=chamber_id,
+                    exp_name=exp_name,
+                    match_mode=match_mode,
+                    mapping=mapping,
+                    started_at=t0,
                 )
-                return {
-                    "connected": True,
-                    "status": "no_active_alarms",
-                    "step_id": step_id,
-                    "tool_id": tool_id,
-                    "chamber_id": chamber_id,
-                    "experiment": exp_name or None,
-                    "alarm_match_mode": match_mode,
-                    "bridge_source": "agent_registry.json",
-                    "machine_model": mapping.get("machine_model"),
-                    "message": msg,
-                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-                }
 
             fdc_wid = str(top_alarm["wafer_id"]).strip()
 
@@ -272,92 +412,110 @@ def query_fdc_equipment_sync(
             try:
                 c_resp = client.get(f"{base}/api/knowledge/cases", params={"q": ""})
                 if c_resp.status_code == 200:
-                    raw_cases = c_resp.json()
-                    if isinstance(raw_cases, list):
-                        cases = raw_cases[:3]
-                    elif isinstance(raw_cases, dict):
-                        cases = (raw_cases.get("cases") or raw_cases.get("items") or [])[:3]
+                    cases = _extract_cases_from_payload(c_resp.json())
             except Exception:
                 cases = []
 
-        # Extract compact, grounded sensor & causal summary (matches LAM 9600 /api/wafers/{id} schema)
-        contributors = detail.get("top_contributors") or detail.get("anomalies") or []
-        causal = detail.get("causal_analysis") or detail.get("causal_summary") or {}
-        pca = detail.get("multivariate") or detail.get("pca") or {}
-        upstream_subs = set(causal.get("likely_upstream_roots") or [])
-
-        root_sensors = []
-        downstream_sensors = []
-        for a in contributors[:8]:
-            var_name = a.get("variable") or a.get("sensor") or ""
-            sub = str(a.get("subsystem") or "")
-            is_root = (sub in upstream_subs) if upstream_subs else (len(root_sensors) < 2)
-            entry = {
-                "variable": var_name,
-                "subsystem": sub,
-                "step": a.get("step"),
-                "max_z": a.get("z_score") or a.get("max_abs_z") or a.get("score"),
-                "shape": a.get("shape") or a.get("pattern") or "",
-                "shape_label": a.get("shape_label") or "",
-                "role": "root" if is_root else "symptom",
-            }
-            if is_root:
-                root_sensors.append(entry)
-            else:
-                downstream_sensors.append(entry)
-
-        # Build sorted sparkline series for top 2 abnormal channels so FdcDrawer shows real waveforms
-        raw_plots = detail.get("plot_series") or {}
-        sparklines: list[dict[str, Any]] = []
-        for s_name, pts in list(raw_plots.items())[:2]:
-            if isinstance(pts, list) and pts:
-                sorted_pts = sorted(pts, key=lambda p: float(p.get("time", 0.0)))
-                # Downsample to <=48 points for crisp lightweight drawer rendering
-                stride = max(1, len(sorted_pts) // 48)
-                sparklines.append({"name": s_name, "points": sorted_pts[::stride]})
-
-        return {
-            "connected": True,
-            "status": "anomaly_detected",
-            "step_id": step_id,
-            "tool_id": tool_id,
-            "chamber_id": chamber_id,
-            "machine_model": mapping.get("machine_model"),
-            "bridge_source": "agent_registry.json",
-            "alarm_match_mode": match_mode,
-            "fdc_wafer_id": fdc_wid,
-            "experiment": top_alarm.get("experiment", exp_name),
-            "health_index": top_alarm.get("health_index", (detail.get("detection") or {}).get("health_index")),
-            "top_variable": top_alarm.get("top_variable"),
-            "primary_subsystem": top_alarm.get("subsystem") or ((detail.get("top_subsystems") or [""])[0]),
-            "pca": {
-                "t2": pca.get("t2"),
-                "spe": pca.get("spe"),
-                "t2_threshold": pca.get("t2_threshold"),
-                "spe_threshold": pca.get("spe_threshold"),
-                "is_mv_anomaly": pca.get("is_mv_anomaly"),
-            },
-            "root_cause_sensors": root_sensors[:4],
-            "downstream_sensors": downstream_sensors[:4],
-            "sparklines": sparklines,
-            "causal_summary": {
-                "likely_upstream_roots": causal.get("likely_upstream_roots") or [],
-                "likely_downstream_symptoms": causal.get("likely_downstream_symptoms") or [],
-            },
-            "related_cases": cases,
-            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-        }
+        return _build_fdc_anomaly_result(
+            step_id=step_id,
+            tool_id=tool_id,
+            chamber_id=chamber_id,
+            exp_name=exp_name,
+            match_mode=match_mode,
+            fdc_wid=fdc_wid,
+            top_alarm=top_alarm,
+            detail=detail,
+            cases=cases,
+            mapping=mapping,
+            started_at=t0,
+        )
     except Exception as exc:
-        return {
-            "connected": False,
-            "status": "fdc_unreachable",
-            "step_id": step_id,
-            "tool_id": tool_id,
-            "chamber_id": chamber_id,
-            "experiment": exp_name or None,
-            "bridge_source": "agent_registry.json",
-            "machine_model": mapping.get("machine_model"),
-            "error": f"{type(exc).__name__}: {exc}",
-            "message": f"FDC 远端服务（{base}）当前不可达或超时，已自动降级不影响 YMS 归因。",
-            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-        }
+        return _build_fdc_unreachable_result(
+            step_id=step_id,
+            tool_id=tool_id,
+            chamber_id=chamber_id,
+            exp_name=exp_name,
+            mapping=mapping,
+            base=base,
+            exc=exc,
+            started_at=t0,
+        )
+
+
+async def query_fdc_equipment_async(
+    step_id: str,
+    tool_id: str,
+    chamber_id: str = "",
+    settings: Settings | None = None,
+) -> dict[str, Any]:
+    """Async non-blocking probe against semiconductor-fdc-agent (:8001) using pooled httpx.AsyncClient."""
+    cfg = settings or get_settings()
+    mapping = await asyncio.to_thread(resolve_fdc_bridge_mapping, step_id, tool_id, chamber_id, cfg)
+    if mapping is None:
+        return _build_not_connected_result(step_id, tool_id, chamber_id)
+
+    base = cfg.fdc_base_url.rstrip("/")
+    exp_name = str(mapping.get("preferred_experiment") or "").strip()
+    t0 = time.perf_counter()
+    try:
+        async with borrow_async_client(timeout=httpx.Timeout(connect=2.5, read=4.5, write=3.0, pool=2.5)) as client:
+            params = {"experiment": exp_name} if exp_name else None
+            alarms_resp = await client.get(f"{base}/api/alarms", params=params)
+            alarms_resp.raise_for_status()
+            alarms = alarms_resp.json()
+
+            top_alarm, match_mode = _select_alarm_for_chamber(
+                alarms=alarms,
+                exp_name=exp_name,
+                tool_id=mapping["tool_id"],
+                chamber_id=mapping["chamber_id"],
+                mapping=mapping,
+            )
+            if not top_alarm or not str(top_alarm.get("wafer_id") or "").strip():
+                return _build_no_active_alarms_result(
+                    step_id=step_id,
+                    tool_id=tool_id,
+                    chamber_id=chamber_id,
+                    exp_name=exp_name,
+                    match_mode=match_mode,
+                    mapping=mapping,
+                    started_at=t0,
+                )
+
+            fdc_wid = str(top_alarm["wafer_id"]).strip()
+            wafer_resp = await client.get(f"{base}/api/wafers/{fdc_wid}")
+            wafer_resp.raise_for_status()
+            detail = wafer_resp.json()
+
+            cases: list[dict[str, Any]] = []
+            try:
+                c_resp = await client.get(f"{base}/api/knowledge/cases", params={"q": ""})
+                if c_resp.status_code == 200:
+                    cases = _extract_cases_from_payload(c_resp.json())
+            except Exception:
+                cases = []
+
+        return _build_fdc_anomaly_result(
+            step_id=step_id,
+            tool_id=tool_id,
+            chamber_id=chamber_id,
+            exp_name=exp_name,
+            match_mode=match_mode,
+            fdc_wid=fdc_wid,
+            top_alarm=top_alarm,
+            detail=detail,
+            cases=cases,
+            mapping=mapping,
+            started_at=t0,
+        )
+    except Exception as exc:
+        return _build_fdc_unreachable_result(
+            step_id=step_id,
+            tool_id=tool_id,
+            chamber_id=chamber_id,
+            exp_name=exp_name,
+            mapping=mapping,
+            base=base,
+            exc=exc,
+            started_at=t0,
+        )

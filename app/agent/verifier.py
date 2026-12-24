@@ -221,40 +221,46 @@ def build_deterministic_fallback_report(
 
 def render_8d_markdown(analysis: dict[str, Any]) -> str:
     """Render a persisted analysis record into a clean Markdown 8D Yield Analysis Report."""
-    rep = analysis["report"]
-    d8 = rep.get("eight_d_draft") or {}
-    hyps = rep.get("root_cause_hypotheses") or []
+    rep = analysis.get("report") if isinstance(analysis.get("report"), dict) else {}
+    d8 = rep.get("eight_d_draft") if isinstance(rep.get("eight_d_draft"), dict) else {}
+    hyps = rep.get("root_cause_hypotheses") if isinstance(rep.get("root_cause_hypotheses"), list) else []
 
     lines = [
-        f"# 8D 晶圆良率异常分析报告（{analysis['analysis_id']}）",
+        f"# 8D 晶圆良率异常分析报告（{analysis.get('analysis_id', '')}）",
         "",
-        f"- **晶圆 ID**: `{analysis['wafer_id']}`",
-        f"- **批次 ID**: `{analysis['lot_id']}`",
-        f"- **缺陷模式**: `{rep.get('defect_pattern', analysis['final_pattern'])}`{' (复合缺陷)' if rep.get('is_composite') else ''}",
-        f"- **实测良率**: `{analysis['yield_pct']}%`",
-        f"- **视觉路由**: `{analysis['vision_route']}`",
-        f"- **复核状态**: `{analysis['status']}`",
-        f"- **生成时间**: `{analysis['created_at']}`",
+        f"- **晶圆 ID**: `{analysis.get('wafer_id', '')}`",
+        f"- **批次 ID**: `{analysis.get('lot_id', '')}`",
+        f"- **缺陷模式**: `{rep.get('defect_pattern', analysis.get('final_pattern', ''))}`{' (复合缺陷)' if rep.get('is_composite') else ''}",
+        f"- **实测良率**: `{analysis.get('yield_pct', '')}%`",
+        f"- **视觉路由**: `{analysis.get('vision_route', '')}`",
+        f"- **复核状态**: `{analysis.get('status', '')}`",
+        f"- **生成时间**: `{analysis.get('created_at', '')}`",
         "",
         "## D1 / 执行摘要",
-        rep.get("executive_summary", ""),
+        str(rep.get("executive_summary") or ""),
         "",
         "## D2 / 问题描述",
-        d8.get("d2_problem", ""),
+        str(d8.get("d2_problem") or ""),
         "",
         "## D3 / 临时围堵措施（Containment）",
     ]
     for item in d8.get("d3_containment") or []:
         lines.append(f"- {item}")
 
-    lines.extend(["", "## D4 / 根因分析与嫌疑机台矩阵", d8.get("d4_root_cause", ""), ""])
+    lines.extend(["", "## D4 / 根因分析与嫌疑机台矩阵", str(d8.get("d4_root_cause") or ""), ""])
     if hyps:
         lines.append("| 工序 | 机台 | 腔室 | 置信度 | 证据 ID | 归因说明 |")
         lines.append("|---|---|---|---:|---|---|")
         for h in hyps:
-            eids = ", ".join(h.get("evidence_ids") or [])
+            if not isinstance(h, dict):
+                continue
+            eids = ", ".join(str(x) for x in (h.get("evidence_ids") or []))
+            try:
+                conf_str = f"{float(h.get('confidence')):.2f}"
+            except (TypeError, ValueError):
+                conf_str = "--"
             lines.append(
-                f"| {h['step_id']} | {h['tool_id']} | {h['chamber_id']} | {h['confidence']:.2f} | `{eids}` | {h['rationale']} |"
+                f"| {h.get('step_id', '-')} | {h.get('tool_id', '-')} | {h.get('chamber_id', '-')} | {conf_str} | `{eids}` | {h.get('rationale', '')} |"
             )
 
     lines.extend(["", "## D5 / 永久纠正措施（Corrective Actions）"])

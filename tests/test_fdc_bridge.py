@@ -18,6 +18,7 @@ from app.db.sqlite_store import YmsSqliteStore
 from app.hub import fdc_client
 from app.hub.fdc_client import (
     list_fdc_bridge_targets,
+    query_fdc_equipment_async,
     query_fdc_equipment_sync,
     resolve_fdc_bridge_mapping,
 )
@@ -446,3 +447,143 @@ def test_stream_yms_bridges_etch_and_blocks_non_etch_write_read_back(tmp_path, m
     cvd_read = client.get(f"/api/yms/analyses/{cvd_done['analysis_id']}")
     assert cvd_read.status_code == 200
     assert cvd_read.json()["report"]["cited_evidence_ids"] == ["ONNX-01", "STAT-01"]
+
+
+def test_async_fdc_probe_and_asyncified_routes_concurrency_and_errors(tmp_path, monkeypatch) -> None:
+    import httpx
+
+    calls: list[tuple[str, dict | None]] = []
+
+    class _FakeAsyncFdcClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url: str, params=None):
+            calls.append((url, params))
+            if url.endswith("/api/alarms"):
+                exp = (params or {}).get("experiment")
+                if exp == "l31":
+                    return _MockResponse(
+                        [
+                            {
+                                "wafer_id": "l3120",
+                                "experiment": "l31",
+                                "chamber_id": "CH-B",
+                                "health_index": 34.5,
+                                "top_variable": "Vat Valve",
+                                "subsystem": "vacuum_pressure",
+                            }
+                        ]
+                    )
+                if exp == "l29":
+                    raise httpx.ReadTimeout("simulated FDC timeout")
+                return _MockResponse([])
+            if url.endswith("/api/wafers/l3120"):
+                return _MockResponse(
+                    {
+                        "top_contributors": [
+                            {"variable": "Vat Valve", "subsystem": "vacuum_pressure", "step": 4, "z_score": 8.4}
+                        ],
+                        "causal_analysis": {"likely_upstream_roots": ["vacuum_pressure"]},
+                        "multivariate": {"t2": 48.2, "spe": 12.1, "is_mv_anomaly": True},
+                        "plot_series": {"Vat Valve": [{"time": 2.0, "value": 55.0}, {"time": 1.0, "value": 46.0}]},
+                    }
+                )
+            if url.endswith("/api/knowledge/cases"):
+                return _MockResponse({"cases": [{"chunk_id": "case-l31", "title": "Vat Valve drift"}]})
+            raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(fdc_client.httpx, "AsyncClient", _FakeAsyncFdcClient)
+
+    # 1. Happy path async probe + /api/hub/fdc/diagnostics endpoint
+    res_async = asyncio.run(query_fdc_equipment_async("ETCH_MAIN", "ETCH-02", "CH-B"))
+    assert res_async["connected"] is True
+    assert res_async["status"] == "anomaly_detected"
+    assert res_async["fdc_wafer_id"] == "l3120"
+    assert res_async["related_cases"][0]["chunk_id"] == "case-l31"
+    assert res_async["sparklines"][0]["points"][0]["time"] == 1.0
+
+    client = TestClient(app)
+    diag_ok = client.get("/api/hub/fdc/diagnostics?step_id=ETCH_MAIN&tool_id=ETCH-02&chamber_id=CH-B")
+    assert diag_ok.status_code == 200
+    assert diag_ok.json()["fdc_wafer_id"] == "l3120"
+
+    # 2. Negative: non-etching step makes ZERO HTTP requests; upstream timeout degrades gracefully
+    before_calls = len(calls)
+    diag_cvd = client.get("/api/hub/fdc/diagnostics?step_id=CVD_OXIDE&tool_id=CVD-02&chamber_id=CH-A")
+    assert diag_cvd.status_code == 200
+    assert diag_cvd.json()["status"] == "not_connected"
+    assert len(calls) == before_calls
+
+    diag_timeout = client.get("/api/hub/fdc/diagnostics?step_id=ETCH_MAIN&tool_id=ETCH-03&chamber_id=CH-B")
+    assert diag_timeout.status_code == 200
+    assert diag_timeout.json()["connected"] is False
+    assert diag_timeout.json()["status"] == "fdc_unreachable"
+
+    # 3. Verify all remaining DuckDB/SQLite/benchmark routes in app/main.py are async def
+    for route in app.routes:
+        path = getattr(route, "path", "")
+        if path in {
+            "/health",
+            "/api/yms/lots",
+            "/api/yms/lots/{lot_id}/wafers",
+            "/api/yms/wafers/{wafer_id}",
+            "/api/yms/analyses",
+            "/api/yms/analyses/bad-cases.jsonl",
+            "/api/yms/analyses/{analysis_id}",
+            "/api/yms/analyses/{analysis_id}/review",
+            "/api/yms/analyses/{analysis_id}/report.md",
+            "/api/yms/cases/{case_id}/revoke",
+            "/api/yms/cases/{case_id}/restore",
+            "/api/yms/knowledge/search",
+            "/api/hub/benchmarks",
+            "/api/hub/fdc/diagnostics",
+        }:
+            assert asyncio.iscoroutinefunction(route.endpoint), f"Expected async endpoint for {path}"
+
+    # 4. Concurrent AsyncClient requests across asyncified routes + 404/422 boundary paths
+def test_asyncified_routes_concurrent_execution_and_404_boundaries(tmp_path, monkeypatch) -> None:
+    import httpx
+
+    sdb = YmsSqliteStore(tmp_path / "async_routes.db")
+    cfg = replace(get_settings(), sqlite_path=tmp_path / "async_routes.db")
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+
+    async def _run_db_routes():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            r_health, r_lots, r_wafers, r_detail, r_analyses, r_cases, r_kb, r_bench, r_404_lot, r_404_wafer, r_404_ana = (
+                await asyncio.gather(
+                    ac.get("/health"),
+                    ac.get("/api/yms/lots"),
+                    ac.get("/api/yms/lots/LOT-202612-01/wafers"),
+                    ac.get("/api/yms/wafers/LOT-202612-01-W01"),
+                    ac.get("/api/yms/analyses?limit=5"),
+                    ac.get("/api/yms/cases?status=all"),
+                    ac.get("/api/yms/knowledge/search?q=Edge-Ring"),
+                    ac.get("/api/hub/benchmarks"),
+                    ac.get("/api/yms/lots/LOT-MISSING/wafers"),
+                    ac.get("/api/yms/wafers/WAFER-MISSING"),
+                    ac.get("/api/yms/analyses/ANA-MISSING"),
+                )
+            )
+            assert r_health.status_code == 200
+            assert r_lots.status_code == 200 and len(r_lots.json()["lots"]) >= 1
+            assert r_wafers.status_code == 200 and len(r_wafers.json()["wafers"]) >= 1
+            assert r_detail.status_code == 200 and "routing" in r_detail.json()
+            assert r_analyses.status_code == 200 and "summary" in r_analyses.json()
+            assert r_cases.status_code == 200 and "active_count" in r_cases.json()
+            assert r_kb.status_code == 200 and len(r_kb.json()["results"]) >= 1
+            assert r_bench.status_code == 200
+            assert r_404_lot.status_code == 404
+            assert r_404_wafer.status_code == 404
+            assert r_404_ana.status_code == 404
+
+    asyncio.run(_run_db_routes())
