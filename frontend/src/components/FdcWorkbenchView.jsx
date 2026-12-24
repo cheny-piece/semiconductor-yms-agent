@@ -25,6 +25,7 @@ import {
   Zap,
 } from "lucide-react";
 import { InlineBoldText } from "../utils/formatText.jsx";
+import { readHttpError } from "../utils/httpError.js";
 
 const SUBSYSTEM_ZH = {
   vacuum_pressure: "真空压力子系统",
@@ -204,6 +205,41 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
 
   const fileInputRef = useRef(null);
   const abortRef = useRef(null);
+  const channelAbortRef = useRef(null);
+  const uploadDetailAbortRef = useRef(null);
+  const fdcRevokeTriggerRefs = useRef({});
+  const fdcRevokeInputRef = useRef(null);
+
+  const closeFdcRevokePopover = (chunkId, restoreFocus = false) => {
+    setFdcRevokeTarget(null);
+    if (restoreFocus && chunkId) {
+      window.setTimeout(() => {
+        const btn = fdcRevokeTriggerRefs.current[chunkId];
+        if (btn && btn.isConnected && btn.getClientRects().length > 0) {
+          btn.focus({ preventScroll: true });
+        }
+      }, 0);
+    }
+  };
+
+  useEffect(() => {
+    if (!fdcRevokeTarget) return undefined;
+    const t = window.setTimeout(() => {
+      fdcRevokeInputRef.current?.focus({ preventScroll: true });
+    }, 0);
+    return () => window.clearTimeout(t);
+  }, [fdcRevokeTarget]);
+
+  useEffect(() => {
+    if (!fdcRevokeTarget) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key !== "Escape" || e.isComposing) return;
+      e.preventDefault();
+      closeFdcRevokePopover(fdcRevokeTarget, true);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [fdcRevokeTarget]);
 
   const loadAlarms = () => {
     setLoading(true);
@@ -313,6 +349,14 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
 
   useEffect(() => {
     if (!selectedWafer) return;
+    if (channelAbortRef.current) {
+      channelAbortRef.current.abort();
+      channelAbortRef.current = null;
+    }
+    if (uploadDetailAbortRef.current) {
+      uploadDetailAbortRef.current.abort();
+      uploadDetailAbortRef.current = null;
+    }
     const controller = new AbortController();
     setExtraChannel(null);
     setSelectedChannelVar("");
@@ -322,11 +366,10 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
     setReviewMsg("");
     fetch(`/fdc-proxy/api/wafers/${encodeURIComponent(selectedWafer)}`, { signal: controller.signal })
       .then(async (r) => {
-        const body = await r.json().catch(() => ({}));
         if (!r.ok) {
-          throw new Error(typeof body?.detail === "string" ? body.detail : `HTTP ${r.status}`);
+          throw new Error(await readHttpError(r));
         }
-        return body;
+        return r.json();
       })
       .then(setDetail)
       .catch((e) => {
@@ -335,19 +378,51 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
     return () => controller.abort();
   }, [selectedWafer]);
 
-  const inspectChannel = (varName) => {
-    if (!selectedWafer || !varName) return;
+  const inspectChannel = async (varName) => {
+    if (channelAbortRef.current) {
+      channelAbortRef.current.abort();
+      channelAbortRef.current = null;
+    }
+    if (!varName) {
+      setSelectedChannelVar("");
+      setExtraChannel(null);
+      return;
+    }
+    if (!selectedWafer) return;
     setSelectedChannelVar(varName);
-    fetch(`/fdc-proxy/api/wafers/${selectedWafer}/channel?var=${encodeURIComponent(varName)}`)
-      .then((r) => r.json())
-      .then(setExtraChannel)
-      .catch(() => {});
+    const controller = new AbortController();
+    channelAbortRef.current = controller;
+    try {
+      const r = await fetch(
+        `/fdc-proxy/api/wafers/${encodeURIComponent(selectedWafer)}/channel?var=${encodeURIComponent(varName)}`,
+        { signal: controller.signal }
+      );
+      if (!r.ok) {
+        throw new Error(await readHttpError(r));
+      }
+      const channelData = await r.json();
+      if (channelAbortRef.current === controller) {
+        setExtraChannel(channelData);
+      }
+    } catch (e) {
+      if (e.name !== "AbortError" && channelAbortRef.current === controller) {
+        setErr(`加载传感器通道失败: ${e.message}`);
+      }
+    } finally {
+      if (channelAbortRef.current === controller) {
+        channelAbortRef.current = null;
+      }
+    }
   };
 
   const cancelStreaming = () => {
     if (abortRef.current) {
       abortRef.current.abort();
       abortRef.current = null;
+    }
+    if (uploadDetailAbortRef.current) {
+      uploadDetailAbortRef.current.abort();
+      uploadDetailAbortRef.current = null;
     }
     setStreaming(false);
     setStageMsg("");
@@ -358,6 +433,10 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
     const wid = waferIdOverride || selectedWafer;
     const q = questionOverride || question;
     if (!wid) return;
+    if (uploadDetailAbortRef.current) {
+      uploadDetailAbortRef.current.abort();
+      uploadDetailAbortRef.current = null;
+    }
     if (abortRef.current) abortRef.current.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -378,7 +457,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
         body: JSON.stringify({ wafer_id: wid, question: q }),
         signal: controller.signal,
       });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) throw new Error(await readHttpError(resp));
       const reader = resp.body.getReader();
       const decoder = new TextDecoder("utf-8");
       let buf = "";
@@ -495,6 +574,10 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
       }
 
       // 2. Stream real SSE analysis from /fdc-proxy/api/uploads/analyze/stream
+      if (uploadDetailAbortRef.current) {
+        uploadDetailAbortRef.current.abort();
+        uploadDetailAbortRef.current = null;
+      }
       if (abortRef.current) abortRef.current.abort();
       const controller = new AbortController();
       abortRef.current = controller;
@@ -514,7 +597,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
           body: JSON.stringify({ filename: file.name, content_base64: b64, question }),
           signal: controller.signal,
         });
-        if (!resp.ok) throw new Error(await resp.text());
+        if (!resp.ok) throw new Error(await readHttpError(resp));
         const streamReader = resp.body.getReader();
         const decoder = new TextDecoder("utf-8");
         let buf = "";
@@ -551,12 +634,21 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
               } else if (evt.stage === "done") {
                 setAnalysisResult(evt.result);
                 if (evt.result?.wafer_id) {
-                  fetch(`/fdc-proxy/api/wafers/${encodeURIComponent(evt.result.wafer_id)}`)
+                  const detailController = new AbortController();
+                  uploadDetailAbortRef.current = detailController;
+                  fetch(`/fdc-proxy/api/wafers/${encodeURIComponent(evt.result.wafer_id)}`, {
+                    signal: detailController.signal,
+                  })
                     .then((r) => (r.ok ? r.json() : null))
                     .then((d) => {
-                      if (d) setDetail(d);
+                      if (!detailController.signal.aborted && d) setDetail(d);
                     })
-                    .catch(() => {});
+                    .catch(() => {})
+                    .finally(() => {
+                      if (uploadDetailAbortRef.current === detailController) {
+                        uploadDetailAbortRef.current = null;
+                      }
+                    });
                 }
                 setStageMsg("");
               } else if (evt.stage === "error") {
@@ -723,6 +815,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
       <div className="border-b border-slate-200 dark:border-slate-800/80 bg-white dark:bg-slate-900/60 px-5 py-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5">
           <button
+            type="button"
             onClick={() => setSubTab("diagnose")}
             className={`px-3 py-1 rounded-lg text-xs font-semibold transition ${
               subTab === "diagnose"
@@ -733,6 +826,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
             🔍 单片诊断工作台
           </button>
           <button
+            type="button"
             onClick={() => {
               setSubTab("kb_settings");
               loadKbAndSettings();
@@ -755,6 +849,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
             </span>
             {FDC_PRESETS.map((p) => (
               <button
+                type="button"
                 key={p.waferId}
                 onClick={() => handlePreset(p)}
                 disabled={streaming}
@@ -779,6 +874,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                 <div className="flex flex-wrap items-center gap-1">
                   {FDC_KB_QUICK_TAGS.map((tag) => (
                     <button
+                      type="button"
                       key={tag}
                       onClick={() => {
                         setKbQuery(tag);
@@ -849,6 +945,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                 </h3>
                 <div className="flex items-center gap-1.5">
                   <button
+                    type="button"
                     onClick={() => setFdcCaseTab("active")}
                     className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold transition ${
                       fdcCaseTab === "active"
@@ -859,6 +956,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                     生效中 ({fdcCases.length})
                   </button>
                   <button
+                    type="button"
                     onClick={() => setFdcCaseTab("revoked")}
                     className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold transition ${
                       fdcCaseTab === "revoked"
@@ -869,6 +967,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                     已作废 ({fdcRevokedCases.length})
                   </button>
                   <button
+                    type="button"
                     onClick={loadKbAndSettings}
                     className="px-2 py-0.5 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 flex items-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-800"
                   >
@@ -970,11 +1069,20 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                             </button>
                             {!isRevoked ? (
                               <button
+                                ref={(el) => {
+                                  if (el) fdcRevokeTriggerRefs.current[cid] = el;
+                                  else delete fdcRevokeTriggerRefs.current[cid];
+                                }}
                                 type="button"
                                 aria-expanded={fdcRevokeTarget === cid}
+                                aria-controls={`fdc-revoke-panel-${cid}`}
                                 onClick={() => {
-                                  setFdcRevokeTarget(fdcRevokeTarget === cid ? null : cid);
-                                  setFdcRevokeReason("误操作沉淀或结论已过时");
+                                  if (fdcRevokeTarget === cid) {
+                                    closeFdcRevokePopover(cid, false);
+                                  } else {
+                                    setFdcRevokeTarget(cid);
+                                    setFdcRevokeReason("误操作沉淀或结论已过时");
+                                  }
                                 }}
                                 disabled={fdcCaseBusy}
                                 className="px-2 py-0.5 rounded border border-red-300 dark:border-red-500/40 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 text-[11px] font-medium flex items-center gap-1 hover:bg-red-100 disabled:opacity-50 disabled:cursor-not-allowed"
@@ -1005,14 +1113,37 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                           </div>
                         )}
                         {fdcRevokeTarget === cid && !isRevoked && (
-                          <div className="mt-2 pt-2 border-t border-red-200 dark:border-red-900/50 flex flex-wrap items-center gap-2">
+                          <div
+                            id={`fdc-revoke-panel-${cid}`}
+                            role="region"
+                            aria-label={`作废 FDC 案例 ${cid} 确认`}
+                            onKeyDown={(e) => {
+                              if (e.key === "Escape" && !e.nativeEvent?.isComposing) {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                closeFdcRevokePopover(cid, true);
+                              }
+                            }}
+                            className="mt-2 pt-2 border-t border-red-200 dark:border-red-900/50 flex flex-wrap items-center gap-2"
+                          >
                             <input
+                              ref={fdcRevokeInputRef}
+                              id={`fdc-revoke-reason-${cid}`}
+                              name={`fdc-revoke-reason-${cid}`}
+                              aria-label="FDC 案例作废原因"
                               value={fdcRevokeReason}
                               onChange={(e) => setFdcRevokeReason(e.target.value)}
-                              placeholder="输入作废原因（将保留归档快照并从索引摘除）"
-                              className="flex-1 min-w-[200px] bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 rounded px-2.5 py-1 text-xs"
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" && !e.nativeEvent?.isComposing && !fdcCaseBusy) {
+                                  e.preventDefault();
+                                  handleFdcRevoke(cid);
+                                }
+                              }}
+                              placeholder="输入作废原因（将保留归档快照并从索引摘除 · Esc 取消）"
+                              className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[200px] bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 rounded px-2.5 py-1 text-xs"
                             />
                             <button
+                              type="button"
                               onClick={() => handleFdcRevoke(cid)}
                               disabled={fdcCaseBusy}
                               className="px-3 py-1 rounded bg-red-600 hover:bg-red-500 text-white text-xs font-semibold disabled:opacity-50"
@@ -1020,7 +1151,8 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                               确认作废
                             </button>
                             <button
-                              onClick={() => setFdcRevokeTarget(null)}
+                              type="button"
+                              onClick={() => closeFdcRevokePopover(cid, true)}
                               className="px-2 py-1 rounded text-xs text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800"
                             >
                               取消
@@ -1469,6 +1601,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                 <div className="flex flex-wrap gap-1.5">
                   {(detail?.top_contributors || []).map((c, idx) => (
                     <button
+                      type="button"
                       key={idx}
                       onClick={() => inspectChannel(c.variable)}
                       className="px-2 py-1 rounded-lg bg-slate-50 hover:bg-indigo-50 dark:bg-slate-950 dark:hover:bg-indigo-500/15 border border-slate-200 dark:border-slate-800 text-xs font-mono flex items-center gap-1.5"
@@ -1491,6 +1624,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                 <div className="flex flex-wrap items-center gap-1.5">
                   {QUESTION_PRESETS.map((qp) => (
                     <button
+                      type="button"
                       key={qp.label}
                       onClick={() => setQuestion(qp.text)}
                       className="px-2.5 py-1 rounded-full bg-slate-100 hover:bg-indigo-100 dark:bg-slate-800 dark:hover:bg-indigo-500/20 text-xs font-medium text-slate-700 dark:text-slate-200"

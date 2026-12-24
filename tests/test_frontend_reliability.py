@@ -699,3 +699,70 @@ def test_fdc_drawer_focus_management_and_kb_popovers_a11y_contracts() -> None:
         "composite_unmasked",
     ):
         assert token in kb_view
+
+
+def _run_extract_error_message(payload, status: int = 500) -> str:
+    node = _find_node()
+    if not node:
+        pytest.skip("Node.js runtime not found")
+    util_url = (FRONTEND_SRC / "utils" / "httpError.js").resolve().as_uri()
+    script = (
+        f"import {{ extractErrorMessage }} from '{util_url}';"
+        "const payload = JSON.parse(process.argv[1]);"
+        "const status = Number(process.argv[2]);"
+        "console.log(JSON.stringify(extractErrorMessage(payload, status)));"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script, json.dumps(payload), str(status)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def test_http_error_helper_and_workbench_replay_channel_races() -> None:
+    # 1. Happy path: string detail, nested detail.message, message/error fields
+    assert _run_extract_error_message({"detail": "CSV 格式不合法"}, 422) == "CSV 格式不合法"
+    assert _run_extract_error_message('{"detail": {"message": "API Key 缺失"}}', 400) == "API Key 缺失"
+    assert _run_extract_error_message('{"error": "上游超时"}', 504) == "上游超时"
+
+    # 2. Boundary & empty states
+    assert _run_extract_error_message(None, 502) == "HTTP 502"
+    assert _run_extract_error_message("   ", 404) == "HTTP 404"
+    assert _run_extract_error_message("Plain upstream failure", 500) == "Plain upstream failure"
+
+    # 3. Negative: opaque JSON objects must NOT leak raw JSON braces into UI error banners
+    assert _run_extract_error_message('{"unexpected": 123}', 500) == "HTTP 500"
+    assert _run_extract_error_message(["not-an-object"], 422) == "HTTP 422"
+
+    # 4. Frontend contracts: App.jsx replay abort & DuckDB reload after CUSTOM_UPLOAD
+    app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
+    assert "replayAbortRef" in app_jsx
+    assert "readHttpError(resp)" in app_jsx
+    assert 'waferDetail?.lot_id === "CUSTOM_UPLOAD"' in app_jsx
+    assert "setWaferReloadTick((t) => t + 1)" in app_jsx
+
+    # 5. Frontend contracts: FdcWorkbenchView channel clear/abort/encode, raw-JSON-free error, and revoke popover A11y
+    fdc_view = (FRONTEND_SRC / "components" / "FdcWorkbenchView.jsx").read_text(encoding="utf-8")
+    for token in (
+        "channelAbortRef",
+        "uploadDetailAbortRef",
+        "readHttpError(resp)",
+        "readHttpError(r)",
+        "setSelectedChannelVar(\"\")",
+        "setExtraChannel(null)",
+        "加载传感器通道失败:",
+        "fdcRevokeTriggerRefs",
+        "fdcRevokeInputRef",
+        "closeFdcRevokePopover",
+        "fdc-revoke-panel-",
+        'role="region"',
+        "flex-1 min-w-0 w-full sm:w-auto",
+    ):
+        assert token in fdc_view
+    assert "throw new Error(await resp.text())" not in fdc_view
+    assert "/fdc-proxy/api/wafers/${selectedWafer}/channel" not in fdc_view
+    assert "/fdc-proxy/api/wafers/${encodeURIComponent(selectedWafer)}/channel" in fdc_view
+

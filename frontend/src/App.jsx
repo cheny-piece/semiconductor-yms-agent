@@ -35,6 +35,7 @@ import YmsCaseKnowledgeView from "./components/YmsCaseKnowledgeView.jsx";
 import { parseWaferCsvLocal } from "./utils/waferCsv.js";
 import { InlineBoldText } from "./utils/formatText.jsx";
 import { extractReplayFromTrace, extractWaferMapFromTrace } from "./utils/traceReplay.js";
+import { readHttpError } from "./utils/httpError.js";
 
 const ROUTE_BADGE = {
   onnx_fast_pass: {
@@ -264,6 +265,7 @@ export default function App() {
   const fileInputRef = useRef(null);
   const pendingWaferRef = useRef(null);
   const abortRef = useRef(null);
+  const replayAbortRef = useRef(null);
 
   const fdcUrl = `${window.location.protocol}//${window.location.hostname}:8001`;
 
@@ -388,6 +390,10 @@ export default function App() {
   };
 
   const runStreamAnalysis = async (payload) => {
+    if (replayAbortRef.current) {
+      replayAbortRef.current.abort();
+      replayAbortRef.current = null;
+    }
     resetAnalysis();
     if (abortRef.current) abortRef.current.abort();
     const controller = new AbortController();
@@ -403,15 +409,7 @@ export default function App() {
         signal: controller.signal,
       });
       if (!resp.ok) {
-        const rawErr = await resp.text();
-        let msg = rawErr || `HTTP ${resp.status}`;
-        try {
-          const parsed = JSON.parse(rawErr);
-          if (parsed?.detail) msg = typeof parsed.detail === "string" ? parsed.detail : JSON.stringify(parsed.detail);
-        } catch {
-          // keep rawErr
-        }
-        throw new Error(msg);
+        throw new Error(await readHttpError(resp));
       }
       const reader = resp.body.getReader();
       const decoder = new TextDecoder("utf-8");
@@ -451,6 +449,10 @@ export default function App() {
   };
 
   const handleLotChange = (nextLot) => {
+    if (replayAbortRef.current) {
+      replayAbortRef.current.abort();
+      replayAbortRef.current = null;
+    }
     if (abortRef.current) {
       abortRef.current.abort();
       abortRef.current = null;
@@ -461,6 +463,10 @@ export default function App() {
   };
 
   const handleWaferChange = (nextWaferId) => {
+    if (replayAbortRef.current) {
+      replayAbortRef.current.abort();
+      replayAbortRef.current = null;
+    }
     if (abortRef.current) {
       abortRef.current.abort();
       abortRef.current = null;
@@ -555,20 +561,40 @@ export default function App() {
 
   const handleOpenAnalysisInWorkbench = async (analysisId) => {
     if (!analysisId) return;
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+      setRunning(false);
+    }
+    if (replayAbortRef.current) {
+      replayAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    replayAbortRef.current = controller;
     try {
-      const resp = await fetch(`/api/yms/analyses/${encodeURIComponent(analysisId)}`);
+      const resp = await fetch(`/api/yms/analyses/${encodeURIComponent(analysisId)}`, {
+        signal: controller.signal,
+      });
       if (!resp.ok) {
-        const body = await resp.json().catch(() => ({}));
-        const msg = typeof body?.detail === "string" ? body.detail : `HTTP ${resp.status}`;
-        throw new Error(msg);
+        throw new Error(await readHttpError(resp));
       }
       const rec = await resp.json();
+      if (replayAbortRef.current !== controller) return;
       resetAnalysis();
       const isDuckDbLot = Boolean(rec.lot_id && lots.some((l) => l.lot_id === rec.lot_id));
       if (isDuckDbLot) {
         pendingWaferRef.current = rec.wafer_id;
         setSelectedLot(rec.lot_id);
         if (rec.wafer_id) setSelectedWaferId(rec.wafer_id);
+        if (
+          rec.wafer_id &&
+          selectedWaferId === rec.wafer_id &&
+          (waferDetail?.lot_id === "CUSTOM_UPLOAD" ||
+            waferDetail?.wafer_id !== rec.wafer_id ||
+            !waferDetail?.wafer_map)
+        ) {
+          setWaferReloadTick((t) => t + 1);
+        }
       } else {
         const replayedWaferMap = extractWaferMapFromTrace(rec.trace, rec.report);
         const baseDetail = {
@@ -597,7 +623,12 @@ export default function App() {
       setReviewStatus(rec.status || "pending_review");
       setYmsSubTab("diagnose");
     } catch (e) {
+      if (e.name === "AbortError" || replayAbortRef.current !== controller) return;
       setErrorMsg(`工作台回看加载失败: ${e.message}`);
+    } finally {
+      if (replayAbortRef.current === controller) {
+        replayAbortRef.current = null;
+      }
     }
   };
 
