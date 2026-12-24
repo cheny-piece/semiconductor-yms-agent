@@ -347,7 +347,11 @@ export default function YmsCaseKnowledgeView({
             </button>
           </div>
           {kbError && (
-            <div className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-500/40 text-xs text-red-700 dark:text-red-200">
+            <div
+              role="alert"
+              aria-live="assertive"
+              className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-500/40 text-xs text-red-700 dark:text-red-200"
+            >
               {kbError}
             </div>
           )}
@@ -454,6 +458,8 @@ export default function YmsCaseKnowledgeView({
 
           {actionMsg.text && (
             <div
+              role={actionMsg.isError ? "alert" : "status"}
+              aria-live={actionMsg.isError ? "assertive" : "polite"}
               className={`p-2.5 rounded-lg border text-xs ${
                 actionMsg.isError
                   ? "bg-red-50 dark:bg-red-950/40 border-red-300 dark:border-red-500/40 text-red-700 dark:text-red-200"
@@ -508,6 +514,8 @@ export default function YmsCaseKnowledgeView({
                       </div>
                       <div className="flex items-center gap-1.5">
                         <button
+                          type="button"
+                          aria-expanded={isExpanded}
                           onClick={() => setExpandedId(isExpanded ? null : c.case_id)}
                           className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 flex items-center gap-0.5"
                         >
@@ -516,6 +524,8 @@ export default function YmsCaseKnowledgeView({
                         </button>
                         {!isRevoked ? (
                           <button
+                            type="button"
+                            aria-expanded={revokeTarget === c.case_id}
                             onClick={() => {
                               setRevokeTarget(revokeTarget === c.case_id ? null : c.case_id);
                               setRevokeReason("误操作沉淀或工艺已变更");
@@ -642,6 +652,7 @@ export default function YmsCaseKnowledgeView({
             <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
+                aria-expanded={replayOpen}
                 onClick={toggleReplayPanel}
                 disabled={replayLoading}
                 className={`px-2 py-0.5 rounded-lg border text-[11px] font-medium flex items-center gap-1 transition disabled:opacity-50 disabled:cursor-not-allowed ${
@@ -751,13 +762,17 @@ export default function YmsCaseKnowledgeView({
               </div>
 
               {replayError && (
-                <div className="p-2 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-500/40 text-[11px] text-red-700 dark:text-red-200">
+                <div
+                  role="alert"
+                  aria-live="assertive"
+                  className="p-2 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-500/40 text-[11px] text-red-700 dark:text-red-200"
+                >
                   {replayError}
                 </div>
               )}
 
               {replayLoading && !replayData && (
-                <div className="py-4 text-center text-[11px] text-indigo-600 dark:text-indigo-300">
+                <div role="status" aria-live="polite" className="py-4 text-center text-[11px] text-indigo-600 dark:text-indigo-300">
                   正在对历史驳回样本执行确定性 ONNX 与 PITFALL RAG 回放...
                 </div>
               )}
@@ -929,6 +944,8 @@ export default function YmsCaseKnowledgeView({
 
           {auditActionMsg.text && (
             <div
+              role={auditActionMsg.isError ? "alert" : "status"}
+              aria-live={auditActionMsg.isError ? "assertive" : "polite"}
               className={`p-2.5 rounded-lg border text-xs ${
                 auditActionMsg.isError
                   ? "bg-red-50 dark:bg-red-950/40 border-red-300 dark:border-red-500/40 text-red-700 dark:text-red-200"
@@ -961,6 +978,7 @@ export default function YmsCaseKnowledgeView({
                   >
                     <button
                       type="button"
+                      aria-expanded={isExpanded}
                       onClick={() => setExpandedAnalysisId(isExpanded ? null : a.analysis_id)}
                       className="w-full p-2 flex items-center justify-between gap-2 text-left hover:bg-slate-100/70 dark:hover:bg-slate-900/60 rounded-lg"
                     >
@@ -1062,6 +1080,7 @@ export default function YmsCaseKnowledgeView({
                           {a.status !== "fast_pass" && a.status !== "rejected" && (
                             <button
                               type="button"
+                              aria-expanded={rejectTargetId === a.analysis_id}
                               onClick={() => {
                                 setRejectTargetId(rejectTargetId === a.analysis_id ? null : a.analysis_id);
                                 setRejectReason(REJECT_REASONS[0]);

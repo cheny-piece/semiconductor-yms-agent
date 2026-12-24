@@ -7,13 +7,30 @@ import threading
 import uuid
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from app.config import Settings, get_settings
 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _safe_json_loads(
+    raw: Any,
+    expected_type: type[Any],
+    default_factory: Callable[[], Any],
+) -> Any:
+    """Parse JSON safely and enforce expected container type, falling back on corruption."""
+    if not raw:
+        return default_factory()
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return default_factory()
+    if not isinstance(parsed, expected_type):
+        return default_factory()
+    return parsed
 
 
 class YmsSqliteStore:
@@ -218,9 +235,9 @@ class YmsSqliteStore:
             if row is None:
                 return None
             rec = dict(row)
-            rec["report"] = json.loads(rec.pop("report_json"))
-            rec["trace"] = json.loads(rec.pop("trace_json"))
-            rec["usage"] = json.loads(rec.pop("usage_json"))
+            rec["report"] = _safe_json_loads(rec.pop("report_json", None), dict, dict)
+            rec["trace"] = _safe_json_loads(rec.pop("trace_json", None), list, list)
+            rec["usage"] = _safe_json_loads(rec.pop("usage_json", None), dict, dict)
             return rec
 
     def list_recent_analyses(self, limit: int = 20, status: str | None = None) -> list[dict[str, Any]]:
@@ -252,23 +269,20 @@ class YmsSqliteStore:
             results: list[dict[str, Any]] = []
             for r in rows:
                 item = dict(r)
-                raw_report = item.pop("report_json", None)
-                rep: dict[str, Any] = {}
-                if raw_report:
-                    try:
-                        rep = json.loads(raw_report)
-                    except Exception:
-                        rep = {}
-                hyps = rep.get("root_cause_hypotheses") or []
-                top_h = hyps[0] if isinstance(hyps, list) and hyps else {}
-                eight_d = rep.get("eight_d_draft") or {}
+                rep = _safe_json_loads(item.pop("report_json", None), dict, dict)
+                hyps = rep.get("root_cause_hypotheses")
+                hyps_list = hyps if isinstance(hyps, list) else []
+                top_h = hyps_list[0] if hyps_list and isinstance(hyps_list[0], dict) else {}
+                raw_eight_d = rep.get("eight_d_draft")
+                eight_d = raw_eight_d if isinstance(raw_eight_d, dict) else {}
                 d5 = eight_d.get("d5_corrective_actions") or []
+                cited = rep.get("cited_evidence_ids")
                 item["executive_summary"] = str(rep.get("executive_summary") or "")
                 item["root_step"] = str(top_h.get("step_id") or "")
                 item["root_tool"] = str(top_h.get("tool_id") or "")
                 item["root_chamber"] = str(top_h.get("chamber_id") or "")
                 item["d5_actions"] = d5 if isinstance(d5, list) else [str(d5)]
-                item["cited_evidence_ids"] = rep.get("cited_evidence_ids") or []
+                item["cited_evidence_ids"] = cited if isinstance(cited, list) else []
                 results.append(item)
             return results
 
@@ -329,13 +343,7 @@ class YmsSqliteStore:
         bad_cases: list[dict[str, Any]] = []
         for r in rows:
             item = dict(r)
-            raw_report = item.pop("report_json", None)
-            rep: dict[str, Any] = {}
-            if raw_report:
-                try:
-                    rep = json.loads(raw_report)
-                except Exception:
-                    rep = {}
+            rep = _safe_json_loads(item.pop("report_json", None), dict, dict)
             hyps = rep.get("root_cause_hypotheses")
             hyps_list = hyps if isinstance(hyps, list) else []
             top_h = hyps_list[0] if hyps_list and isinstance(hyps_list[0], dict) else {}
@@ -389,10 +397,12 @@ class YmsSqliteStore:
                 (decision, rejection_reason, reviewer_note, now, analysis_id),
             )
             if decision == "confirmed":
-                report = rec["report"]
-                hyps = report.get("root_cause_hypotheses") or []
-                top_h = hyps[0] if hyps else {}
-                eight_d = report.get("eight_d_draft") or {}
+                report = rec["report"] if isinstance(rec.get("report"), dict) else {}
+                hyps = report.get("root_cause_hypotheses")
+                hyps_list = hyps if isinstance(hyps, list) else []
+                top_h = hyps_list[0] if hyps_list and isinstance(hyps_list[0], dict) else {}
+                raw_eight_d = report.get("eight_d_draft")
+                eight_d = raw_eight_d if isinstance(raw_eight_d, dict) else {}
                 actions = eight_d.get("d5_corrective_actions") or []
                 action_text = "; ".join(actions) if isinstance(actions, list) else str(actions)
                 defect_pat = str(report.get("defect_pattern") or rec["final_pattern"])
@@ -635,15 +645,7 @@ class YmsSqliteStore:
         trend_desc: list[dict[str, Any]] = []
 
         for idx, r in enumerate(recent_rows):
-            usage_obj: dict[str, Any] = {}
-            raw_usage = r["usage_json"]
-            if raw_usage:
-                try:
-                    parsed = json.loads(raw_usage)
-                    if isinstance(parsed, dict):
-                        usage_obj = parsed
-                except Exception:
-                    usage_obj = {}
+            usage_obj = _safe_json_loads(r["usage_json"], dict, dict)
 
             raw_lat = usage_obj.get("total_latency_ms")
             lat_val: float | None = None

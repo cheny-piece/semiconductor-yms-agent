@@ -53,8 +53,18 @@ FEATURE_NAMES: list[str] = [
 ]
 
 
-def parse_wafer_csv(csv_text: str, max_dim: int = 128) -> np.ndarray:
+def parse_wafer_csv(
+    csv_text: str,
+    max_dim: int = 128,
+    max_coord_rows: int | None = None,
+) -> np.ndarray:
     """Parse either a 2D matrix CSV or (x, y, status) coordinate CSV into a 2D uint8 wafer map (0=blank, 1=pass, 2=fail)."""
+    if max_dim < 1:
+        raise ValueError("max_dim must be >= 1.")
+    coord_limit = max_coord_rows if max_coord_rows is not None else max(max_dim * max_dim, 1)
+    if coord_limit < 1:
+        raise ValueError("max_coord_rows must be >= 1.")
+
     lines = [ln.strip() for ln in csv_text.strip().splitlines() if ln.strip()]
     if not lines:
         raise ValueError("Empty wafer CSV input.")
@@ -66,12 +76,15 @@ def parse_wafer_csv(csv_text: str, max_dim: int = 128) -> np.ndarray:
 
     # Case 1: coordinate table (x, y, status)
     if len(first_parts) >= 3 and any(h in first_parts[0] for h in ("x", "col", "die_x")):
+        if len(lines) - 1 > coord_limit:
+            raise ValueError(f"Wafer coordinate rows ({len(lines) - 1}) exceed max allowed {coord_limit}.")
         coords: list[tuple[int, int, int]] = []
-        try:
-            for ln in lines[1:]:
-                parts = [p.strip() for p in ln.split(",")]
-                if len(parts) < 3:
-                    continue
+        min_x = max_x = min_y = max_y = 0
+        for ln in lines[1:]:
+            parts = [p.strip() for p in ln.split(",")]
+            if len(parts) < 3:
+                continue
+            try:
                 fx, fy = float(parts[0]), float(parts[1])
                 if not (math.isfinite(fx) and math.isfinite(fy)):
                     raise ValueError("Non-finite coordinate")
@@ -87,46 +100,62 @@ def parse_wafer_csv(csv_text: str, max_dim: int = 128) -> np.ndarray:
                         raise ValueError("Non-finite die status")
                     iv = int(fv)
                     v = 2 if iv >= 2 else (1 if iv == 1 else 0)
-                coords.append((x, y, v))
-        except (ValueError, OverflowError) as exc:
-            raise ValueError("CSV 文件格式不符合要求，请上传晶圆图 CSV（0/1/2 矩阵或 x,y,status 坐标表）。") from exc
+            except (ValueError, OverflowError) as exc:
+                raise ValueError("CSV 文件格式不符合要求，请上传晶圆图 CSV（0/1/2 矩阵或 x,y,status 坐标表）。") from exc
+
+            if not coords:
+                min_x = max_x = x
+                min_y = max_y = y
+            else:
+                if x < min_x:
+                    min_x = x
+                elif x > max_x:
+                    max_x = x
+                if y < min_y:
+                    min_y = y
+                elif y > max_y:
+                    max_y = y
+            w_so_far = max_x - min_x + 1
+            h_so_far = max_y - min_y + 1
+            if w_so_far > max_dim or h_so_far > max_dim:
+                raise ValueError(f"Wafer dimensions {h_so_far}x{w_so_far} exceed max allowed {max_dim}x{max_dim}.")
+            coords.append((x, y, v))
+
         if not coords:
             raise ValueError("No valid coordinate rows found in wafer CSV.")
-        xs = [c[0] for c in coords]
-        ys = [c[1] for c in coords]
-        min_x, max_x = min(xs), max(xs)
-        min_y, max_y = min(ys), max(ys)
         w = max_x - min_x + 1
         h = max_y - min_y + 1
-        if w > max_dim or h > max_dim:
-            raise ValueError(f"Wafer dimensions {h}x{w} exceed max allowed {max_dim}x{max_dim}.")
         grid = np.zeros((h, w), dtype=np.uint8)
         for x, y, v in coords:
             grid[y - min_y, x - min_x] = v
         return grid
 
-    # Case 2: 2D numeric matrix CSV
+    # Case 2: 2D numeric matrix CSV (early-stop on row/col count exceeding max_dim)
     rows: list[list[int]] = []
-    try:
-        for ln in lines:
-            parts = [p.strip() for p in ln.split(",") if p.strip() != ""]
-            if not parts:
-                continue
-            parsed_row: list[int] = []
+    max_w = 0
+    for ln in lines:
+        parts = [p.strip() for p in ln.split(",") if p.strip() != ""]
+        if not parts:
+            continue
+        if len(rows) >= max_dim:
+            raise ValueError(f"Wafer dimensions exceed max allowed {max_dim}x{max_dim} rows.")
+        if len(parts) > max_dim:
+            raise ValueError(f"Wafer dimensions exceed max allowed {max_dim}x{max_dim} columns.")
+        parsed_row: list[int] = []
+        try:
             for p in parts:
                 fv = float(p)
                 if not math.isfinite(fv):
                     raise ValueError("Non-finite matrix value")
                 parsed_row.append(int(fv))
-            rows.append(parsed_row)
-    except (ValueError, OverflowError) as exc:
-        raise ValueError("CSV 文件格式不符合要求，请上传晶圆图 CSV（0/1/2 矩阵或 x,y,status 坐标表）。") from exc
+        except (ValueError, OverflowError) as exc:
+            raise ValueError("CSV 文件格式不符合要求，请上传晶圆图 CSV（0/1/2 矩阵或 x,y,status 坐标表）。") from exc
+        max_w = max(max_w, len(parsed_row))
+        rows.append(parsed_row)
     if not rows:
         raise ValueError("No valid matrix rows found in wafer CSV.")
-    w = max(len(r) for r in rows)
+    w = max_w
     h = len(rows)
-    if w > max_dim or h > max_dim:
-        raise ValueError(f"Wafer dimensions {h}x{w} exceed max allowed {max_dim}x{max_dim}.")
     grid = np.zeros((h, w), dtype=np.uint8)
     for r_idx, r in enumerate(rows):
         for c_idx, val in enumerate(r):

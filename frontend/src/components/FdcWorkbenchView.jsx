@@ -802,7 +802,11 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                 </button>
               </div>
               {kbError && (
-                <div className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-500/40 text-xs text-red-700 dark:text-red-200">
+                <div
+                  role="alert"
+                  aria-live="assertive"
+                  className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-500/40 text-xs text-red-700 dark:text-red-200"
+                >
                   {kbError}
                 </div>
               )}
@@ -876,6 +880,8 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
 
               {fdcCaseMsg.text && (
                 <div
+                  role={fdcCaseMsg.isError ? "alert" : "status"}
+                  aria-live={fdcCaseMsg.isError ? "assertive" : "polite"}
                   className={`p-2 rounded-lg border text-xs ${
                     fdcCaseMsg.isError
                       ? "bg-red-50 dark:bg-red-950/40 border-red-300 dark:border-red-500/40 text-red-700 dark:text-red-200"
@@ -945,6 +951,8 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                           </div>
                           <div className="flex items-center gap-1.5">
                             <button
+                              type="button"
+                              aria-expanded={isExpanded}
                               onClick={() => setExpandedFdcCase(isExpanded ? null : cid)}
                               className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 flex items-center gap-0.5"
                             >
@@ -954,6 +962,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                             {!isRevoked ? (
                               <button
                                 type="button"
+                                aria-expanded={fdcRevokeTarget === cid}
                                 onClick={() => {
                                   setFdcRevokeTarget(fdcRevokeTarget === cid ? null : cid);
                                   setFdcRevokeReason("误操作沉淀或结论已过时");
@@ -1058,7 +1067,11 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                 </button>
               </div>
               {settingsMsg.text && (
-                <div className={`text-xs ${settingsMsg.isError ? "text-red-600 dark:text-red-400" : "text-emerald-600 dark:text-emerald-400"}`}>
+                <div
+                  role={settingsMsg.isError ? "alert" : "status"}
+                  aria-live={settingsMsg.isError ? "assertive" : "polite"}
+                  className={`text-xs ${settingsMsg.isError ? "text-red-600 dark:text-red-400" : "text-emerald-600 dark:text-emerald-400"}`}
+                >
                   {settingsMsg.text}
                 </div>
               )}
@@ -1167,7 +1180,11 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
           </div>
 
           {err && (
-            <div className="mx-5 mt-4 p-3 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-300 dark:border-red-500/40 text-xs text-red-700 dark:text-red-200 flex items-center gap-2">
+            <div
+              role="alert"
+              aria-live="assertive"
+              className="mx-5 mt-4 p-3 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-300 dark:border-red-500/40 text-xs text-red-700 dark:text-red-200 flex items-center gap-2"
+            >
               <AlertTriangle className="w-4 h-4 shrink-0" />
               {err}
             </div>
@@ -1500,7 +1517,11 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
               </div>
 
               {stageMsg && (
-                <div className="bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-300 dark:border-indigo-500/40 rounded-xl p-3 text-xs text-indigo-800 dark:text-indigo-200 flex items-center gap-2 animate-pulse font-medium">
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-300 dark:border-indigo-500/40 rounded-xl p-3 text-xs text-indigo-800 dark:text-indigo-200 flex items-center gap-2 animate-pulse font-medium"
+                >
                   <Sparkles className="w-4 h-4 shrink-0" />
                   {stageMsg}
                 </div>
@@ -1682,7 +1703,11 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                           {promoteBusy ? "沉淀中..." : "沉淀案例"}
                         </button>
                       </div>
-                      {reviewMsg && <div className="text-xs text-emerald-600 dark:text-emerald-400">{reviewMsg}</div>}
+                      {reviewMsg && (
+                        <div role="status" aria-live="polite" className="text-xs text-emerald-600 dark:text-emerald-400">
+                          {reviewMsg}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>

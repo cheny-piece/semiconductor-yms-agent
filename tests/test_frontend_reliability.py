@@ -461,3 +461,65 @@ def test_workbench_trace_replay_dynamic_fdc_tools_and_error_surfacing(tmp_path, 
     assert "setKbError" in kb_view and "审计队列加载失败" in kb_view
     assert "setKbError" in fdc_view and "settingsBusy" in fdc_view
     assert "catch (e)" in fdc_view
+
+
+def _run_parse_wafer_csv_local_with_limits(csv_text: str, max_dim: int, max_coord_rows: int) -> dict | None:
+    node = _find_node()
+    if not node:
+        pytest.skip("Node.js runtime not found")
+    util_url = (FRONTEND_SRC / "utils" / "waferCsv.js").resolve().as_uri()
+    script = (
+        f"import {{ parseWaferCsvLocal }} from '{util_url}';"
+        "const input = JSON.parse(process.argv[1]);"
+        "const maxDim = Number(process.argv[2]);"
+        "const maxCoordRows = Number(process.argv[3]);"
+        "console.log(JSON.stringify(parseWaferCsvLocal(input, maxDim, maxCoordRows)));"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script, json.dumps(csv_text), str(max_dim), str(max_coord_rows)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def test_wafer_csv_limits_a11y_focus_and_responsive_sidebar() -> None:
+    # 1. Frontend CSV parser matches backend maxCoordRows & early-stop limits
+    ok_coord = "x,y,status\n0,0,1\n1,0,2\n0,1,1\n1,1,1\n"
+    assert _run_parse_wafer_csv_local_with_limits(ok_coord, 2, 4) == {
+        "waferMap": [[1, 2], [1, 1]],
+        "yieldPct": 75.0,
+    }
+    assert _run_parse_wafer_csv_local_with_limits(ok_coord + "0,0,1\n", 2, 4) is None
+    assert _run_parse_wafer_csv_local_with_limits("x,y,status\n0,0,1\n9,0,2\n", 4, 16) is None
+    assert _run_parse_wafer_csv_local_with_limits("1,1,1,1,1\n1,1,1,1,1\n", 4, 16) is None
+    assert _run_parse_wafer_csv_local_with_limits("1,1\n1,1\n1,1\n1,1\n1,1\n", 4, 16) is None
+
+    # 2. Global focus-visible ring styles & ARIA / mobile sidebar contracts
+    index_css = (FRONTEND_SRC / "index.css").read_text(encoding="utf-8")
+    app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
+    kb_view = (FRONTEND_SRC / "components" / "YmsCaseKnowledgeView.jsx").read_text(encoding="utf-8")
+    fdc_view = (FRONTEND_SRC / "components" / "FdcWorkbenchView.jsx").read_text(encoding="utf-8")
+
+    assert "button:focus-visible" in index_css
+    assert "ring-indigo-500" in index_css
+
+    assert "window.innerWidth >= 768" in app_jsx
+    assert 'window.matchMedia("(max-width: 767px)")' in app_jsx
+    assert "aria-expanded={sidebarOpen}" in app_jsx
+    assert "aria-expanded={expanded}" in app_jsx
+    assert "aria-expanded={showAllOnnx}" in app_jsx
+    assert "aria-expanded={showRejectBox}" in app_jsx
+    assert 'role="alert"' in app_jsx and 'aria-live="polite"' in app_jsx
+
+    assert "aria-expanded={replayOpen}" in kb_view
+    assert "aria-expanded={isExpanded}" in kb_view
+    assert "aria-expanded={revokeTarget === c.case_id}" in kb_view
+    assert "aria-expanded={rejectTargetId === a.analysis_id}" in kb_view
+    assert 'aria-live="assertive"' in kb_view and '"polite"' in kb_view
+
+    assert "aria-expanded={isExpanded}" in fdc_view
+    assert "aria-expanded={fdcRevokeTarget === cid}" in fdc_view
+    assert 'role="alert"' in fdc_view and 'aria-live="polite"' in fdc_view

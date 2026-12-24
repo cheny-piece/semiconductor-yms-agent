@@ -154,7 +154,8 @@ function ToolCallCard({ tc }) {
         <button
           type="button"
           onClick={() => setExpanded((v) => !v)}
-          className="flex items-center gap-1.5 font-mono font-semibold text-sky-700 dark:text-sky-300 text-left"
+          aria-expanded={expanded}
+          className="flex items-center gap-1.5 font-mono font-semibold text-sky-700 dark:text-sky-300 text-left rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
         >
           {expanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
           Step {tc.step} · {tc.tool}
@@ -221,7 +222,9 @@ export default function App() {
   const [theme, setTheme] = useState(() => localStorage.getItem("yms-theme") || "light");
   const isDark = theme === "dark";
   const [activeView, setActiveView] = useState("yms");
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 768 : true
+  );
   const [fdcDrawerTarget, setFdcDrawerTarget] = useState(null);
   const [fdcTargetWaferId, setFdcTargetWaferId] = useState("");
 
@@ -270,6 +273,22 @@ export default function App() {
     else root.classList.remove("dark");
     localStorage.setItem("yms-theme", theme);
   }, [theme, isDark]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return undefined;
+    const mq = window.matchMedia("(max-width: 767px)");
+    const syncSidebar = (matches) => {
+      if (matches) setSidebarOpen(false);
+    };
+    syncSidebar(mq.matches);
+    const onChange = (e) => syncSidebar(e.matches);
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onChange);
+      return () => mq.removeEventListener("change", onChange);
+    }
+    mq.addListener(onChange);
+    return () => mq.removeListener(onChange);
+  }, []);
 
   const refreshHub = () => {
     setHubLoading(true);
@@ -633,25 +652,35 @@ export default function App() {
             </div>
           )}
           <button
+            type="button"
             onClick={() => setSidebarOpen((o) => !o)}
-            className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 mx-auto"
+            className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 mx-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
             title={sidebarOpen ? "收起侧栏" : "展开侧栏"}
             aria-label={sidebarOpen ? "收起侧栏" : "展开侧栏"}
+            aria-expanded={sidebarOpen}
+            aria-controls="fab-primary-nav"
           >
             {sidebarOpen ? <PanelLeftClose className="w-4 h-4" /> : <PanelLeftOpen className="w-4 h-4" />}
           </button>
         </div>
 
-        <nav className="flex-1 p-2 space-y-1">
+        <nav id="fab-primary-nav" aria-label="主导航" className="flex-1 p-2 space-y-1">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeView === item.id;
             return (
               <button
+                type="button"
                 key={item.id}
-                onClick={() => setActiveView(item.id)}
+                onClick={() => {
+                  setActiveView(item.id);
+                  if (typeof window !== "undefined" && window.innerWidth < 768) {
+                    setSidebarOpen(false);
+                  }
+                }}
                 title={item.label}
-                className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium transition ${
+                aria-current={active ? "page" : undefined}
+                className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
                   active
                     ? "bg-indigo-50 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-200"
                     : "text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
@@ -686,7 +715,7 @@ export default function App() {
       </aside>
 
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="h-14 border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-900/80 backdrop-blur px-5 flex items-center justify-between gap-3 sticky top-0 z-10">
+        <header className="min-h-[3.5rem] py-2 border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-900/80 backdrop-blur px-4 sm:px-5 flex flex-wrap items-center justify-between gap-2 sticky top-0 z-10">
           <div className="min-w-0">
             <h1 className="text-sm font-bold tracking-tight text-slate-900 dark:text-slate-100 truncate">
               {activeView === "yms"
@@ -954,8 +983,10 @@ export default function App() {
                         </span>
                       )}
                       <button
+                        type="button"
+                        aria-expanded={showAllOnnx}
                         onClick={() => setShowAllOnnx((v) => !v)}
-                        className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline"
+                        className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                       >
                         {showAllOnnx ? "收起" : "全部9类"}
                       </button>
@@ -1083,13 +1114,21 @@ export default function App() {
 
             <section className="lg:col-span-7 flex flex-col gap-4">
               {errorMsg && (
-                <div className="bg-red-50 dark:bg-red-950/60 border border-red-300 dark:border-red-500/50 rounded-xl p-3 text-xs text-red-700 dark:text-red-200">
+                <div
+                  role="alert"
+                  aria-live="assertive"
+                  className="bg-red-50 dark:bg-red-950/60 border border-red-300 dark:border-red-500/50 rounded-xl p-3 text-xs text-red-700 dark:text-red-200"
+                >
                   错误：{errorMsg}
                 </div>
               )}
 
               {stageMsg && (
-                <div className="bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-300 dark:border-indigo-500/40 rounded-xl p-3 text-xs text-indigo-800 dark:text-indigo-200 flex items-center gap-2 animate-pulse font-medium">
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-300 dark:border-indigo-500/40 rounded-xl p-3 text-xs text-indigo-800 dark:text-indigo-200 flex items-center gap-2 animate-pulse font-medium"
+                >
                   <Sparkles className="w-4 h-4 shrink-0" />
                   {stageMsg}
                 </div>
@@ -1267,6 +1306,7 @@ export default function App() {
                         </button>
                         <button
                           type="button"
+                          aria-expanded={showRejectBox}
                           onClick={() => setShowRejectBox((v) => !v)}
                           disabled={reviewBusy || reviewStatus === "rejected"}
                           className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-800 hover:bg-red-50 dark:hover:bg-red-900/60 disabled:opacity-50 disabled:cursor-not-allowed border border-slate-300 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1"

@@ -3,8 +3,8 @@
  * into { waferMap, yieldPct } matching backend parse_wafer_csv semantics.
  * Returns null if the input is invalid, oversized, or non-wafer (e.g. FDC sensor CSV).
  */
-export function parseWaferCsvLocal(csvText, maxDim = 128) {
-  if (typeof csvText !== "string") return null;
+export function parseWaferCsvLocal(csvText, maxDim = 128, maxCoordRows = maxDim * maxDim) {
+  if (typeof csvText !== "string" || maxDim < 1 || maxCoordRows < 1) return null;
   const lines = csvText
     .trim()
     .split(/\r?\n/)
@@ -25,13 +25,18 @@ export function parseWaferCsvLocal(csvText, maxDim = 128) {
     firstParts.length >= 3 &&
     ["x", "col", "die_x"].some((kw) => firstParts[0].includes(kw))
   ) {
+    if (lines.length - 1 > maxCoordRows) return null;
     const coords = [];
+    let minX = 0;
+    let maxX = 0;
+    let minY = 0;
+    let maxY = 0;
     for (const ln of lines.slice(1)) {
       const parts = ln.split(",").map((p) => p.trim());
       if (parts.length < 3) continue;
       const fx = Number(parts[0]);
       const fy = Number(parts[1]);
-      if (!Number.isFinite(fx) || !Number.isFinite(fy)) continue;
+      if (!Number.isFinite(fx) || !Number.isFinite(fy)) return null;
       const x = Math.trunc(fx);
       const y = Math.trunc(fy);
 
@@ -43,41 +48,44 @@ export function parseWaferCsvLocal(csvText, maxDim = 128) {
         v = 1;
       } else {
         const fv = Number(valRaw);
-        if (!Number.isFinite(fv)) continue;
+        if (!Number.isFinite(fv)) return null;
         const iv = Math.trunc(fv);
         v = iv >= 2 ? 2 : iv === 1 ? 1 : 0;
       }
+
+      if (!coords.length) {
+        minX = maxX = x;
+        minY = maxY = y;
+      } else {
+        if (x < minX) minX = x;
+        else if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        else if (y > maxY) maxY = y;
+      }
+      if (maxX - minX + 1 > maxDim || maxY - minY + 1 > maxDim) return null;
       coords.push([x, y, v]);
+      if (coords.length > maxCoordRows) return null;
     }
     if (!coords.length) return null;
 
-    let minX = coords[0][0];
-    let maxX = coords[0][0];
-    let minY = coords[0][1];
-    let maxY = coords[0][1];
-    for (const [x, y] of coords) {
-      if (x < minX) minX = x;
-      if (x > maxX) maxX = x;
-      if (y < minY) minY = y;
-      if (y > maxY) maxY = y;
-    }
     const w = maxX - minX + 1;
     const h = maxY - minY + 1;
-    if (w <= 0 || h <= 0 || w > maxDim || h > maxDim) return null;
 
     grid = Array.from({ length: h }, () => Array(w).fill(0));
     for (const [x, y, v] of coords) {
       grid[y - minY][x - minX] = v;
     }
   } else {
-    // Case 2: 2D numeric matrix CSV
+    // Case 2: 2D numeric matrix CSV (early-stop on row/col limits)
     const rows = [];
+    let maxW = 0;
     for (const ln of lines) {
       const parts = ln
         .split(",")
         .map((p) => p.trim())
         .filter((p) => p !== "");
       if (!parts.length) continue;
+      if (rows.length >= maxDim || parts.length > maxDim) return null;
       const row = [];
       for (const p of parts) {
         const fv = Number(p);
@@ -85,13 +93,13 @@ export function parseWaferCsvLocal(csvText, maxDim = 128) {
         const iv = Math.trunc(fv);
         row.push(iv >= 2 ? 2 : iv === 1 ? 1 : 0);
       }
+      if (row.length > maxW) maxW = row.length;
       rows.push(row);
     }
     if (!rows.length) return null;
 
-    const w = Math.max(...rows.map((r) => r.length));
+    const w = maxW;
     const h = rows.length;
-    if (w <= 0 || h <= 0 || w > maxDim || h > maxDim) return null;
 
     grid = Array.from({ length: h }, (_, rIdx) => {
       const row = Array(w).fill(0);

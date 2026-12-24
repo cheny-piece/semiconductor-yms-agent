@@ -536,3 +536,160 @@ def test_fdc_proxy_sse_propagates_upstream_http_error(monkeypatch) -> None:
     assert '"stage": "error"' in resp.text
     assert "HTTP 422" in resp.text
     assert "Invalid CSV waveform header" in resp.text
+
+
+def test_sqlite_corrupted_json_resilience_and_write_readback(tmp_path, monkeypatch) -> None:
+    db_path = tmp_path / "corrupted_json_resilience.db"
+    store = YmsSqliteStore(db_path)
+
+    # 1. Happy path + write -> read-back: valid analysis saved and confirmed
+    store.save_analysis(
+        analysis_id="YMS-GOOD-01",
+        wafer_id="LOT-202612-01-W01",
+        lot_id="LOT-202612-01",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=78.4,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "ETCH-03 CH-B 聚焦环异常",
+            "root_cause_hypotheses": [{"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}],
+            "eight_d_draft": {"d5_corrective_actions": ["更换聚焦环"]},
+            "cited_evidence_ids": ["ONNX-01"],
+        },
+        trace=[{"node": "ingest_and_classify", "data": {"top1_label": "Edge-Ring"}}],
+        usage={"llm_calls": 1, "total_latency_ms": 120},
+    )
+
+    # 2. Boundary & negative: insert rows with corrupted JSON, wrong container types, and empty JSON
+    with store._connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO analyses (
+                analysis_id, wafer_id, lot_id, vision_route, final_pattern,
+                yield_pct, status, report_json, trace_json, usage_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "YMS-CORRUPT-01",
+                "W-CORRUPT-1",
+                "LOT-BAD",
+                "onnx_only",
+                "Scratch",
+                81.0,
+                "pending_review",
+                "{not-valid-json",
+                '{"unexpected":"dict-instead-of-list"}',
+                "[1, 2, 3]",
+                "2026-12-24T10:00:00+00:00",
+                "2026-12-24T10:00:00+00:00",
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO analyses (
+                analysis_id, wafer_id, lot_id, vision_route, final_pattern,
+                yield_pct, status, report_json, trace_json, usage_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "YMS-WRONGTYPE-02",
+                "W-CORRUPT-2",
+                "LOT-BAD",
+                "vlm_reviewed",
+                "Center",
+                76.0,
+                "pending_review",
+                json.dumps(
+                    {
+                        "executive_summary": "部分嵌套类型异常",
+                        "root_cause_hypotheses": ["not-a-dict"],
+                        "eight_d_draft": ["not-a-dict"],
+                        "cited_evidence_ids": "not-a-list",
+                    },
+                    ensure_ascii=False,
+                ),
+                "",
+                "null",
+                "2026-12-24T10:01:00+00:00",
+                "2026-12-24T10:01:00+00:00",
+            ),
+        )
+
+    corrupt_rec = store.get_analysis("YMS-CORRUPT-01")
+    assert corrupt_rec is not None
+    assert corrupt_rec["report"] == {}
+    assert corrupt_rec["trace"] == []
+    assert corrupt_rec["usage"] == {}
+
+    wrong_rec = store.get_analysis("YMS-WRONGTYPE-02")
+    assert wrong_rec is not None
+    assert wrong_rec["trace"] == []
+    assert wrong_rec["usage"] == {}
+
+    recent = store.list_recent_analyses(limit=10)
+    by_id = {item["analysis_id"]: item for item in recent}
+    assert set(["YMS-GOOD-01", "YMS-CORRUPT-01", "YMS-WRONGTYPE-02"]).issubset(by_id)
+    assert by_id["YMS-CORRUPT-01"]["executive_summary"] == ""
+    assert by_id["YMS-CORRUPT-01"]["d5_actions"] == []
+    assert by_id["YMS-WRONGTYPE-02"]["root_tool"] == ""
+    assert by_id["YMS-WRONGTYPE-02"]["cited_evidence_ids"] == []
+
+    # 3. API endpoints & write -> read-back even with corrupted rows present
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: store)
+    client = TestClient(app)
+
+    list_resp = client.get("/api/yms/analyses?limit=10")
+    assert list_resp.status_code == 200
+    assert len(list_resp.json()["analyses"]) == 3
+
+    detail_resp = client.get("/api/yms/analyses/YMS-CORRUPT-01")
+    assert detail_resp.status_code == 200
+    assert detail_resp.json()["report"] == {}
+
+    md_resp = client.get("/api/yms/analyses/YMS-CORRUPT-01/report.md")
+    assert md_resp.status_code == 200
+    assert "W-CORRUPT-1" in md_resp.text
+
+    # Confirm YMS-WRONGTYPE-02 (malformed nested structures) and verify case persistence
+    rev_resp = client.post("/api/yms/analyses/YMS-WRONGTYPE-02/review", json={"decision": "confirmed"})
+    assert rev_resp.status_code == 200
+    cases_resp = client.get("/api/yms/cases?status=active")
+    assert cases_resp.status_code == 200
+    assert any(c["analysis_id"] == "YMS-WRONGTYPE-02" for c in cases_resp.json()["cases"])
+
+
+def test_parse_wafer_csv_row_limits_and_early_stop(monkeypatch) -> None:
+    from app.vision.features import parse_wafer_csv
+
+    # 1. Happy path at exact boundary: 2x2 coordinate table with max_dim=2, max_coord_rows=4
+    ok_coord = "x,y,status\n0,0,1\n1,0,2\n0,1,1\n1,1,1\n"
+    arr = parse_wafer_csv(ok_coord, max_dim=2, max_coord_rows=4)
+    assert arr.shape == (2, 2)
+
+    # 2. Negative: coordinate row count exceeds max_coord_rows -> fails before parsing bad trailing rows
+    too_many_coords = "x,y,status\n0,0,1\n1,0,1\n0,1,1\n1,1,2\n0,0,1\n"
+    with pytest.raises(ValueError, match="exceed max allowed"):
+        parse_wafer_csv(too_many_coords, max_dim=2, max_coord_rows=4)
+
+    # 3. Negative: early-stop when incremental bounding box exceeds max_dim (does not parse invalid later lines)
+    early_bbox_csv = "x,y,status\n0,0,1\n10,0,2\nnot_a_num,bad,bad\n"
+    with pytest.raises(ValueError, match="exceed max allowed 4x4"):
+        parse_wafer_csv(early_bbox_csv, max_dim=4)
+
+    # 4. Negative: 2D matrix early-stop on row/col count exceeding max_dim
+    wide_matrix = "1,1,1,1,1\n1,2,1,1,1\n"
+    with pytest.raises(ValueError, match="columns"):
+        parse_wafer_csv(wide_matrix, max_dim=4)
+
+    tall_matrix = "1,1\n1,2\n1,1\n1,1\n1,1\n"
+    with pytest.raises(ValueError, match="rows"):
+        parse_wafer_csv(tall_matrix, max_dim=4)
+
+    # 5. API boundary: > max_dim (129 columns) fails cleanly with 422
+    huge_row = ",".join(["1"] * 129)
+    client = TestClient(app)
+    api_resp = client.post("/api/yms/analyses/stream", json={"csv_text": f"{huge_row}\n{huge_row}\n"})
+    assert api_resp.status_code == 422
+    assert "128x128" in api_resp.json()["detail"]
