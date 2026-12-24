@@ -426,3 +426,41 @@ def search_knowledge_and_cases(
         )
         return positive_hits + pitfalls
     return positive_hits
+
+
+def compact_documents_for_llm(
+    docs: list[Any],
+    *,
+    max_positive: int = 3,
+    max_pitfalls: int = 2,
+    max_mechanism_chars: int = 200,
+) -> list[dict[str, Any]]:
+    """Condense KB/case documents while ensuring rejected_pitfall warnings are never evicted by positive hits."""
+    pos_docs: list[dict[str, Any]] = []
+    pitfall_docs: list[dict[str, Any]] = []
+    for d in docs:
+        if not isinstance(d, dict):
+            continue
+        if d.get("source") == "rejected_pitfall":
+            if len(pitfall_docs) < max_pitfalls:
+                pitfall_docs.append(d)
+        elif len(pos_docs) < max_positive:
+            pos_docs.append(d)
+
+    out: list[dict[str, Any]] = []
+    for d in pos_docs + pitfall_docs:
+        entry: dict[str, Any] = {
+            "evidence_id": d.get("evidence_id"),
+            "defect_type": d.get("defect_type"),
+            "title": d.get("title"),
+            "mechanism": str(d.get("mechanism") or "")[:max_mechanism_chars],
+            "wat_signature": d.get("wat_signature"),
+            "recommended_actions": (d.get("recommended_actions") or [])[:2],
+        }
+        if d.get("source"):
+            entry["source"] = d.get("source")
+        for key in ("root_step", "root_tool", "root_chamber", "rejection_reason"):
+            if d.get(key):
+                entry[key] = d.get(key)
+        out.append(entry)
+    return out

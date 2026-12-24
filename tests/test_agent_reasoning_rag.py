@@ -759,3 +759,181 @@ def test_graph_helpers_and_stream_branches_vlm_custom_breaker_and_fallbacks(tmp_
     done_err = next(e["data"] for e in err_evts if e["event"] == "done")
     assert done_err["report"]["generation_mode"] == "deterministic_fallback:llm_runtime_error:ReadTimeout"
     assert sdb_llm.get_analysis(done_err["analysis_id"]) is not None
+
+
+def test_pitfall_preservation_non_current_entity_exclusion_and_followup_quota(tmp_path, monkeypatch) -> None:
+    # 1. Happy + boundary: bulky search_yms_knowledge payload preserves PITFALL-* warnings alongside top 3 positive docs
+    bulky_knowledge = {
+        "ok": True,
+        "documents": [
+            {
+                "evidence_id": f"KB-0{i}",
+                "source": "yms_process_kb",
+                "defect_type": "Edge-Ring",
+                "title": f"正例机理 {i}",
+                "mechanism": "M" * 450,
+                "wat_signature": "contact_res_ohm",
+                "recommended_actions": ["a1", "a2", "a3"],
+            }
+            for i in range(1, 5)
+        ]
+        + [
+            {
+                "evidence_id": "PITFALL-REJ-1",
+                "source": "rejected_pitfall",
+                "defect_type": "Edge-Ring",
+                "root_step": "CVD_OXIDE",
+                "root_tool": "CVD-01",
+                "root_chamber": "CH-A",
+                "rejection_reason": "共性归因偏差",
+                "title": "驳回避坑提示 PITFALL-REJ-1",
+                "mechanism": "历史曾误判 CVD-01 CH-A，实际应排查 ETCH-03 CH-B",
+                "wat_signature": "勿复刻 CVD-01",
+                "recommended_actions": ["核实 WAT 与 FDC 数据"],
+            }
+        ],
+    }
+    compacted_llm = json.loads(graph_mod._format_tool_result_for_llm(bulky_knowledge, max_chars=1200))
+    compacted_ids = [d["evidence_id"] for d in compacted_llm["documents"]]
+    assert compacted_ids == ["KB-01", "KB-02", "KB-03", "PITFALL-REJ-1"]
+    pitfall_doc = compacted_llm["documents"][-1]
+    assert pitfall_doc["source"] == "rejected_pitfall"
+    assert pitfall_doc["root_tool"] == "CVD-01"
+
+    compacted_followup = main_mod._compact_tool_result(bulky_knowledge, row_limit=2)
+    assert [d["evidence_id"] for d in compacted_followup["documents"]] == ["KB-01", "KB-02", "KB-03", "PITFALL-REJ-1"]
+
+    # 2. Negative/grounding: rejected_pitfall & verified_case_memory in evidence_catalog must NOT enter valid_entities
+    entities_custom = collect_valid_entities(
+        commonality={"suspects": []},
+        evidence_catalog={
+            "PITFALL-REJ-1": bulky_knowledge["documents"][-1],
+            "CASE-HIST-9": {
+                "evidence_id": "CASE-HIST-9",
+                "source": "verified_case_memory",
+                "root_step": "LITHO_DUV",
+                "root_tool": "SCAN-04",
+                "root_chamber": "STAGE-1",
+            },
+        },
+        routing=[],
+    )
+    assert entities_custom == set()
+
+    # On a real lot with ETCH-03/CH-B in commonality, citing rejected CVD-01/CH-A from PITFALL-REJ-1 must fail verify_report
+    real_entities = collect_valid_entities(
+        commonality={
+            "suspects": [{"evidence_id": "STAT-01", "step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}]
+        },
+        evidence_catalog={"PITFALL-REJ-1": bulky_knowledge["documents"][-1]},
+    )
+    assert real_entities == {("ETCH_MAIN", "ETCH-03", "CH-B")}
+    bad_pitfall_report = {
+        "defect_pattern": "Edge-Ring",
+        "is_composite": False,
+        "severity": "high",
+        "executive_summary": "误引用了驳回案例中的 CVD-01",
+        "root_cause_hypotheses": [
+            {
+                "step_id": "CVD_OXIDE",
+                "tool_id": "CVD-01",
+                "chamber_id": "CH-A",
+                "confidence": 0.85,
+                "rationale": "误把 PITFALL 当根因",
+                "evidence_ids": ["PITFALL-REJ-1"],
+            }
+        ],
+        "cited_evidence_ids": ["STAT-01", "PITFALL-REJ-1"],
+        "eight_d_draft": {
+            "d2_problem": "p",
+            "d3_containment": ["c"],
+            "d4_root_cause": "r",
+            "d5_corrective_actions": ["a"],
+            "d6_verification": ["v"],
+        },
+    }
+    parsed_bad, errs_bad = verify_report(
+        bad_pitfall_report,
+        {"STAT-01", "PITFALL-REJ-1"},
+        valid_entities=real_entities,
+    )
+    assert parsed_bad is None
+    assert any("CVD-01" in e for e in errs_bad)
+
+    # 3. Followup quota circuit breaker + token write -> read-back in observability
+    db_path = tmp_path / "followup_quota.db"
+    sdb = YmsSqliteStore(db_path)
+    sdb.save_analysis(
+        analysis_id="YMS-FU-QUOTA",
+        wafer_id="LOT-202612-01-W01",
+        lot_id="LOT-202612-01",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=80.0,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "ETCH-03 CH-B 聚焦环异常",
+            "root_cause_hypotheses": [{"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}],
+            "eight_d_draft": {"d5_corrective_actions": ["更换聚焦环"]},
+        },
+        trace=[],
+        usage={},
+    )
+    cfg_state = SimpleNamespace(
+        deepseek_api_key="test-key",
+        deepseek_base_url="https://example.invalid/v1",
+        deepseek_model="deepseek-chat",
+        vlm_api_key="",
+        vlm_model="glm-4v-flash",
+        vision_vlm_enabled=False,
+        sqlite_path=db_path,
+        max_daily_llm_calls=1,
+        max_daily_vlm_calls=5,
+    )
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg_state)
+
+    class _QuotaResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "choices": [{"message": {"content": "首次追问回复：STAT-01 确认 CH-B 异常。"}}],
+                "usage": {"total_tokens": 135},
+            }
+
+    class _QuotaAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, *args, **kwargs):
+            return _QuotaResp()
+
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", _QuotaAsyncClient)
+    client = TestClient(app)
+
+    # First call consumes the single daily LLM call & records 135 tokens
+    ok_fu = client.post("/api/yms/analyses/YMS-FU-QUOTA/followup", json={"question": "请确认根因腔室"})
+    assert ok_fu.status_code == 200
+    assert ok_fu.json()["fallback"] is False
+
+    # Write -> Read-back in observability
+    obs = client.get("/api/hub/observability").json()
+    assert obs["daily_quota"]["llm_used"] == 1
+    assert obs["daily_quota"]["llm_remaining"] == 0
+    assert obs["daily_quota"]["today_tokens"] == 135
+
+    # Second call hits daily LLM circuit breaker and degrades safely
+    tripped_fu = client.post("/api/yms/analyses/YMS-FU-QUOTA/followup", json={"question": "再次追问"})
+    assert tripped_fu.status_code == 200
+    tripped_body = tripped_fu.json()
+    assert tripped_body["fallback"] is True
+    assert "日调用限额熔断" in tripped_body["answer"]

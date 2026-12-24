@@ -11,7 +11,7 @@ from typing import Any, AsyncGenerator
 import httpx
 import numpy as np
 
-from app.agent.knowledge import search_knowledge_and_cases
+from app.agent.knowledge import compact_documents_for_llm, search_knowledge_and_cases
 from app.agent.tools import DUCKDB_SCHEMA_HINT, YmsToolExecutor, build_tool_schemas
 from app.agent.verifier import build_deterministic_fallback_report, collect_valid_entities, verify_report
 from app.analytics.commonality import run_lot_commonality_analysis
@@ -111,18 +111,12 @@ def _format_tool_result_for_llm(tool_res: dict[str, Any], max_chars: int = 2400)
             compact[f"{list_key}_truncated"] = True
 
     if isinstance(compact.get("documents"), list):
-        compact["documents"] = [
-            {
-                "evidence_id": d.get("evidence_id"),
-                "defect_type": d.get("defect_type"),
-                "title": d.get("title"),
-                "mechanism": str(d.get("mechanism") or "")[:200],
-                "wat_signature": d.get("wat_signature"),
-                "recommended_actions": (d.get("recommended_actions") or [])[:2],
-            }
-            for d in compact["documents"][:3]
-            if isinstance(d, dict)
-        ]
+        compact["documents"] = compact_documents_for_llm(
+            compact["documents"],
+            max_positive=3,
+            max_pitfalls=2,
+            max_mechanism_chars=200,
+        )
 
     raw = json.dumps(compact, ensure_ascii=False)
     if len(raw) <= max_chars:

@@ -277,3 +277,104 @@ def test_sqlite_case_counts_sql_aggregation_and_api_write_readback(tmp_path: Pat
     after_restore = client.get("/api/yms/cases?status=all").json()
     assert after_restore["active_count"] == 206
     assert after_restore["revoked_count"] == 3
+
+
+def test_sqlite_session_deterministic_close_indexes_and_usage_sanitization(tmp_path: Path, monkeypatch) -> None:
+    db_path = tmp_path / "session_lifecycle.db"
+    sdb = YmsSqliteStore(db_path)
+
+    # 1. Verify schema indexes exist
+    with sdb._session() as conn:
+        idx_names = {
+            r["name"]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+    assert {
+        "idx_analyses_status_created",
+        "idx_analyses_created",
+        "idx_verified_cases_analysis_status",
+        "idx_verified_cases_status_hits",
+    } <= idx_names
+
+    # 2. Verify _session deterministically closes connection on both normal exit and exception rollback
+    orig_connect = sdb._connect
+    close_calls = 0
+
+    class _TrackedConn:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        def __enter__(self):
+            return self._inner.__enter__()
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            return self._inner.__exit__(exc_type, exc_val, exc_tb)
+
+        def close(self) -> None:
+            nonlocal close_calls
+            close_calls += 1
+            self._inner.close()
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(sdb, "_connect", lambda: _TrackedConn(orig_connect()))
+
+    sdb.save_analysis(
+        analysis_id="YMS-SESS-1",
+        wafer_id="W-1",
+        lot_id="LOT-1",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=82.5,
+        status="pending_review",
+        report={"defect_pattern": "Edge-Ring", "executive_summary": "ok"},
+        trace=[],
+        usage={"total_latency_ms": 120.5, "total_tokens": 50, "prompt_tokens": 30, "completion_tokens": 20},
+    )
+    assert close_calls == 1
+    assert sdb.get_analysis("YMS-SESS-1") is not None
+    assert close_calls == 2
+    assert len(sdb.list_recent_analyses(limit=5)) == 1
+    assert close_calls == 3
+
+    with pytest.raises(RuntimeError):
+        with sdb._session() as conn:
+            conn.execute("UPDATE analyses SET status = 'confirmed' WHERE analysis_id = 'YMS-SESS-1'")
+            raise RuntimeError("force rollback")
+    assert close_calls == 4
+    # Rolled back and still readable
+    assert sdb.get_analysis("YMS-SESS-1")["status"] == "pending_review"
+    assert close_calls == 5
+
+    # 3. Resilience against corrupt inner usage_json fields (bool, NaN, negative, string)
+    with sdb._session() as conn:
+        conn.execute(
+            """
+            INSERT INTO analyses (
+                analysis_id, wafer_id, lot_id, vision_route, final_pattern,
+                yield_pct, status, report_json, trace_json, usage_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "YMS-SESS-BAD-USAGE",
+                "W-2",
+                "LOT-1",
+                "onnx_only",
+                "Center",
+                90.0,
+                "pending_review",
+                "{}",
+                "[]",
+                '{"total_latency_ms": -5, "total_tokens": true, "prompt_tokens": "bad", "completion_tokens": -10, "llm_calls": true, "vlm_calls": null}',
+                "2026-12-25T00:00:00+00:00",
+                "2026-12-25T00:00:00+00:00",
+            ),
+        )
+    obs = sdb.get_observability_summary(trend_limit=10)
+    bad_item = next(t for t in obs["recent_trend"] if t["analysis_id"] == "YMS-SESS-BAD-USAGE")
+    assert bad_item["total_tokens"] == 0
+    assert bad_item["prompt_tokens"] == 0
+    assert bad_item["completion_tokens"] == 0
+    assert bad_item["llm_calls"] == 0
+    assert bad_item["vlm_calls"] == 0

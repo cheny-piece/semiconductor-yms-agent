@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 
 from app.agent.bad_case_replay import run_bad_case_replay
 from app.agent.graph import stream_yms_analysis
-from app.agent.knowledge import YMS_KNOWLEDGE_DOCS, search_knowledge_and_cases
+from app.agent.knowledge import YMS_KNOWLEDGE_DOCS, compact_documents_for_llm, search_knowledge_and_cases
 from app.agent.verifier import render_8d_markdown
 from app.analytics.duckdb_store import YmsDuckDBStore
 from app.config import get_settings
@@ -503,18 +503,12 @@ def _compact_tool_result(result: dict[str, Any], row_limit: int = 8) -> dict[str
         if k in {"rows", "recent_records", "matches", "alarms", "top_sensors"} and isinstance(v, list):
             out[k] = v[:row_limit]
         elif k == "documents" and isinstance(v, list):
-            out[k] = [
-                {
-                    "evidence_id": d.get("evidence_id"),
-                    "defect_type": d.get("defect_type"),
-                    "title": d.get("title"),
-                    "mechanism": str(d.get("mechanism") or "")[:220],
-                    "wat_signature": d.get("wat_signature"),
-                    "recommended_actions": (d.get("recommended_actions") or [])[:2],
-                }
-                for d in v[:3]
-                if isinstance(d, dict)
-            ]
+            out[k] = compact_documents_for_llm(
+                v,
+                max_positive=3,
+                max_pitfalls=2,
+                max_mechanism_chars=220,
+            )
         else:
             out[k] = v
     return out
@@ -650,6 +644,14 @@ async def yms_followup(analysis_id: str, req: FollowupRequest) -> dict[str, Any]
             "fallback": True,
         }
 
+    max_llm_calls = int(getattr(cfg, "max_daily_llm_calls", 500) or 0)
+    if not await asyncio.to_thread(sdb.check_and_increment_usage, "llm", max_llm_calls):
+        return {
+            "analysis_id": analysis_id,
+            "answer": _build_offline_followup_answer(rec, "降级追问回复 · 日调用限额熔断"),
+            "fallback": True,
+        }
+
     context_json = _build_followup_context(rec)
     messages: list[dict[str, str]] = [
         {
@@ -677,6 +679,10 @@ async def yms_followup(analysis_id: str, req: FollowupRequest) -> dict[str, Any]
             )
             resp.raise_for_status()
             data = resp.json()
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        raw_tok = usage.get("total_tokens", 0)
+        if isinstance(raw_tok, (int, float)) and not isinstance(raw_tok, bool) and int(raw_tok) > 0:
+            await asyncio.to_thread(sdb.add_tokens, int(raw_tok))
         choices = data.get("choices") or []
         answer = str((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
         if not answer:

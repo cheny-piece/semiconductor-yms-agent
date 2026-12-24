@@ -41,6 +41,11 @@ def _extract_entity_tuple(obj: dict[str, Any]) -> tuple[str, str, str] | None:
     return None
 
 
+_NON_CURRENT_ENTITY_SOURCES: frozenset[str] = frozenset(
+    {"rejected_pitfall", "verified_case_memory", "yms_process_kb"}
+)
+
+
 def collect_valid_entities(
     commonality: dict[str, Any] | None = None,
     evidence_catalog: dict[str, dict[str, Any]] | None = None,
@@ -60,6 +65,9 @@ def collect_valid_entities(
                 entities.add(ent)
     for payload in (evidence_catalog or {}).values():
         if not isinstance(payload, dict):
+            continue
+        # Never treat rejected bad-case wrong attributions or historical KB/case entities as current-wafer grounded tools
+        if str(payload.get("source") or "") in _NON_CURRENT_ENTITY_SOURCES:
             continue
         ent = _extract_entity_tuple(payload)
         if ent:

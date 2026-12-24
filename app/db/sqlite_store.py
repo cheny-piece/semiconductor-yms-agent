@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+from contextlib import contextmanager
 import json
 import math
 import sqlite3
@@ -7,7 +9,7 @@ import threading
 import uuid
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from app.config import Settings, get_settings
 
@@ -33,6 +35,12 @@ def _safe_json_loads(
     return parsed
 
 
+def _safe_nonneg_int(val: Any) -> int:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val >= 0:
+        return int(val)
+    return 0
+
+
 class YmsSqliteStore:
     """SQLite WAL store for analysis persistence, HITL review, verified cases, and daily API circuit breakers."""
 
@@ -56,12 +64,20 @@ class YmsSqliteStore:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=10000;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         return conn
 
+    @contextmanager
+    def _session(self) -> Iterator[sqlite3.Connection]:
+        """Context manager that commits/rolls back and deterministically closes the SQLite connection."""
+        with contextlib.closing(self._connect()) as conn:
+            with conn:
+                yield conn
+
     def _init_schema(self) -> None:
-        with self._connect() as conn:
+        with self._session() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS analyses (
@@ -114,6 +130,15 @@ class YmsSqliteStore:
                     vlm_calls INTEGER NOT NULL DEFAULT 0,
                     total_tokens INTEGER NOT NULL DEFAULT 0
                 );
+
+                CREATE INDEX IF NOT EXISTS idx_analyses_status_created
+                    ON analyses(status, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_analyses_created
+                    ON analyses(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_verified_cases_analysis_status
+                    ON verified_cases(analysis_id, status, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_verified_cases_status_hits
+                    ON verified_cases(status, hit_count DESC, created_at DESC);
                 """
             )
             # Idempotent schema migration for existing SQLite databases
@@ -130,7 +155,7 @@ class YmsSqliteStore:
 
     def is_ready(self) -> bool:
         try:
-            with self._connect() as conn:
+            with self._session() as conn:
                 conn.execute("SELECT 1").fetchone()
             return True
         except Exception:
@@ -178,7 +203,7 @@ class YmsSqliteStore:
         if tokens <= 0:
             return
         today = date.today().isoformat()
-        with self._connect() as conn:
+        with self._session() as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO daily_usage (usage_date, llm_calls, vlm_calls, total_tokens) VALUES (?, 0, 0, 0)",
                 (today,),
@@ -202,7 +227,7 @@ class YmsSqliteStore:
         usage: dict[str, Any],
     ) -> None:
         now = _utc_now()
-        with self._connect() as conn:
+        with self._session() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO analyses (
@@ -228,7 +253,7 @@ class YmsSqliteStore:
             )
 
     def get_analysis(self, analysis_id: str) -> dict[str, Any] | None:
-        with self._connect() as conn:
+        with self._session() as conn:
             row = conn.execute(
                 "SELECT * FROM analyses WHERE analysis_id = ?", (analysis_id,)
             ).fetchone()
@@ -242,7 +267,7 @@ class YmsSqliteStore:
 
     def list_recent_analyses(self, limit: int = 20, status: str | None = None) -> list[dict[str, Any]]:
         allowed_statuses = {"pending_review", "confirmed", "rejected", "fast_pass"}
-        with self._connect() as conn:
+        with self._session() as conn:
             base_sql = """
                 SELECT a.analysis_id, a.wafer_id, a.lot_id, a.vision_route, a.final_pattern,
                        a.yield_pct, a.status, a.rejection_reason, a.reviewer_note,
@@ -287,7 +312,7 @@ class YmsSqliteStore:
             return results
 
     def get_audit_summary(self) -> dict[str, Any]:
-        with self._connect() as conn:
+        with self._session() as conn:
             status_rows = conn.execute(
                 "SELECT status, COUNT(*) AS cnt FROM analyses GROUP BY status"
             ).fetchall()
@@ -327,7 +352,7 @@ class YmsSqliteStore:
 
     def list_rejected_bad_cases(self, limit: int = 200) -> list[dict[str, Any]]:
         safe_limit = max(1, min(int(limit), 500))
-        with self._connect() as conn:
+        with self._session() as conn:
             rows = conn.execute(
                 """
                 SELECT analysis_id, wafer_id, lot_id, vision_route, final_pattern,
@@ -387,7 +412,7 @@ class YmsSqliteStore:
         now = _utc_now()
         case_id: str | None = None
         merged = False
-        with self._connect() as conn:
+        with self._session() as conn:
             conn.execute(
                 """
                 UPDATE analyses
@@ -470,7 +495,7 @@ class YmsSqliteStore:
         }
 
     def list_verified_cases(self, limit: int = 30, status: str = "active") -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with self._session() as conn:
             if status == "all":
                 rows = conn.execute(
                     "SELECT * FROM verified_cases ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END, created_at DESC LIMIT ?",
@@ -485,7 +510,7 @@ class YmsSqliteStore:
 
     def get_verified_case_counts(self) -> dict[str, int]:
         """Return active and revoked verified_cases counts via SQL COUNT aggregation."""
-        with self._connect() as conn:
+        with self._session() as conn:
             rows = conn.execute(
                 """
                 SELECT COALESCE(NULLIF(TRIM(status), ''), 'active') AS status_key,
@@ -502,7 +527,7 @@ class YmsSqliteStore:
 
     def revoke_verified_case(self, case_id: str, reason: str = "误操作或结论已过时") -> dict[str, Any]:
         now = _utc_now()
-        with self._connect() as conn:
+        with self._session() as conn:
             row = conn.execute("SELECT case_id FROM verified_cases WHERE case_id = ?", (case_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Case '{case_id}' not found.")
@@ -518,7 +543,7 @@ class YmsSqliteStore:
             return dict(updated)
 
     def restore_verified_case(self, case_id: str) -> dict[str, Any]:
-        with self._connect() as conn:
+        with self._session() as conn:
             row = conn.execute("SELECT case_id FROM verified_cases WHERE case_id = ?", (case_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Case '{case_id}' not found.")
@@ -542,7 +567,7 @@ class YmsSqliteStore:
         reason: str = "误操作或结论已过时",
     ) -> dict[str, Any]:
         now = _utc_now()
-        with self._connect() as conn:
+        with self._session() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO fdc_case_archive (
@@ -555,7 +580,7 @@ class YmsSqliteStore:
             return dict(row)
 
     def list_revoked_fdc_cases(self, limit: int = 50) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with self._session() as conn:
             rows = conn.execute(
                 "SELECT * FROM fdc_case_archive WHERE status = 'revoked' ORDER BY updated_at DESC LIMIT ?",
                 (limit,),
@@ -563,13 +588,13 @@ class YmsSqliteStore:
             return [dict(r) for r in rows]
 
     def get_archived_fdc_case(self, chunk_id: str) -> dict[str, Any] | None:
-        with self._connect() as conn:
+        with self._session() as conn:
             row = conn.execute("SELECT * FROM fdc_case_archive WHERE chunk_id = ?", (chunk_id,)).fetchone()
             return dict(row) if row is not None else None
 
     def mark_fdc_case_restored(self, chunk_id: str) -> None:
         now = _utc_now()
-        with self._connect() as conn:
+        with self._session() as conn:
             conn.execute(
                 "UPDATE fdc_case_archive SET status = 'active', revoked_reason = NULL, revoked_at = NULL, updated_at = ? WHERE chunk_id = ?",
                 (now, chunk_id),
@@ -589,7 +614,7 @@ class YmsSqliteStore:
         vlm_limit = max(0, int(max_daily_vlm_calls))
         today = date.today().isoformat()
 
-        with self._connect() as conn:
+        with self._session() as conn:
             today_row = conn.execute(
                 "SELECT llm_calls, vlm_calls, total_tokens FROM daily_usage WHERE usage_date = ?",
                 (today,),
@@ -658,7 +683,7 @@ class YmsSqliteStore:
                     deep_latencies.append(lat_val)
 
             raw_tok = usage_obj.get("total_tokens", 0)
-            tok_val = int(raw_tok) if isinstance(raw_tok, (int, float)) and not isinstance(raw_tok, bool) and math.isfinite(raw_tok) and raw_tok >= 0 else 0
+            tok_val = _safe_nonneg_int(raw_tok)
             tokens_list.append(tok_val)
 
             raw_cost = usage_obj.get("estimated_cost_cny", 0.0)
@@ -675,10 +700,10 @@ class YmsSqliteStore:
                         "status": str(r["status"] or "unknown"),
                         "latency_ms": lat_val if lat_val is not None else 0.0,
                         "total_tokens": tok_val,
-                        "prompt_tokens": int(usage_obj.get("prompt_tokens") or 0) if isinstance(usage_obj.get("prompt_tokens"), (int, float)) else 0,
-                        "completion_tokens": int(usage_obj.get("completion_tokens") or 0) if isinstance(usage_obj.get("completion_tokens"), (int, float)) else 0,
-                        "llm_calls": int(usage_obj.get("llm_calls") or 0) if isinstance(usage_obj.get("llm_calls"), (int, float)) else 0,
-                        "vlm_calls": int(usage_obj.get("vlm_calls") or 0) if isinstance(usage_obj.get("vlm_calls"), (int, float)) else 0,
+                        "prompt_tokens": _safe_nonneg_int(usage_obj.get("prompt_tokens")),
+                        "completion_tokens": _safe_nonneg_int(usage_obj.get("completion_tokens")),
+                        "llm_calls": _safe_nonneg_int(usage_obj.get("llm_calls")),
+                        "vlm_calls": _safe_nonneg_int(usage_obj.get("vlm_calls")),
                         "estimated_cost_cny": round(cost_val, 4),
                         "created_at": str(r["created_at"]),
                     }
