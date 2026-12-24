@@ -473,6 +473,23 @@ class YmsSqliteStore:
                 ).fetchall()
             return [dict(r) for r in rows]
 
+    def get_verified_case_counts(self) -> dict[str, int]:
+        """Return active and revoked verified_cases counts via SQL COUNT aggregation."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT COALESCE(NULLIF(TRIM(status), ''), 'active') AS status_key,
+                       COUNT(*) AS cnt
+                FROM verified_cases
+                GROUP BY COALESCE(NULLIF(TRIM(status), ''), 'active')
+                """
+            ).fetchall()
+        counts = {str(r["status_key"]): int(r["cnt"]) for r in rows}
+        return {
+            "active_count": counts.get("active", 0),
+            "revoked_count": counts.get("revoked", 0),
+        }
+
     def revoke_verified_case(self, case_id: str, reason: str = "误操作或结论已过时") -> dict[str, Any]:
         now = _utc_now()
         with self._connect() as conn:

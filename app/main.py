@@ -278,17 +278,20 @@ def export_8d_report(analysis_id: str) -> PlainTextResponse:
 
 
 @app.get("/api/yms/cases")
-def list_cases(status: str = "all") -> dict[str, Any]:
+async def list_cases(status: str = "all") -> dict[str, Any]:
     sdb = YmsSqliteStore.from_settings()
     allowed = status if status in {"active", "revoked", "all"} else "all"
-    cases = sdb.list_verified_cases(limit=50, status=allowed)
-    active_cnt = len(sdb.list_verified_cases(limit=200, status="active"))
-    revoked_cnt = len(sdb.list_verified_cases(limit=200, status="revoked"))
-    return {
-        "cases": cases,
-        "active_count": active_cnt,
-        "revoked_count": revoked_cnt,
-    }
+
+    def _query() -> dict[str, Any]:
+        cases = sdb.list_verified_cases(limit=50, status=allowed)
+        counts = sdb.get_verified_case_counts()
+        return {
+            "cases": cases,
+            "active_count": counts["active_count"],
+            "revoked_count": counts["revoked_count"],
+        }
+
+    return await asyncio.to_thread(_query)
 
 
 @app.post("/api/yms/cases/{case_id}/revoke")

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import math
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -16,8 +18,21 @@ from app.config import Settings, get_settings
 class YmsDuckDBStore:
     """Read-only analytical interface over the YMS DuckDB database."""
 
+    _FEATURE_CACHE_LOCK = threading.Lock()
+    _FEATURE_MATRIX_CACHE: OrderedDict[
+        tuple[str, int, int, int, int],
+        dict[int, tuple[np.ndarray, list[dict[str, Any]]]],
+    ] = OrderedDict()
+    _MAX_FEATURE_CACHE_ENTRIES = 8
+
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
+
+    @classmethod
+    def clear_feature_cache(cls) -> None:
+        """Clear the in-process wafer feature matrix cache."""
+        with cls._FEATURE_CACHE_LOCK:
+            cls._FEATURE_MATRIX_CACHE.clear()
 
     @classmethod
     def from_settings(cls, settings: Settings | None = None) -> YmsDuckDBStore:
@@ -145,13 +160,88 @@ class YmsDuckDBStore:
             cols = [d[0] for d in cur.description]
             return [dict(zip(cols, r)) for r in cur.fetchall()]
 
+    def _db_file_signature(self) -> tuple[str, int, int, int, int]:
+        if not self.db_path.exists():
+            raise FileNotFoundError(
+                f"DuckDB database not found at {self.db_path}. Run `python -m scripts.seed_yms_db` first."
+            )
+        st = self.db_path.stat()
+        wal_path = self.db_path.with_name(self.db_path.name + ".wal")
+        if wal_path.exists():
+            wst = wal_path.stat()
+            wal_sig = (int(wst.st_mtime_ns), int(wst.st_size))
+        else:
+            wal_sig = (0, 0)
+        return (str(self.db_path.resolve()), int(st.st_mtime_ns), int(st.st_size), wal_sig[0], wal_sig[1])
+
+    def _get_feature_matrix_by_dim(self) -> dict[int, tuple[np.ndarray, list[dict[str, Any]]]]:
+        sig = self._db_file_signature()
+        with self._FEATURE_CACHE_LOCK:
+            cached = self._FEATURE_MATRIX_CACHE.get(sig)
+            if cached is not None:
+                self._FEATURE_MATRIX_CACHE.move_to_end(sig)
+                return cached
+
+        sql = """
+        SELECT wafer_id, lot_id, yield_pct, true_pattern, is_abnormal, feature_vec_json
+        FROM wafers
+        """
+        with self._connect() as conn:
+            rows = conn.execute(sql).fetchall()
+
+        buckets: dict[int, tuple[list[np.ndarray], list[dict[str, Any]]]] = {}
+        for wid, lid, yld, pat, abn, vec_json in rows:
+            try:
+                v = np.asarray(json.loads(vec_json), dtype=np.float32)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if v.ndim != 1 or v.size == 0 or not np.all(np.isfinite(v)):
+                continue
+            v_norm = float(np.linalg.norm(v))
+            if not math.isfinite(v_norm) or v_norm < 1e-8:
+                continue
+            v_unit = (v / np.float32(v_norm)).astype(np.float32, copy=False)
+            dim = int(v_unit.shape[0])
+            vecs_list, metas_list = buckets.setdefault(dim, ([], []))
+            vecs_list.append(v_unit)
+            metas_list.append(
+                {
+                    "wafer_id": wid,
+                    "lot_id": lid,
+                    "yield_pct": round(float(yld), 2),
+                    "pattern": pat,
+                    "is_abnormal": bool(abn),
+                }
+            )
+
+        compiled: dict[int, tuple[np.ndarray, list[dict[str, Any]]]] = {
+            dim: (np.vstack(vecs).astype(np.float32, copy=False), metas)
+            for dim, (vecs, metas) in buckets.items()
+        }
+
+        with self._FEATURE_CACHE_LOCK:
+            existing = self._FEATURE_MATRIX_CACHE.get(sig)
+            if existing is not None:
+                self._FEATURE_MATRIX_CACHE.move_to_end(sig)
+                return existing
+            self._FEATURE_MATRIX_CACHE[sig] = compiled
+            while len(self._FEATURE_MATRIX_CACHE) > self._MAX_FEATURE_CACHE_ENTRIES:
+                self._FEATURE_MATRIX_CACHE.popitem(last=False)
+        return compiled
+
     def find_similar_wafers(
         self,
         feature_vec: list[float],
         exclude_wafer_id: str | None = None,
         top_k: int = 5,
     ) -> list[dict[str, Any]]:
-        if feature_vec is None or int(top_k) <= 0:
+        if feature_vec is None:
+            return []
+        try:
+            safe_top_k = int(top_k)
+        except (TypeError, ValueError, OverflowError):
+            return []
+        if safe_top_k <= 0:
             return []
         try:
             query = np.asarray(feature_vec, dtype=np.float32)
@@ -162,45 +252,24 @@ class YmsDuckDBStore:
         q_norm = float(np.linalg.norm(query))
         if not math.isfinite(q_norm) or q_norm < 1e-8:
             return []
+        q_unit = (query / np.float32(q_norm)).astype(np.float32, copy=False)
 
-        sql = """
-        SELECT wafer_id, lot_id, yield_pct, true_pattern, is_abnormal, feature_vec_json
-        FROM wafers
-        """
-        with self._connect() as conn:
-            rows = conn.execute(sql).fetchall()
+        by_dim = self._get_feature_matrix_by_dim()
+        bucket = by_dim.get(int(query.shape[0]))
+        if not bucket:
+            return []
+        mat, metas = bucket
+        sims = mat @ q_unit
 
         scored: list[tuple[float, dict[str, Any]]] = []
-        for wid, lid, yld, pat, abn, vec_json in rows:
-            if exclude_wafer_id and wid == exclude_wafer_id:
+        for sim_raw, meta in zip(sims.tolist(), metas):
+            if exclude_wafer_id and meta["wafer_id"] == exclude_wafer_id:
                 continue
-            try:
-                v = np.asarray(json.loads(vec_json), dtype=np.float32)
-            except (TypeError, ValueError, json.JSONDecodeError):
+            if not math.isfinite(sim_raw):
                 continue
-            if v.shape != query.shape or not np.all(np.isfinite(v)):
-                continue
-            v_norm = float(np.linalg.norm(v))
-            if not math.isfinite(v_norm) or v_norm < 1e-8:
-                continue
-            sim = float(np.dot(query, v) / (q_norm * v_norm))
-            if not math.isfinite(sim):
-                continue
-            scored.append(
-                (
-                    sim,
-                    {
-                        "wafer_id": wid,
-                        "lot_id": lid,
-                        "yield_pct": round(float(yld), 2),
-                        "pattern": pat,
-                        "is_abnormal": bool(abn),
-                        "similarity": round(sim, 4),
-                    },
-                )
-            )
+            scored.append((sim_raw, {**meta, "similarity": round(sim_raw, 4)}))
         scored.sort(key=lambda x: x[0], reverse=True)
-        return [item for _, item in scored[: max(1, min(int(top_k), 50))]]
+        return [item for _, item in scored[: max(1, min(safe_top_k, 50))]]
 
     def get_tool_history(self, step_id: str, tool_id: str) -> list[dict[str, Any]]:
         if not isinstance(step_id, str) or not isinstance(tool_id, str):
