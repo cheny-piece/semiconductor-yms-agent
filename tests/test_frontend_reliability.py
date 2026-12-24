@@ -543,3 +543,120 @@ def test_custom_upload_replay_and_case_count_and_fdc_error_contracts() -> None:
     assert "作废请求异常：" in fdc_view
     assert "恢复请求异常：" in fdc_view
     assert "CSV 文件大小超过 2MB 限制" in fdc_view
+
+
+def _run_extract_wafer_map_from_trace(trace, report=None) -> list[list[int]] | None:
+    node = _find_node()
+    if not node:
+        pytest.skip("Node.js runtime not found")
+    util_url = (FRONTEND_SRC / "utils" / "traceReplay.js").resolve().as_uri()
+    script = (
+        f"import {{ extractWaferMapFromTrace }} from '{util_url}';"
+        "const trace = JSON.parse(process.argv[1]);"
+        "const report = JSON.parse(process.argv[2]);"
+        "console.log(JSON.stringify(extractWaferMapFromTrace(trace, report)));"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script, json.dumps(trace), json.dumps(report)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def test_custom_upload_wafer_snapshot_write_readback_and_replay_contracts(tmp_path, monkeypatch) -> None:
+    from dataclasses import replace
+    from app.analytics.duckdb_store import YmsDuckDBStore
+    from app.config import get_settings
+
+    # 1. Boundary & negative checks for decodeWaferMapSnapshot / extractWaferMapFromTrace
+    assert _run_extract_wafer_map_from_trace(None, None) is None
+    assert _run_extract_wafer_map_from_trace([{"node": "ingest_and_classify", "data": {}}], None) is None
+    # Malformed / ragged / invalid char / unknown encoding must return null cleanly
+    for bad_snap in (
+        "not-an-object",
+        {"encoding": "unknown", "data": ["01"]},
+        {"encoding": "rows_str", "data": []},
+        {"encoding": "rows_str", "data": ["01", "012"]},
+        {"encoding": "rows_str", "data": ["09", "10"]},
+        [[0, 1], [1]],
+    ):
+        assert _run_extract_wafer_map_from_trace(
+            [{"node": "ingest_and_classify", "data": {"wafer_map_snapshot": bad_snap}}]
+        ) is None
+
+    # 2D array fallback in report.wafer_map_snapshot is also supported
+    assert _run_extract_wafer_map_from_trace([], {"wafer_map_snapshot": [[0, 1], [2, 1]]}) == [[0, 1], [2, 1]]
+
+    # 2. Write -> Read-Back via POST /api/yms/analyses/stream (fast_pass normal CSV) & GET /api/yms/analyses/{id}
+    db_path = tmp_path / "custom_snapshot.db"
+    sdb = YmsSqliteStore(db_path)
+    cfg = replace(
+        get_settings(),
+        sqlite_path=db_path,
+        deepseek_api_key="",
+        vlm_api_key="",
+        vision_vlm_enabled=False,
+    )
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+    monkeypatch.setattr(
+        main_mod.YmsDuckDBStore,
+        "from_settings",
+        lambda _cfg=None: YmsDuckDBStore(PROJECT_ROOT / "data" / "yms_analytics.duckdb"),
+    )
+
+    # All-pass 6x6 CSV triggers 0-Token fast_pass yet MUST still persist wafer_map_snapshot
+    csv_lines = ["1,1,1,1,1,1"] * 6
+    csv_text = "\n".join(csv_lines) + "\n"
+    expected_map = parse_wafer_csv(csv_text).tolist()
+
+    client = TestClient(app)
+    with client.stream(
+        "POST",
+        "/api/yms/analyses/stream",
+        json={"csv_text": csv_text, "wafer_id": "CSV-SNAP-W01", "lot_id": "CUSTOM_UPLOAD"},
+    ) as stream_resp:
+        assert stream_resp.status_code == 200
+        body_text = "".join(stream_resp.iter_text())
+
+    done_aid = None
+    for block in body_text.split("\n\n"):
+        if "event: done" in block:
+            for line in block.splitlines():
+                if line.startswith("data:"):
+                    done_aid = json.loads(line[5:].strip())["analysis_id"]
+    assert done_aid is not None
+
+    rec_resp = client.get(f"/api/yms/analyses/{done_aid}")
+    assert rec_resp.status_code == 200
+    rec = rec_resp.json()
+    assert rec["lot_id"] == "CUSTOM_UPLOAD"
+
+    # Rehydrate via frontend traceReplay.js in Node and assert exact wafer_map match
+    decoded = _run_extract_wafer_map_from_trace(rec["trace"], rec["report"])
+    assert decoded == expected_map
+
+    # 3. Non-CSV DuckDB wafer must NOT bloat trace with wafer_map_snapshot
+    with client.stream(
+        "POST",
+        "/api/yms/analyses/stream",
+        json={"wafer_id": "LOT-202612-06-W01"},
+    ) as ddb_resp:
+        assert ddb_resp.status_code == 200
+        ddb_text = "".join(ddb_resp.iter_text())
+    ddb_aid = None
+    for block in ddb_text.split("\n\n"):
+        if "event: done" in block:
+            for line in block.splitlines():
+                if line.startswith("data:"):
+                    ddb_aid = json.loads(line[5:].strip())["analysis_id"]
+    assert ddb_aid is not None
+    ddb_rec = client.get(f"/api/yms/analyses/{ddb_aid}").json()
+    assert _run_extract_wafer_map_from_trace(ddb_rec["trace"], ddb_rec["report"]) is None
+
+    # 4. Frontend contract: App.jsx invokes extractWaferMapFromTrace in handleOpenAnalysisInWorkbench
+    app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
+    assert "extractWaferMapFromTrace(rec.trace, rec.report)" in app_jsx

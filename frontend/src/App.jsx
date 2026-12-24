@@ -34,7 +34,7 @@ import FdcWorkbenchView from "./components/FdcWorkbenchView.jsx";
 import YmsCaseKnowledgeView from "./components/YmsCaseKnowledgeView.jsx";
 import { parseWaferCsvLocal } from "./utils/waferCsv.js";
 import { InlineBoldText } from "./utils/formatText.jsx";
-import { extractReplayFromTrace } from "./utils/traceReplay.js";
+import { extractReplayFromTrace, extractWaferMapFromTrace } from "./utils/traceReplay.js";
 
 const ROUTE_BADGE = {
   onnx_fast_pass: {
@@ -570,13 +570,15 @@ export default function App() {
         setSelectedLot(rec.lot_id);
         if (rec.wafer_id) setSelectedWaferId(rec.wafer_id);
       } else {
-        setWaferDetail({
+        const replayedWaferMap = extractWaferMapFromTrace(rec.trace, rec.report);
+        const baseDetail = {
           wafer_id: rec.wafer_id || "CUSTOM-WAFER",
           lot_id: rec.lot_id || "CUSTOM_UPLOAD",
           product_code: "CSV 上传（历史回看）",
           yield_pct: rec.yield_pct,
           wafer_map: null,
-        });
+        };
+        setWaferDetail(replayedWaferMap ? { ...baseDetail, wafer_map: replayedWaferMap } : baseDetail);
       }
       const replayed = extractReplayFromTrace(rec.trace);
       if (replayed.classifyData) setClassifyData(replayed.classifyData);

@@ -170,6 +170,7 @@ async def analyze_wafer_stream(req: AnalyzeRequest) -> StreamingResponse:
     ddb = YmsDuckDBStore.from_settings(cfg)
     sdb = YmsSqliteStore.from_settings(cfg)
 
+    is_custom_upload = bool(req.csv_text)
     if req.csv_text:
         if len(req.csv_text.encode("utf-8")) > 2 * 1024 * 1024:
             raise HTTPException(status_code=400, detail="CSV file exceeds 2MB limit.")
@@ -196,6 +197,7 @@ async def analyze_wafer_stream(req: AnalyzeRequest) -> StreamingResponse:
                 wafer_id=wafer_id,
                 lot_id=lot_id,
                 force_deep=req.force_deep,
+                include_wafer_snapshot=is_custom_upload,
                 settings=cfg,
                 duckdb_store=ddb,
                 sqlite_store=sdb,

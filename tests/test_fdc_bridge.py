@@ -587,3 +587,176 @@ def test_asyncified_routes_concurrent_execution_and_404_boundaries(tmp_path, mon
             assert r_404_ana.status_code == 404
 
     asyncio.run(_run_db_routes())
+
+
+def test_render_8d_markdown_embeds_fdc_sensors_pca_and_boundaries(tmp_path, monkeypatch) -> None:
+    from app.agent.verifier import render_8d_markdown
+
+    # 1. Boundary & negative paths: empty trace, blocked/unreachable FDC, non-numeric PCA values
+    base_analysis = {
+        "analysis_id": "YMS-8D-EMPTY",
+        "wafer_id": "LOT-202612-01-W01",
+        "lot_id": "LOT-202612-01",
+        "final_pattern": "Edge-Ring",
+        "yield_pct": 80.5,
+        "vision_route": "onnx_only",
+        "status": "pending_review",
+        "created_at": "2026-12-24T12:00:00+00:00",
+        "report": {
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "测试报告",
+            "cited_evidence_ids": ["ONNX-01", "STAT-01"],
+            "eight_d_draft": {
+                "d2_problem": "边缘环良率偏低",
+                "d3_containment": ["隔离腔室"],
+                "d4_root_cause": "待排查",
+                "d5_corrective_actions": ["点检"],
+                "d6_verification": ["复测"],
+            },
+        },
+        "trace": [],
+    }
+    md_empty = render_8d_markdown(base_analysis)
+    assert "跨系统 FDC 设备证据摘要" not in md_empty
+
+    # Unreachable & non-etch blocked calls must not fabricate sensor tables or crash
+    md_degraded = render_8d_markdown(
+        {
+            **base_analysis,
+            "trace": [
+                {
+                    "node": "tool_call",
+                    "data": {
+                        "tool": "query_fdc_equipment_health",
+                        "result": {"ok": False, "connected": False, "status": "not_connected"},
+                    },
+                },
+                {
+                    "node": "tool_call",
+                    "data": {
+                        "tool": "query_fdc_equipment_health",
+                        "result": {
+                            "ok": True,
+                            "connected": False,
+                            "status": "fdc_unreachable",
+                            "step_id": "ETCH_MAIN",
+                            "tool_id": "ETCH-03",
+                            "chamber_id": "CH-B",
+                        },
+                    },
+                },
+            ],
+        }
+    )
+    assert "跨系统 FDC 设备证据摘要" in md_degraded
+    assert "不可达或超时" in md_degraded
+    assert "| 上游根因 |" not in md_degraded
+
+    # 2. Happy path + Write -> Read-Back via /api/yms/analyses/{id}/report.md
+    sdb = YmsSqliteStore(tmp_path / "fdc_8d_export.db")
+    trace_with_fdc = [
+        {
+            "node": "tool_call",
+            "data": {
+                "step": 1,
+                "tool": "query_fdc_equipment_health",
+                "arguments": {"step_id": "ETCH_MAIN", "tool_id": "ETCH-02", "chamber_id": "CH-B"},
+                "result": {
+                    "ok": True,
+                    "connected": True,
+                    "status": "anomaly_detected",
+                    "evidence_id": "FDC-01",
+                    "step_id": "ETCH_MAIN",
+                    "tool_id": "ETCH-02",
+                    "chamber_id": "CH-B",
+                    "machine_model": "LAM 9600",
+                    "experiment": "l31",
+                    "fdc_wafer_id": "l3120",
+                    "health_index": 34.5,
+                    "top_variable": "Vat|Valve",
+                    "primary_subsystem": "vacuum_pressure",
+                    "pca": {
+                        "t2": 48.25,
+                        "spe": 12.10,
+                        "t2_threshold": 21.5,
+                        "spe_threshold": 6.4,
+                        "is_mv_anomaly": True,
+                    },
+                    "causal_summary": {
+                        "likely_upstream_roots": ["vacuum_pressure"],
+                        "likely_downstream_symptoms": ["rf_match"],
+                    },
+                    "root_cause_sensors": [
+                        {
+                            "variable": "Vat|Valve",
+                            "subsystem": "vacuum_pressure",
+                            "step": 4,
+                            "max_z": 8.4,
+                            "shape": "step_shift",
+                            "shape_label": "阶跃漂移",
+                            "role": "root",
+                        }
+                    ],
+                    "downstream_sensors": [
+                        {
+                            "variable": "RF Tuner",
+                            "subsystem": "rf_match",
+                            "step": 5,
+                            "max_z": "bad-z",
+                            "shape": "spike",
+                            "role": "symptom",
+                        }
+                    ],
+                    "related_cases": [{"chunk_id": "case-l31", "title": "Vat Valve 漂移案例"}],
+                },
+            },
+        },
+        {
+            "node": "tool_call",
+            "data": {
+                "step": 2,
+                "tool": "query_fdc_equipment_health",
+                "result": {
+                    "ok": True,
+                    "connected": True,
+                    "status": "no_active_alarms",
+                    "evidence_id": "FDC-02",
+                    "step_id": "ETCH_MAIN",
+                    "tool_id": "ETCH-03",
+                    "chamber_id": "CH-A",
+                    "experiment": "l29",
+                },
+            },
+        },
+    ]
+    sdb.save_analysis(
+        analysis_id="YMS-8D-FDC-01",
+        wafer_id="LOT-202612-03-W01",
+        lot_id="LOT-202612-03",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=76.2,
+        status="confirmed",
+        report={
+            **base_analysis["report"],
+            "cited_evidence_ids": ["ONNX-01", "STAT-01", "FDC-01"],
+        },
+        trace=trace_with_fdc,
+        usage={"llm_calls": 1},
+    )
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    client = TestClient(app)
+    resp = client.get("/api/yms/analyses/YMS-8D-FDC-01/report.md")
+    assert resp.status_code == 200
+    md = resp.text
+    assert "## 跨系统 FDC 设备证据摘要（YMS ↔ FDC）" in md
+    assert "### FDC-01 · ETCH_MAIN / ETCH-02 / CH-B（LAM 9600）" in md
+    assert "`l3120`" in md and "`l31`" in md and "`34.5`" in md
+    assert "T² = `48.25` (阈值 21.50)" in md
+    assert "SPE = `12.10` (阈值 6.40)" in md
+    assert "多变量异常判定: `是`" in md
+    assert "上游根因 `vacuum_pressure` -> 下游症状 `rf_match`" in md
+    assert "| 上游根因 | Vat\\|Valve | vacuum_pressure | 4 | 8.40 | 阶跃漂移 |" in md
+    assert "| 下游症状 | RF Tuner | rf_match | 5 | -- | spike |" in md
+    assert "Vat Valve 漂移案例" in md
+    assert "FDC-02 (ETCH_MAIN / ETCH-03 / CH-A)" in md

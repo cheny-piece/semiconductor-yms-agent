@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import time
 import uuid
@@ -167,11 +168,38 @@ async def _call_deepseek_chat(
         return resp.json()
 
 
+def encode_wafer_map_snapshot(wafer_map: np.ndarray, max_dim: int = 128) -> dict[str, Any] | None:
+    """Encode a 2D wafer map into a compact, lossless (up to max_dim) snapshot for trace replay."""
+    try:
+        arr = np.asarray(wafer_map)
+    except Exception:
+        return None
+    if arr.ndim != 2 or arr.shape[0] <= 0 or arr.shape[1] <= 0:
+        return None
+    rows, cols = int(arr.shape[0]), int(arr.shape[1])
+    if rows > max_dim or cols > max_dim:
+        step_r = math.ceil(rows / max_dim)
+        step_c = math.ceil(cols / max_dim)
+        arr = arr[::step_r, ::step_c]
+        rows, cols = int(arr.shape[0]), int(arr.shape[1])
+    data = [
+        "".join("1" if int(v) == 1 else ("2" if int(v) == 2 else "0") for v in row)
+        for row in arr
+    ]
+    return {
+        "encoding": "rows_str",
+        "rows": rows,
+        "cols": cols,
+        "data": data,
+    }
+
+
 async def stream_yms_analysis(
     wafer_map: np.ndarray,
     wafer_id: str,
     lot_id: str,
     force_deep: bool = False,
+    include_wafer_snapshot: bool = False,
     settings: Settings | None = None,
     duckdb_store: YmsDuckDBStore | None = None,
     sqlite_store: YmsSqliteStore | None = None,
@@ -209,7 +237,12 @@ async def stream_yms_analysis(
         "inference_ms": pred.inference_ms,
         "feature_summary": pred.feature_summary,
     }
-    trace.append({"node": "ingest_and_classify", "data": onnx_payload})
+    trace_onnx_payload = dict(onnx_payload)
+    if include_wafer_snapshot or lot_id == "CUSTOM_UPLOAD":
+        snapshot = encode_wafer_map_snapshot(wafer_map)
+        if snapshot is not None:
+            trace_onnx_payload["wafer_map_snapshot"] = snapshot
+    trace.append({"node": "ingest_and_classify", "data": trace_onnx_payload})
     yield {"event": "classify", "data": onnx_payload}
 
     # --- 0-Token Fast Path for clearly normal wafers ---

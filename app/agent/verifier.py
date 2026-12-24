@@ -219,6 +219,144 @@ def build_deterministic_fallback_report(
     }
 
 
+def _sanitize_md_cell(val: Any, default: str = "-") -> str:
+    """Escape pipe/newline characters so dynamic fields never break Markdown tables."""
+    if val is None:
+        return default
+    text = str(val).replace("\r", " ").replace("\n", " ").replace("|", "\\|").strip()
+    return text or default
+
+
+def _format_metric(val: Any, precision: int = 2, default: str = "--") -> str:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    if num != num:  # NaN check
+        return default
+    return f"{num:.{precision}f}"
+
+
+def _extract_fdc_trace_entries(trace: Any) -> list[dict[str, Any]]:
+    """Extract query_fdc_equipment_health tool results from persisted analysis trace."""
+    if not isinstance(trace, list):
+        return []
+    entries: list[dict[str, Any]] = []
+    for item in trace:
+        if not isinstance(item, dict) or item.get("node") != "tool_call":
+            continue
+        data = item.get("data")
+        if not isinstance(data, dict) or data.get("tool") != "query_fdc_equipment_health":
+            continue
+        res = data.get("result")
+        if isinstance(res, dict):
+            entries.append(res)
+    return entries
+
+
+def _render_fdc_evidence_section(trace: Any) -> list[str]:
+    """Render cross-system FDC-01 root sensors & PCA T2/SPE evidence summary for 8D Markdown."""
+    entries = _extract_fdc_trace_entries(trace)
+    if not entries:
+        return []
+
+    rendered_blocks: list[list[str]] = []
+    for idx, res in enumerate(entries, start=1):
+        status = str(res.get("status") or "").strip()
+        connected = bool(res.get("connected"))
+        step_id = _sanitize_md_cell(res.get("step_id"))
+        tool_id = _sanitize_md_cell(res.get("tool_id"))
+        chamber_id = _sanitize_md_cell(res.get("chamber_id"))
+        eid = _sanitize_md_cell(res.get("evidence_id") or f"FDC-{idx:02d}")
+
+        if connected and status == "anomaly_detected":
+            machine_model = str(res.get("machine_model") or "").strip()
+            model_suffix = f"（{machine_model}）" if machine_model else ""
+            block: list[str] = [
+                f"### {eid} · {step_id} / {tool_id} / {chamber_id}{model_suffix}",
+                (
+                    f"- **关联 FDC 晶圆 / 实验**: `{_sanitize_md_cell(res.get('fdc_wafer_id'))}` · "
+                    f"实验 `{_sanitize_md_cell(res.get('experiment'))}` · "
+                    f"健康度 `{_format_metric(res.get('health_index'), 1)}` · "
+                    f"主导异常变量 `{_sanitize_md_cell(res.get('top_variable'))}`"
+                    f"（子系统 `{_sanitize_md_cell(res.get('primary_subsystem'))}`）"
+                ),
+            ]
+
+            pca = res.get("pca") if isinstance(res.get("pca"), dict) else {}
+            t2_str = _format_metric(pca.get("t2"), 2)
+            spe_str = _format_metric(pca.get("spe"), 2)
+            if t2_str != "--" or spe_str != "--":
+                t2_thr = _format_metric(pca.get("t2_threshold"), 2, "")
+                spe_thr = _format_metric(pca.get("spe_threshold"), 2, "")
+                t2_part = f"T² = `{t2_str}`" + (f" (阈值 {t2_thr})" if t2_thr else "")
+                spe_part = f"SPE = `{spe_str}`" + (f" (阈值 {spe_thr})" if spe_thr else "")
+                mv_raw = pca.get("is_mv_anomaly")
+                mv_str = "是" if mv_raw is True else ("否" if mv_raw is False else "--")
+                block.append(f"- **多变量 PCA 监控**: {t2_part} · {spe_part} · 多变量异常判定: `{mv_str}`")
+
+            causal = res.get("causal_summary") if isinstance(res.get("causal_summary"), dict) else {}
+            roots = [str(x).strip() for x in (causal.get("likely_upstream_roots") or []) if str(x).strip()]
+            symptoms = [str(x).strip() for x in (causal.get("likely_downstream_symptoms") or []) if str(x).strip()]
+            if roots or symptoms:
+                root_txt = ", ".join(roots) if roots else "-"
+                sym_txt = ", ".join(symptoms) if symptoms else "-"
+                block.append(f"- **跨子系统因果链路**: 上游根因 `{_sanitize_md_cell(root_txt)}` -> 下游症状 `{_sanitize_md_cell(sym_txt)}`")
+
+            root_sensors = [s for s in (res.get("root_cause_sensors") or []) if isinstance(s, dict)]
+            down_sensors = [s for s in (res.get("downstream_sensors") or []) if isinstance(s, dict)]
+            if root_sensors or down_sensors:
+                block.extend(
+                    [
+                        "",
+                        "| 角色 | 传感器变量 | 子系统 | Step | 最大 \\|Z\\| | 异常形态 |",
+                        "|---|---|---|---:|---:|---|",
+                    ]
+                )
+                for role_label, sensor_list in (("上游根因", root_sensors[:4]), ("下游症状", down_sensors[:2])):
+                    for s in sensor_list:
+                        shape = s.get("shape_label") or s.get("shape") or "-"
+                        block.append(
+                            f"| {role_label} | {_sanitize_md_cell(s.get('variable'))} | "
+                            f"{_sanitize_md_cell(s.get('subsystem'))} | {_sanitize_md_cell(s.get('step'))} | "
+                            f"{_format_metric(s.get('max_z'), 2)} | {_sanitize_md_cell(shape)} |"
+                        )
+
+            related_cases = [
+                _sanitize_md_cell(c.get("title") or c.get("chunk_id"), "")
+                for c in (res.get("related_cases") or [])[:3]
+                if isinstance(c, dict)
+            ]
+            related_cases = [c for c in related_cases if c]
+            if related_cases:
+                block.append(f"- **关联 FDC 历史案例**: {'；'.join(related_cases)}")
+
+            rendered_blocks.append(block)
+        elif connected and status == "no_active_alarms":
+            rendered_blocks.append(
+                [
+                    f"- **{eid} ({step_id} / {tool_id} / {chamber_id})**: "
+                    f"实验 `{_sanitize_md_cell(res.get('experiment'))}` 实时探针在线，当前腔室无活跃传感器异常告警。"
+                ]
+            )
+        elif status == "fdc_unreachable":
+            rendered_blocks.append(
+                [
+                    f"- **FDC 探针 ({step_id} / {tool_id} / {chamber_id})**: "
+                    f"远端 FDC 服务不可达或超时，已自动降级不影响 YMS 归因。"
+                ]
+            )
+
+    if not rendered_blocks:
+        return []
+    lines = ["", "## 跨系统 FDC 设备证据摘要（YMS ↔ FDC）"]
+    for block in rendered_blocks:
+        lines.extend(block)
+    return lines
+
+
 def render_8d_markdown(analysis: dict[str, Any]) -> str:
     """Render a persisted analysis record into a clean Markdown 8D Yield Analysis Report."""
     rep = analysis.get("report") if isinstance(analysis.get("report"), dict) else {}
@@ -260,8 +398,12 @@ def render_8d_markdown(analysis: dict[str, Any]) -> str:
             except (TypeError, ValueError):
                 conf_str = "--"
             lines.append(
-                f"| {h.get('step_id', '-')} | {h.get('tool_id', '-')} | {h.get('chamber_id', '-')} | {conf_str} | `{eids}` | {h.get('rationale', '')} |"
+                f"| {_sanitize_md_cell(h.get('step_id'))} | {_sanitize_md_cell(h.get('tool_id'))} | "
+                f"{_sanitize_md_cell(h.get('chamber_id'))} | {conf_str} | `{eids}` | "
+                f"{_sanitize_md_cell(h.get('rationale'), '')} |"
             )
+
+    lines.extend(_render_fdc_evidence_section(analysis.get("trace")))
 
     lines.extend(["", "## D5 / 永久纠正措施（Corrective Actions）"])
     for item in d8.get("d5_corrective_actions") or []:
