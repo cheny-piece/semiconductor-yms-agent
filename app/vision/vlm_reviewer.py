@@ -229,18 +229,50 @@ def _text_feature_fallback(onnx_pred: VisionPrediction, reason: str) -> dict[str
                 rings[idx] = val if math.isfinite(val) else 0.0
             except (TypeError, ValueError):
                 rings[idx] = 0.0
+    raw_comp_score = s.get("composite_score", 0.0)
+    comp_score = (
+        float(raw_comp_score)
+        if isinstance(raw_comp_score, (int, float))
+        and not isinstance(raw_comp_score, bool)
+        and math.isfinite(raw_comp_score)
+        else 0.0
+    )
+    raw_edge_cov = s.get("edge_coverage_ratio", 0.0)
+    edge_cov = (
+        float(raw_edge_cov)
+        if isinstance(raw_edge_cov, (int, float))
+        and not isinstance(raw_edge_cov, bool)
+        and math.isfinite(raw_edge_cov)
+        else 0.0
+    )
+    raw_scratch = s.get("scratch_line_peak", 0.0)
+    scratch_peak = (
+        float(raw_scratch)
+        if isinstance(raw_scratch, (int, float))
+        and not isinstance(raw_scratch, bool)
+        and math.isfinite(raw_scratch)
+        else 0.0
+    )
+    final_label = _normalize_defect_label(onnx_pred.top1_label) or str(onnx_pred.top1_label or "none")
+    is_composite = bool(comp_score >= 0.5 and final_label != "none")
+    secondary_label: str | None = None
+    if is_composite:
+        cand_secondary = _normalize_defect_label(onnx_pred.top2_label)
+        if cand_secondary not in {None, "none", final_label}:
+            secondary_label = cand_secondary
+
     obs = (
         f"空间统计复核（降级:{reason}）：中心环失效{rings[0]*100:.1f}%、中环{rings[2]*100:.1f}%、"
-        f"边缘环{rings[4]*100:.1f}%，边缘覆盖率{s.get('edge_coverage_ratio', 0)*100:.1f}%，"
-        f"划痕峰值{s.get('scratch_line_peak', 0):.2f}。"
+        f"边缘环{rings[4]*100:.1f}%，边缘覆盖率{edge_cov*100:.1f}%，"
+        f"划痕峰值{scratch_peak:.2f}。"
     )
     return {
         "evidence_id": "VLM-01",
         "route": "text_fallback",
         "model": "deterministic_spatial_fallback",
-        "final_label": onnx_pred.top1_label,
-        "is_composite": bool(s.get("composite_score", 0) >= 0.5),
-        "secondary_label": onnx_pred.top2_label if s.get("composite_score", 0) >= 0.5 else None,
+        "final_label": final_label,
+        "is_composite": is_composite,
+        "secondary_label": secondary_label,
         "visual_observation": obs,
         "confidence": onnx_pred.top1_prob,
         "latency_ms": 0.5,

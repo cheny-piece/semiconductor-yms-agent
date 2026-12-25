@@ -449,8 +449,12 @@ export default function YmsCaseKnowledgeView({
             pendingScrollCaseRef.current = d.case_id;
           }
         } else {
+          const revokedHint =
+            Array.isArray(d.revoked_case_ids) && d.revoked_case_ids.length > 0
+              ? `，并已同步作废关联生效案例 ${d.revoked_case_ids.join(" / ")} 防止记忆污染`
+              : "";
           setAuditActionMsg({
-            text: `已驳回 ${analysisId}（原因：${rejectReason}），已计入 Bad Case 标注集可供导出优化。`,
+            text: `已驳回 ${analysisId}（原因：${rejectReason}）${revokedHint}，已计入 Bad Case 标注集可供导出优化。`,
             isError: false,
           });
         }

@@ -128,13 +128,18 @@ def verify_report(
                 f"root_cause_hypotheses[{idx}] must cite at least one non-PITFALL positive evidence_id."
             )
 
-    if valid_entities:
+    if valid_entities is not None:
         for idx, hyp in enumerate(parsed.root_cause_hypotheses):
             ent = (hyp.step_id.strip(), hyp.tool_id.strip(), hyp.chamber_id.strip())
             if ent not in valid_entities:
-                errors.append(
-                    f"Ungrounded entity in root_cause_hypotheses[{idx}]: {ent} not found in commonality/routing/tool evidence."
-                )
+                if valid_entities:
+                    errors.append(
+                        f"Ungrounded entity in root_cause_hypotheses[{idx}]: {ent} not found in commonality/routing/tool evidence."
+                    )
+                else:
+                    errors.append(
+                        f"Ungrounded entity in root_cause_hypotheses[{idx}]: {ent} cannot be attributed because no grounded tool/chamber entities exist in commonality/routing/tool evidence (set root_cause_hypotheses to [] for standalone uploads)."
+                    )
 
     if errors:
         return None, errors

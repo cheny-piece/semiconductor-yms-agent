@@ -41,6 +41,21 @@ def _safe_nonneg_int(val: Any) -> int:
     return 0
 
 
+class ReviewStateError(ValueError):
+    """Raised when an analysis record is in a state that does not permit manual review transitions."""
+
+
+def _extract_case_signature(report: dict[str, Any], final_pattern: str) -> tuple[str, str, str, str]:
+    hyps = report.get("root_cause_hypotheses")
+    hyps_list = hyps if isinstance(hyps, list) else []
+    top_h = hyps_list[0] if hyps_list and isinstance(hyps_list[0], dict) else {}
+    defect_pat = str(report.get("defect_pattern") or final_pattern)
+    r_step = str(top_h.get("step_id") or "")
+    r_tool = str(top_h.get("tool_id") or "")
+    r_chamber = str(top_h.get("chamber_id") or "")
+    return defect_pat, r_step, r_tool, r_chamber
+
+
 class YmsSqliteStore:
     """SQLite WAL store for analysis persistence, HITL review, verified cases, and daily API circuit breakers."""
 
@@ -289,7 +304,7 @@ class YmsSqliteStore:
                        a.report_json, a.created_at,
                        (
                            SELECT vc.case_id FROM verified_cases vc
-                           WHERE vc.analysis_id = a.analysis_id
+                           WHERE a.status = 'confirmed' AND vc.analysis_id = a.analysis_id
                            ORDER BY CASE WHEN vc.status = 'active' THEN 0 ELSE 1 END, vc.created_at DESC
                            LIMIT 1
                        ) AS linked_case_id
@@ -430,9 +445,11 @@ class YmsSqliteStore:
         effective_note = reviewer_note.strip() if isinstance(reviewer_note, str) and reviewer_note.strip() else None
         case_id: str | None = None
         merged = False
+        revoked_case_ids: list[str] = []
 
         # Execute read-check-write inside a single BEGIN IMMEDIATE transaction so concurrent
-        # review submissions cannot double-increment hit_count or insert duplicate CASE-* rows.
+        # review submissions cannot double-increment hit_count, insert duplicate CASE-* rows,
+        # or leave active verified_cases behind when a confirmed analysis is later rejected.
         conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
         try:
             conn.row_factory = sqlite3.Row
@@ -448,9 +465,17 @@ class YmsSqliteStore:
                 conn.execute("ROLLBACK")
                 raise KeyError(f"Analysis {analysis_id} not found.")
 
-            was_confirmed = str(row["status"] or "") == "confirmed"
+            prev_status = str(row["status"] or "")
+            if prev_status == "fast_pass":
+                conn.execute("ROLLBACK")
+                raise ReviewStateError(
+                    f"0-Token 自动放行（fast_pass）记录 {analysis_id} 不支持人工确认或驳回。"
+                )
+
+            was_confirmed = prev_status == "confirmed"
             report = _safe_json_loads(row["report_json"], dict, dict)
             final_pattern = str(row["final_pattern"] or "")
+            defect_pat, r_step, r_tool, r_chamber = _extract_case_signature(report, final_pattern)
 
             conn.execute(
                 """
@@ -461,9 +486,6 @@ class YmsSqliteStore:
                 (decision, effective_rejection, effective_note, now, analysis_id),
             )
             if decision == "confirmed":
-                hyps = report.get("root_cause_hypotheses")
-                hyps_list = hyps if isinstance(hyps, list) else []
-                top_h = hyps_list[0] if hyps_list and isinstance(hyps_list[0], dict) else {}
                 raw_eight_d = report.get("eight_d_draft")
                 eight_d = raw_eight_d if isinstance(raw_eight_d, dict) else {}
                 actions = eight_d.get("d5_corrective_actions") or []
@@ -472,10 +494,6 @@ class YmsSqliteStore:
                     if isinstance(actions, list)
                     else str(actions).strip()
                 )
-                defect_pat = str(report.get("defect_pattern") or final_pattern)
-                r_step = str(top_h.get("step_id") or "")
-                r_tool = str(top_h.get("tool_id") or "")
-                r_chamber = str(top_h.get("chamber_id") or "")
                 summary_txt = str(report.get("executive_summary") or "")
                 corr_txt = action_text or "按工艺 SOP 执行腔室点检与验证。"
 
@@ -519,26 +537,149 @@ class YmsSqliteStore:
                             (summary_txt, corr_txt, analysis_id, case_id),
                         )
                 else:
-                    case_id = f"CASE-{uuid.uuid4().hex[:6].upper()}"
-                    conn.execute(
+                    revoked_own = conn.execute(
                         """
-                        INSERT INTO verified_cases (
-                            case_id, analysis_id, defect_pattern, root_step, root_tool,
-                            root_chamber, summary, corrective_action, status, hit_count, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?)
+                        SELECT case_id FROM verified_cases
+                        WHERE status = 'revoked'
+                          AND analysis_id = ?
+                          AND defect_pattern = ?
+                          AND COALESCE(root_step, '') = ?
+                          AND COALESCE(root_tool, '') = ?
+                          AND COALESCE(root_chamber, '') = ?
+                        ORDER BY created_at DESC LIMIT 1
                         """,
-                        (
-                            case_id,
-                            analysis_id,
-                            defect_pat,
-                            r_step,
-                            r_tool,
-                            r_chamber,
-                            summary_txt,
-                            corr_txt,
-                            now,
-                        ),
+                        (analysis_id, defect_pat, r_step, r_tool, r_chamber),
+                    ).fetchone()
+                    if revoked_own is not None:
+                        case_id = str(revoked_own["case_id"])
+                        conn.execute(
+                            """
+                            UPDATE verified_cases
+                            SET status = 'active',
+                                revoked_reason = NULL,
+                                revoked_at = NULL,
+                                hit_count = 1,
+                                summary = ?,
+                                corrective_action = ?
+                            WHERE case_id = ?
+                            """,
+                            (summary_txt, corr_txt, case_id),
+                        )
+                    else:
+                        case_id = f"CASE-{uuid.uuid4().hex[:6].upper()}"
+                        conn.execute(
+                            """
+                            INSERT INTO verified_cases (
+                                case_id, analysis_id, defect_pattern, root_step, root_tool,
+                                root_chamber, summary, corrective_action, status, hit_count, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?)
+                            """,
+                            (
+                                case_id,
+                                analysis_id,
+                                defect_pat,
+                                r_step,
+                                r_tool,
+                                r_chamber,
+                                summary_txt,
+                                corr_txt,
+                                now,
+                            ),
+                        )
+            else:
+                # Rejecting an analysis must clean up any active verified_cases it backed so RAG
+                # never retrieves conflicting CASE-* and PITFALL-* records simultaneously.
+                if was_confirmed:
+                    active_targets = conn.execute(
+                        """
+                        SELECT case_id, analysis_id, hit_count, defect_pattern,
+                               COALESCE(root_step, '') AS root_step,
+                               COALESCE(root_tool, '') AS root_tool,
+                               COALESCE(root_chamber, '') AS root_chamber
+                        FROM verified_cases
+                        WHERE status = 'active'
+                          AND (
+                                analysis_id = ?
+                                OR (
+                                    defect_pattern = ?
+                                    AND COALESCE(root_step, '') = ?
+                                    AND COALESCE(root_tool, '') = ?
+                                    AND COALESCE(root_chamber, '') = ?
+                                )
+                              )
+                        ORDER BY created_at DESC
+                        """,
+                        (analysis_id, defect_pat, r_step, r_tool, r_chamber),
+                    ).fetchall()
+                else:
+                    active_targets = conn.execute(
+                        """
+                        SELECT case_id, analysis_id, hit_count, defect_pattern,
+                               COALESCE(root_step, '') AS root_step,
+                               COALESCE(root_tool, '') AS root_tool,
+                               COALESCE(root_chamber, '') AS root_chamber
+                        FROM verified_cases
+                        WHERE status = 'active' AND analysis_id = ?
+                        ORDER BY created_at DESC
+                        """,
+                        (analysis_id,),
+                    ).fetchall()
+
+                if active_targets:
+                    remaining_confirmed_rows = conn.execute(
+                        """
+                        SELECT analysis_id, final_pattern, report_json
+                        FROM analyses
+                        WHERE status = 'confirmed' AND analysis_id != ?
+                        ORDER BY updated_at DESC, created_at DESC
+                        """,
+                        (analysis_id,),
+                    ).fetchall()
+                    sig_to_confirmed: dict[tuple[str, str, str, str], list[str]] = {}
+                    for cr in remaining_confirmed_rows:
+                        c_rep = _safe_json_loads(cr["report_json"], dict, dict)
+                        c_sig = _extract_case_signature(c_rep, str(cr["final_pattern"] or ""))
+                        sig_to_confirmed.setdefault(c_sig, []).append(str(cr["analysis_id"]))
+
+                    revoke_note = (
+                        f"关联分析 {analysis_id} 已被人工驳回"
+                        + (f"（{effective_rejection}）" if effective_rejection else "")
                     )
+                    for target in active_targets:
+                        t_cid = str(target["case_id"])
+                        t_hits = max(1, int(target["hit_count"] or 1))
+                        t_sig = (
+                            str(target["defect_pattern"] or ""),
+                            str(target["root_step"] or ""),
+                            str(target["root_tool"] or ""),
+                            str(target["root_chamber"] or ""),
+                        )
+                        remaining_ids = sig_to_confirmed.get(t_sig, [])
+                        if t_hits > 1 and remaining_ids:
+                            new_hits = min(t_hits - 1, len(remaining_ids))
+                            next_aid = (
+                                remaining_ids[0]
+                                if str(target["analysis_id"] or "") == analysis_id
+                                else str(target["analysis_id"] or remaining_ids[0])
+                            )
+                            conn.execute(
+                                """
+                                UPDATE verified_cases
+                                SET hit_count = ?, analysis_id = ?
+                                WHERE case_id = ?
+                                """,
+                                (max(1, new_hits), next_aid, t_cid),
+                            )
+                        else:
+                            conn.execute(
+                                """
+                                UPDATE verified_cases
+                                SET status = 'revoked', revoked_reason = ?, revoked_at = ?
+                                WHERE case_id = ?
+                                """,
+                                (revoke_note, now, t_cid),
+                            )
+                            revoked_case_ids.append(t_cid)
             conn.execute("COMMIT")
         except Exception:
             try:
@@ -554,6 +695,7 @@ class YmsSqliteStore:
             "status": decision,
             "case_id": case_id,
             "merged": merged,
+            "revoked_case_ids": revoked_case_ids,
             "updated_at": now,
         }
 

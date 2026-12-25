@@ -145,13 +145,31 @@ def test_verifier_entity_grounding_and_tool_formatter() -> None:
     assert parsed is None
     assert any("ETCH-99" in e and "CH-Z" in e for e in errors)
 
-    # Boundary: empty valid_entities (e.g., CUSTOM_UPLOAD without routing) skips entity check
-    parsed_custom, errors_custom = verify_report(
+    # Negative/Boundary: empty valid_entities (e.g., CUSTOM_UPLOAD without routing) MUST block fabricated entities
+    parsed_custom_bad, errors_custom_bad = verify_report(
         base_report,
         {"ONNX-01", "STAT-01"},
         valid_entities=set(),
     )
-    assert parsed_custom is not None and errors_custom == []
+    assert parsed_custom_bad is None
+    assert any("ETCH-99" in e and "root_cause_hypotheses" in e for e in errors_custom_bad)
+
+    # Happy boundary: standalone CUSTOM_UPLOAD with empty root_cause_hypotheses passes when valid_entities=set()
+    standalone_report = {**base_report, "root_cause_hypotheses": []}
+    parsed_custom_ok, errors_custom_ok = verify_report(
+        standalone_report,
+        {"ONNX-01", "STAT-01"},
+        valid_entities=set(),
+    )
+    assert parsed_custom_ok is not None and errors_custom_ok == []
+
+    # Explicit opt-out: valid_entities=None skips entity grounding check
+    parsed_opt_out, errors_opt_out = verify_report(
+        base_report,
+        {"ONNX-01", "STAT-01"},
+        valid_entities=None,
+    )
+    assert parsed_opt_out is not None and errors_opt_out == []
 
     # Boundary: _format_tool_result_for_llm preserves evidence_id and valid JSON on bulky payloads
     bulky = {
@@ -1594,4 +1612,208 @@ def test_perspective_d_rag_aliases_vlm_label_norm_routing_context_and_verifier_g
     read_md = client.get(f"/api/yms/analyses/{aid}/report.md")
     assert read_md.status_code == 200
     assert "`ONNX-01`, `STAT-01`" in read_md.text
+
+
+def test_p1_19_custom_upload_empty_valid_entities_guard_and_vlm_fallback_secondary_sanitization(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from app.vision.onnx_infer import VisionPrediction, WaferOnnxClassifier
+    from app.vision import vlm_reviewer
+
+    # 1. _text_feature_fallback never leaks secondary_label="none", normalizes variants, and guards non-finite scores
+    def _make_pred(top1: str, top2: str, comp_score) -> VisionPrediction:
+        return VisionPrediction(
+            top1_label=top1,
+            top1_prob=0.66,
+            top2_label=top2,
+            top2_prob=0.22,
+            margin=0.44,
+            probabilities={top1: 0.66, top2: 0.22},
+            needs_vlm_review=True,
+            vlm_trigger_reasons=["composite_suspected"],
+            inference_ms=1.1,
+            feature_summary={
+                "radial_ring_fail_rates": [0.02, 0.04, 0.1, 0.2, 0.68],
+                "edge_coverage_ratio": 0.72,
+                "scratch_line_peak": 0.35,
+                "composite_score": comp_score,
+                "yield_pct": 81.2,
+            },
+            feature_vector=[0.0] * 28,
+        )
+
+    fb_none_sec = vlm_reviewer._text_feature_fallback(_make_pred("Edge-Ring", "none", 0.72), reason="vlm_not_configured")
+    assert fb_none_sec["final_label"] == "Edge-Ring"
+    assert fb_none_sec["is_composite"] is True
+    assert fb_none_sec["secondary_label"] is None
+
+    fb_none_primary = vlm_reviewer._text_feature_fallback(_make_pred("none", "Edge-Ring", 0.68), reason="vlm_not_configured")
+    assert fb_none_primary["final_label"] == "none"
+    assert fb_none_primary["is_composite"] is False
+    assert fb_none_primary["secondary_label"] is None
+
+    fb_same_sec = vlm_reviewer._text_feature_fallback(_make_pred("Edge-Ring", "Edge-Ring", 0.65), reason="vlm_not_configured")
+    assert fb_same_sec["secondary_label"] is None
+
+    fb_norm = vlm_reviewer._text_feature_fallback(_make_pred("edge ring", "scratch", 0.65), reason="vlm_not_configured")
+    assert fb_norm["final_label"] == "Edge-Ring"
+    assert fb_norm["secondary_label"] == "Scratch"
+    assert fb_norm["is_composite"] is True
+
+    for weird_score in (float("nan"), float("inf"), True, "0.9"):
+        fb_weird = vlm_reviewer._text_feature_fallback(_make_pred("Edge-Ring", "Scratch", weird_score), reason="test")
+        assert fb_weird["is_composite"] is False
+        assert fb_weird["secondary_label"] is None
+
+    # 2. E2E CUSTOM_UPLOAD stream: blocks hallucinated tool/chamber when valid_entities==set(),
+    #    guides reflection retry to root_cause_hypotheses=[], never appends '+none', and persists cleanly
+    db_path = tmp_path / "p1_19_custom_upload.db"
+    sdb = YmsSqliteStore(db_path)
+    ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+
+    pred_none_sec = _make_pred("Edge-Ring", "none", 0.72)
+    monkeypatch.setattr(WaferOnnxClassifier, "predict", lambda _self, _wm, settings=None: pred_none_sec)
+
+    call_n = 0
+    captured_msgs: list[list[dict]] = []
+
+    class _CustomResp:
+        def __init__(self, obj: dict) -> None:
+            self._obj = obj
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "choices": [{"message": {"role": "assistant", "content": json.dumps(self._obj, ensure_ascii=False)}}],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 30, "total_tokens": 70},
+            }
+
+    class _CustomClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url: str, headers=None, json=None):
+            nonlocal call_n
+            call_n += 1
+            captured_msgs.append(list(json["messages"]))
+            base_d8 = {
+                "d2_problem": "独立 CSV 晶圆呈现 Edge-Ring 失效",
+                "d3_containment": ["隔离当前上传晶圆待工程复核"],
+                "d4_root_cause": "缺少 MES 过站数据，仅据空间特征建议排查刻蚀边缘工艺",
+                "d5_corrective_actions": ["核对对应批次过站机台与聚焦环状态"],
+                "d6_verification": ["补充 MES 过站信息后复跑共性归因"],
+            }
+            if call_n == 1:
+                # Attempt 1 hallucinates ETCH-99 / CH-Z despite CUSTOM_UPLOAD having no routing/commonality
+                return _CustomResp(
+                    {
+                        "defect_pattern": "Edge-Ring",
+                        "is_composite": True,
+                        "severity": "critical",
+                        "executive_summary": "虚构归因至 ETCH-99 CH-Z",
+                        "root_cause_hypotheses": [
+                            {
+                                "step_id": "ETCH_MAIN",
+                                "tool_id": "ETCH-99",
+                                "chamber_id": "CH-Z",
+                                "confidence": 0.9,
+                                "rationale": "hallucinated tool on standalone CSV",
+                                "evidence_ids": ["ONNX-01"],
+                            }
+                        ],
+                        "cited_evidence_ids": ["ONNX-01", "VLM-01"],
+                        "eight_d_draft": base_d8,
+                    }
+                )
+            # Attempt 2 obeys reflection retry guidance with root_cause_hypotheses=[]
+            return _CustomResp(
+                {
+                    "defect_pattern": "Edge-Ring",
+                    "is_composite": True,
+                    "severity": "critical",
+                    "executive_summary": "独立 CSV 上传无 MES 过站实体，仅基于 ONNX-01 与 VLM-01 给出边缘环排查建议。",
+                    "root_cause_hypotheses": [],
+                    "cited_evidence_ids": ["ONNX-01", "VLM-01"],
+                    "eight_d_draft": base_d8,
+                }
+            )
+
+    monkeypatch.setattr(graph_mod.httpx, "AsyncClient", _CustomClient)
+    cfg = SimpleNamespace(
+        deepseek_api_key="test-key",
+        deepseek_base_url="https://example.invalid/v1",
+        deepseek_model="deepseek-chat",
+        vlm_api_key="",
+        vlm_base_url="",
+        vlm_model="glm-4v-flash",
+        vision_vlm_enabled=False,
+        vision_vlm_confidence_threshold=0.78,
+        vision_vlm_margin_threshold=0.18,
+        onnx_model_path=BASE_DIR / "models" / "wafer_classifier.onnx",
+        duckdb_path=BASE_DIR / "data" / "yms_analytics.duckdb",
+        sqlite_path=db_path,
+        registry_path=BASE_DIR / "config" / "agent_registry.json",
+        fdc_base_url="http://127.0.0.1:8001",
+        fdc_admin_api_key="",
+        max_daily_llm_calls=50,
+        max_daily_vlm_calls=50,
+        normal_yield_fast_pass_threshold=96.0,
+        max_agent_steps=2,
+    )
+
+    wafer = np.ones((16, 16), dtype=np.uint8)
+    wafer[0, :] = 2
+
+    async def _run_custom() -> list[dict]:
+        evts = []
+        async for ev in graph_mod.stream_yms_analysis(
+            wafer_map=wafer,
+            wafer_id="CUSTOM-CSV-19",
+            lot_id="CUSTOM_UPLOAD",
+            force_deep=True,
+            include_wafer_snapshot=True,
+            settings=cfg,
+            duckdb_store=ddb,
+            sqlite_store=sdb,
+        ):
+            evts.append(ev)
+        return evts
+
+    evts = asyncio.run(_run_custom())
+    vlm_ev = next(e["data"] for e in evts if e["event"] == "vlm_review")
+    assert vlm_ev["route"] == "text_fallback"
+    assert vlm_ev["secondary_label"] is None
+
+    verify_evts = [e["data"] for e in evts if e["event"] == "verify"]
+    assert len(verify_evts) == 2
+    assert verify_evts[0]["passed"] is False
+    assert any("ETCH-99" in err for err in verify_evts[0]["errors"])
+    assert verify_evts[1]["passed"] is True
+
+    # Retry prompt explicitly guides LLM to set root_cause_hypotheses to []
+    retry_user_prompt = captured_msgs[1][-1]["content"]
+    assert "root_cause_hypotheses" in retry_user_prompt and "[]" in retry_user_prompt
+
+    done_ev = next(e["data"] for e in evts if e["event"] == "done")
+    assert done_ev["report"]["defect_pattern"] == "Edge-Ring"
+    assert "+none" not in done_ev["report"]["defect_pattern"].lower()
+    assert done_ev["report"]["root_cause_hypotheses"] == []
+    assert done_ev["report"]["generation_mode"] == "deepseek_verified:deepseek-chat"
+
+    # Write -> Read-Back via API
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _c=None: sdb)
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+    client = TestClient(app)
+    persisted = client.get(f"/api/yms/analyses/{done_ev['analysis_id']}").json()
+    assert persisted["final_pattern"] == "Edge-Ring"
+    assert persisted["report"]["root_cause_hypotheses"] == []
 

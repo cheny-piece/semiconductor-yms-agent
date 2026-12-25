@@ -25,7 +25,7 @@ from app.agent.knowledge import YMS_KNOWLEDGE_DOCS, compact_documents_for_llm, s
 from app.agent.verifier import render_8d_markdown
 from app.analytics.duckdb_store import YmsDuckDBStore
 from app.config import get_settings
-from app.db.sqlite_store import YmsSqliteStore
+from app.db.sqlite_store import ReviewStateError, YmsSqliteStore
 from app.http_pool import borrow_async_client, close_shared_async_clients, close_shared_sync_client
 from app.hub.fdc_client import query_fdc_equipment_async
 from app.hub.registry import get_hub_agents_status
@@ -345,6 +345,8 @@ async def review_analysis(analysis_id: str, req: ReviewRequest) -> dict[str, Any
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ReviewStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 

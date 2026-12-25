@@ -77,7 +77,7 @@ SYSTEM_PROMPT = f"""你是半导体晶圆厂资深 YMS（良率管理系统）�
 - 最多调用 3~4 次只读工具来交叉验证嫌疑机台（比如查嫌疑腔室 vs 其他腔室的 WAT 指标差异、查该机台近期 RF 时长与 PM 记录、查对应缺陷机理手册；仅当嫌疑工序/机台命中上下文 `fdc_bridge_targets` 或 `matched_fdc_bridges` 中的刻蚀探针映射时，才调用 `query_fdc_equipment_health` 并务必传入 `step_id`、`tool_id` 与 `chamber_id` 拉取 `FDC-01`；对 CVD/CMP/LITHO 等非刻蚀或未注册探针的工序严禁无效调用 FDC 工具）。
 - 优先结合 Benjamini-Hochberg FDR 校正显著性（`p_value_fdr < 0.05`）与当前晶圆实际过站路由 `wafer_routing` 做归因交叉核验；若 `commonality_summary.composite_unmasked` 为 `true`（复合双腔室去遮蔽），请同时关注 `residual_p_value_fdr` 并核对当前晶圆实际经过的嫌疑腔室。
 - **绝对禁止编造任何未出现在工具返回或初始证据中的 `evidence_id`、机台名、腔室名或数字**；未调用 `search_yms_knowledge` 时严禁引用 `KB-*` 或 `CASE-*`；`PITFALL-*` 仅为历史驳回避坑警示，**严禁**将 `PITFALL-*` 作为 `root_cause_hypotheses[].evidence_ids` 的唯一正向证据或直接复刻其中被驳回的错误机台。
-- 当 `is_composite` 为 `true` 时，请在 `root_cause_hypotheses` 中尽量分别归因各缺陷分量对应的嫌疑工序/机台/腔室（每条假设的 `step_id`/`tool_id`/`chamber_id` 必须严格来自共性统计、单片路由或工具实测证据）。
+- 当 `is_composite` 为 `true` 时，请在 `root_cause_hypotheses` 中尽量分别归因各缺陷分量对应的嫌疑工序/机台/腔室（每条假设的 `step_id`/`tool_id`/`chamber_id` 必须严格来自共性统计、单片路由或工具实测证据）；若当前为独立 CSV 上传（`lot_id == 'CUSTOM_UPLOAD'`）且共性统计、单片路由与工具返回均无实测机台/腔室实体，必须将 `root_cause_hypotheses` 设为 `[]`，严禁编造任何机台或腔室。
 - 当收集够证据后，直接输出**严格 JSON 对象**（不要 Markdown 代码块，不要多余解释），字段结构如下：
 {{
   "defect_pattern": "<最终缺陷模式>",
@@ -317,7 +317,15 @@ async def stream_yms_analysis(
     vlm_result: dict[str, Any] | None = None
     vision_route = "onnx_only"
     final_pattern = pred.top1_label
-    is_composite = bool(pred.feature_summary.get("composite_score", 0.0) >= 0.5)
+    raw_comp_score = pred.feature_summary.get("composite_score", 0.0)
+    comp_score = (
+        float(raw_comp_score)
+        if isinstance(raw_comp_score, (int, float))
+        and not isinstance(raw_comp_score, bool)
+        and math.isfinite(raw_comp_score)
+        else 0.0
+    )
+    is_composite = bool(comp_score >= 0.5 and final_pattern != "none")
 
     if pred.needs_vlm_review:
         yield {
@@ -343,7 +351,7 @@ async def stream_yms_analysis(
 
         vision_route = str(vlm_result["route"])
         final_pattern = str(vlm_result["final_label"])
-        is_composite = is_composite or bool(vlm_result.get("is_composite", False))
+        is_composite = False if final_pattern == "none" else (is_composite or bool(vlm_result.get("is_composite", False)))
         if is_composite and vlm_result.get("secondary_label") and "+" not in final_pattern:
             sec = str(vlm_result["secondary_label"])
             if sec and sec.lower() not in {"null", "none", final_pattern.lower()}:
@@ -584,7 +592,7 @@ async def stream_yms_analysis(
                 entity_hint = (
                     f"\n已验证实体列表 (step_id, tool_id, chamber_id): {sorted(valid_entities)}"
                     if valid_entities
-                    else ""
+                    else "\n当前分析无 MES 过站/共性/工具实测机台实体（例如独立 CSV 上传），请将 root_cause_hypotheses 设为 []，严禁编造任何机台或腔室。"
                 )
                 messages.append(
                     {
