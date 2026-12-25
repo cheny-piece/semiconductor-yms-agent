@@ -244,9 +244,10 @@ def search_rejected_pitfalls(
     defect_type: str = "",
     sqlite_store: YmsSqliteStore | None = None,
     top_k: int = 2,
+    rejected_bad_cases: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Retrieve negative-feedback pitfall warnings from human-rejected analyses to prevent repeat misdiagnoses."""
-    if sqlite_store is None or int(top_k) <= 0:
+    if (sqlite_store is None and rejected_bad_cases is None) or int(top_k) <= 0:
         return []
     combined = f"{query} {defect_type}".strip()
     if not combined:
@@ -261,8 +262,13 @@ def search_rejected_pitfalls(
     query_only_terms = [t for t in _extract_query_terms(query) if t not in defect_terms]
     query_only_tokens = (_tokenize(query, drop_stopwords=True) or _tokenize(query, drop_stopwords=False)) - defect_tokens
 
+    bad_case_rows = (
+        rejected_bad_cases
+        if rejected_bad_cases is not None
+        else (sqlite_store.list_rejected_bad_cases(limit=30) if sqlite_store is not None else [])
+    )
     scored: list[tuple[float, dict[str, Any]]] = []
-    for bc in sqlite_store.list_rejected_bad_cases(limit=30):
+    for bc in bad_case_rows:
         pat = str(bc.get("predicted_pattern") or "")
         r_step = str(bc.get("root_step") or "")
         r_tool = str(bc.get("root_tool") or "")
@@ -342,6 +348,8 @@ def search_knowledge_and_cases(
     sqlite_store: YmsSqliteStore | None = None,
     top_k: int = 4,
     include_pitfalls: bool = True,
+    verified_cases: list[dict[str, Any]] | None = None,
+    rejected_bad_cases: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Deterministic IDF-weighted lexical + CJK n-gram + exact defect_type search over YMS KB, verified cases, and rejected pitfalls."""
     combined = f"{query} {defect_type}".strip()
@@ -395,8 +403,13 @@ def search_knowledge_and_cases(
                 )
             )
 
-    if sqlite_store is not None:
-        for case in sqlite_store.list_verified_cases(limit=30, status="active"):
+    if verified_cases is not None or sqlite_store is not None:
+        case_rows = (
+            verified_cases
+            if verified_cases is not None
+            else (sqlite_store.list_verified_cases(limit=30, status="active") if sqlite_store is not None else [])
+        )
+        for case in case_rows:
             case_parts = {
                 p.strip() for p in re.split(r"[+/,;\s]+", str(case["defect_pattern"]).lower()) if p.strip()
             }
@@ -449,12 +462,13 @@ def search_knowledge_and_cases(
 
     results.sort(key=lambda x: x[0], reverse=True)
     positive_hits = [item for _, item in results[:top_k]]
-    if include_pitfalls and sqlite_store is not None:
+    if include_pitfalls and (rejected_bad_cases is not None or sqlite_store is not None):
         pitfalls = search_rejected_pitfalls(
             query=query,
             defect_type=defect_type,
             sqlite_store=sqlite_store,
             top_k=min(2, max(1, int(top_k))),
+            rejected_bad_cases=rejected_bad_cases,
         )
         return positive_hits + pitfalls
     return positive_hits

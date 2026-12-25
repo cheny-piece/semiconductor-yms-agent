@@ -497,17 +497,22 @@ async def query_fdc_equipment_async(
                 )
 
             fdc_wid = str(top_alarm["wafer_id"]).strip()
-            wafer_resp = await client.get(f"{base}/api/wafers/{fdc_wid}")
-            wafer_resp.raise_for_status()
-            detail = wafer_resp.json()
 
-            cases: list[dict[str, Any]] = []
-            try:
-                c_resp = await client.get(f"{base}/api/knowledge/cases", params={"q": ""})
-                if c_resp.status_code == 200:
-                    cases = _extract_cases_from_payload(c_resp.json())
-            except Exception:
-                cases = []
+            async def _fetch_wafer_detail() -> dict[str, Any]:
+                w_resp = await client.get(f"{base}/api/wafers/{fdc_wid}")
+                w_resp.raise_for_status()
+                return w_resp.json()
+
+            async def _fetch_related_cases() -> list[dict[str, Any]]:
+                try:
+                    c_resp = await client.get(f"{base}/api/knowledge/cases", params={"q": ""})
+                    if c_resp.status_code == 200:
+                        return _extract_cases_from_payload(c_resp.json())
+                except Exception:
+                    pass
+                return []
+
+            detail, cases = await asyncio.gather(_fetch_wafer_detail(), _fetch_related_cases())
 
         return _build_fdc_anomaly_result(
             step_id=step_id,

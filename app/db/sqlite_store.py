@@ -66,6 +66,8 @@ class YmsSqliteStore:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=10000;")
         conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
+        conn.execute("PRAGMA cache_size=-4000;")
         return conn
 
     @contextmanager
@@ -133,12 +135,16 @@ class YmsSqliteStore:
 
                 CREATE INDEX IF NOT EXISTS idx_analyses_status_created
                     ON analyses(status, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_analyses_status_updated
+                    ON analyses(status, updated_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_analyses_created
                     ON analyses(created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_verified_cases_analysis_status
                     ON verified_cases(analysis_id, status, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_verified_cases_status_hits
                     ON verified_cases(status, hit_count DESC, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_fdc_archive_status_updated
+                    ON fdc_case_archive(status, updated_at DESC);
                 """
             )
             # Idempotent schema migration for existing SQLite databases

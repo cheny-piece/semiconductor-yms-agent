@@ -13,6 +13,7 @@ from urllib.parse import parse_qsl
 import numpy as np
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 import httpx
@@ -48,6 +49,44 @@ async def lifespan(_app: FastAPI):
     close_shared_sync_client()
 
 
+class _SSESafeGZipAndCacheMiddleware:
+    """Apply GZip compression to normal HTTP payloads while bypassing SSE streams and caching hashed Vite assets."""
+
+    def __init__(self, app_asgi: Any, minimum_size: int = 500) -> None:
+        self.app = app_asgi
+        self.gzip_app = GZipMiddleware(app_asgi, minimum_size=minimum_size)
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = str(scope.get("path") or "")
+        accept_hdr = ""
+        for k, v in scope.get("headers") or ():
+            if k.lower() == b"accept":
+                accept_hdr = v.decode("latin-1", errors="ignore").lower()
+                break
+
+        if path.endswith("/stream") or "text/event-stream" in accept_hdr:
+            await self.app(scope, receive, send)
+            return
+
+        if path.startswith("/assets/"):
+            async def _send_with_immutable_cache(message: dict[str, Any]) -> None:
+                if message.get("type") == "http.response.start" and int(message.get("status", 0)) == 200:
+                    headers = list(message.get("headers") or ())
+                    if not any(k.lower() == b"cache-control" for k, _ in headers):
+                        headers.append((b"cache-control", b"public, max-age=31536000, immutable"))
+                        message = {**message, "headers": headers}
+                await send(message)
+
+            await self.gzip_app(scope, receive, _send_with_immutable_cache)
+            return
+
+        await self.gzip_app(scope, receive, send)
+
+
 app = FastAPI(
     title="Semiconductor YMS Agent Workbench",
     version="0.1.0",
@@ -62,6 +101,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(_SSESafeGZipAndCacheMiddleware, minimum_size=500)
 
 
 class AnalyzeRequest(BaseModel):
@@ -174,15 +214,7 @@ async def list_lot_wafers(lot_id: str) -> dict[str, Any]:
 @app.get("/api/yms/wafers/{wafer_id}")
 async def get_wafer_detail(wafer_id: str) -> dict[str, Any]:
     ddb = YmsDuckDBStore.from_settings()
-
-    def _query() -> dict[str, Any] | None:
-        rec = ddb.get_wafer_record(wafer_id)
-        if rec is None:
-            return None
-        rec["routing"] = ddb.get_wafer_routing(wafer_id)
-        return rec
-
-    rec = await asyncio.to_thread(_query)
+    rec = await asyncio.to_thread(ddb.get_wafer_detail_with_routing, wafer_id)
     if rec is None:
         raise HTTPException(status_code=404, detail=f"Wafer '{wafer_id}' not found.")
     return rec
@@ -408,30 +440,39 @@ async def yms_knowledge_search(
 async def hub_fdc_cases() -> dict[str, Any]:
     cfg = get_settings()
     sdb = YmsSqliteStore.from_settings(cfg)
-    active_cases: list[dict[str, Any]] = []
-    try:
-        async with borrow_async_client(timeout=httpx.Timeout(10.0, connect=3.0)) as client:
-            resp = await client.get(f"{cfg.fdc_base_url.rstrip('/')}/api/knowledge/chunks")
-            if resp.status_code == 200:
-                chunks = resp.json()
-                if isinstance(chunks, list):
-                    for ch in chunks:
-                        cid = str(ch.get("chunk_id") or "")
-                        if cid.startswith("case-"):
-                            body = str(ch.get("text") or ch.get("body") or "")
-                            active_cases.append(
-                                {
-                                    "chunk_id": cid,
-                                    "title": str(ch.get("title") or cid),
-                                    "subsystem": str(ch.get("subsystem") or "vacuum_pressure"),
-                                    "body": body,
-                                    "text": body,
-                                    "status": "active",
-                                }
-                            )
-    except Exception:
-        pass
-    revoked_cases = await asyncio.to_thread(sdb.list_revoked_fdc_cases, limit=50)
+
+    async def _fetch_active_cases() -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        try:
+            async with borrow_async_client(timeout=httpx.Timeout(10.0, connect=3.0)) as client:
+                resp = await client.get(f"{cfg.fdc_base_url.rstrip('/')}/api/knowledge/chunks")
+                if resp.status_code == 200:
+                    chunks = resp.json()
+                    if isinstance(chunks, list):
+                        for ch in chunks:
+                            if not isinstance(ch, dict):
+                                continue
+                            cid = str(ch.get("chunk_id") or "")
+                            if cid.startswith("case-"):
+                                body = str(ch.get("text") or ch.get("body") or "")
+                                out.append(
+                                    {
+                                        "chunk_id": cid,
+                                        "title": str(ch.get("title") or cid),
+                                        "subsystem": str(ch.get("subsystem") or "vacuum_pressure"),
+                                        "body": body,
+                                        "text": body,
+                                        "status": "active",
+                                    }
+                                )
+        except Exception:
+            pass
+        return out
+
+    active_cases, revoked_cases = await asyncio.gather(
+        _fetch_active_cases(),
+        asyncio.to_thread(sdb.list_revoked_fdc_cases, limit=50),
+    )
     return {
         "active": active_cases,
         "revoked": revoked_cases,
@@ -877,6 +918,32 @@ def _validate_fdc_proxy_target(method: str, subpath: str) -> str:
     return normalized
 
 
+async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
+    """Incrementally read request body up to max_bytes so chunked payloads cannot exhaust 2GB ECS RAM."""
+    raw_content_length = request.headers.get("content-length")
+    if raw_content_length:
+        try:
+            if int(raw_content_length) > max_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"请求体超过 /fdc-proxy 上限 ({max_bytes // (1024 * 1024)}MB)。",
+                )
+        except ValueError:
+            pass
+
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"请求体超过 /fdc-proxy 上限 ({max_bytes // (1024 * 1024)}MB)。",
+            )
+        buf.extend(chunk)
+    return bytes(buf)
+
+
 @app.api_route("/fdc-proxy/{subpath:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"], include_in_schema=False)
 @app.api_route("/fdc-proxy", methods=["GET", "POST", "PUT", "DELETE", "PATCH"], include_in_schema=False)
 async def fdc_reverse_proxy(request: Request, subpath: str = "") -> Response:
@@ -909,22 +976,7 @@ async def fdc_reverse_proxy(request: Request, subpath: str = "") -> Response:
         if subpath == "api/uploads/analyze/stream"
         else _MAX_FDC_PROXY_BODY_BYTES
     )
-    raw_content_length = request.headers.get("content-length")
-    if raw_content_length:
-        try:
-            if int(raw_content_length) > max_body:
-                raise HTTPException(
-                    status_code=413,
-                    detail=f"请求体超过 /fdc-proxy 上限 ({max_body // (1024 * 1024)}MB)。",
-                )
-        except ValueError:
-            pass
-    body = await request.body()
-    if len(body) > max_body:
-        raise HTTPException(
-            status_code=413,
-            detail=f"请求体超过 /fdc-proxy 上限 ({max_body // (1024 * 1024)}MB)。",
-        )
+    body = await _read_bounded_body(request, max_body)
 
     # Stream SSE endpoints with bounded connect/read timeout so upstream hang never stalls Hub
     if subpath.endswith("/stream") or "text/event-stream" in request.headers.get("accept", ""):
@@ -1052,4 +1104,7 @@ if _cfg.frontend_dist_dir.exists() and (_cfg.frontend_dist_dir / "index.html").e
 
     @app.get("/", include_in_schema=False)
     def serve_index() -> FileResponse:
-        return FileResponse(str(_cfg.frontend_dist_dir / "index.html"))
+        return FileResponse(
+            str(_cfg.frontend_dist_dir / "index.html"),
+            headers={"Cache-Control": "no-cache"},
+        )

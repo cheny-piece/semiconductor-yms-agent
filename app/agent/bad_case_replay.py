@@ -110,6 +110,33 @@ def run_bad_case_replay(
     db_path = getattr(duckdb_store, "db_path", None)
     duckdb_available = Path(db_path).exists() if db_path is not None else True
     lot_cache: dict[str, dict[str, Any]] = {}
+    wafer_rec_cache: dict[str, dict[str, Any] | None] = {}
+    wafer_pred_cache: dict[str, Any] = {}
+
+    # Batch-fetch DuckDB wafer records in a single connection to eliminate N+1 connection churn
+    if cases and duckdb_available:
+        unique_wids = list(
+            dict.fromkeys(str(bc.get("wafer_id") or "").strip() for bc in cases if str(bc.get("wafer_id") or "").strip())
+        )
+        batch_getter = getattr(duckdb_store, "get_wafer_records_batch", None)
+        if unique_wids and callable(batch_getter):
+            try:
+                batch_records = batch_getter(unique_wids)
+                for wid in unique_wids:
+                    wafer_rec_cache[wid] = batch_records.get(wid)
+            except FileNotFoundError:
+                duckdb_available = False
+            except Exception:
+                # Fall back to per-wafer lookup if batch read fails unexpectedly
+                wafer_rec_cache.clear()
+
+    # Pre-fetch SQLite verified cases & rejected bad cases ONCE instead of 2*N queries inside the loop
+    prefetched_verified_cases: list[dict[str, Any]] = (
+        sqlite_store.list_verified_cases(limit=30, status="active") if cases else []
+    )
+    prefetched_rejected_cases: list[dict[str, Any]] = (
+        sqlite_store.list_rejected_bad_cases(limit=30) if cases else []
+    )
 
     items: list[dict[str, Any]] = []
     reason_counts: dict[str, int] = {}
@@ -123,7 +150,7 @@ def run_bad_case_replay(
 
     for bc in cases:
         aid = str(bc.get("analysis_id") or "")
-        wafer_id = str(bc.get("wafer_id") or "")
+        wafer_id = str(bc.get("wafer_id") or "").strip()
         lot_id = str(bc.get("lot_id") or "")
         orig_pattern = str(bc.get("predicted_pattern") or bc.get("final_pattern") or "")
         orig_yield_pct = _safe_yield_pct(bc.get("yield_pct"))
@@ -137,14 +164,18 @@ def run_bad_case_replay(
         orig_suspect = " / ".join(x for x in (orig_step, orig_tool, orig_chamber) if x) or None
 
         rec: dict[str, Any] | None = None
-        if wafer_id:
-            try:
-                rec = duckdb_store.get_wafer_record(wafer_id)
-            except FileNotFoundError:
-                duckdb_available = False
-                rec = None
-            except Exception:
-                rec = None
+        if wafer_id and duckdb_available:
+            if wafer_id in wafer_rec_cache:
+                rec = wafer_rec_cache[wafer_id]
+            else:
+                try:
+                    rec = duckdb_store.get_wafer_record(wafer_id)
+                except FileNotFoundError:
+                    duckdb_available = False
+                    rec = None
+                except Exception:
+                    rec = None
+                wafer_rec_cache[wafer_id] = rec
 
         true_pattern: str | None = None
         replay_pattern: str | None = None
@@ -156,14 +187,19 @@ def run_bad_case_replay(
         replayed_ok = False
 
         if rec is not None and clf is not None:
-            raw_map = rec.get("wafer_map") or []
-            try:
-                wm = np.asarray(raw_map, dtype=np.uint8)
-                pred = clf.predict(wm, settings=cfg)
-                replayed_ok = True
-            except (ValueError, TypeError, RuntimeError):
-                replayed_ok = False
-                pred = None
+            if wafer_id in wafer_pred_cache:
+                pred = wafer_pred_cache[wafer_id]
+                replayed_ok = pred is not None
+            else:
+                raw_map = rec.get("wafer_map") or []
+                try:
+                    wm = np.asarray(raw_map, dtype=np.uint8)
+                    pred = clf.predict(wm, settings=cfg)
+                    replayed_ok = True
+                except (ValueError, TypeError, RuntimeError):
+                    replayed_ok = False
+                    pred = None
+                wafer_pred_cache[wafer_id] = pred
 
             if replayed_ok and pred is not None:
                 replayed_with_duckdb += 1
@@ -214,6 +250,8 @@ def run_bad_case_replay(
                 sqlite_store=sqlite_store,
                 top_k=3,
                 include_pitfalls=True,
+                verified_cases=prefetched_verified_cases,
+                rejected_bad_cases=prefetched_rejected_cases,
             )
             if kb_query or orig_pattern
             else []

@@ -481,3 +481,280 @@ def test_registry_and_benchmarks_mtime_caches_hit_isolate_and_invalidate(tmp_pat
     resp = client.get("/api/hub/benchmarks")
     assert resp.status_code == 200
     assert set(resp.json().keys()) == {"vision", "commonality", "sql", "e2e", "load_test"}
+
+
+def test_single_conn_wafer_detail_batch_replay_n_plus_1_and_sqlite_indexes(tmp_path: Path, monkeypatch) -> None:
+    from app.agent.bad_case_replay import run_bad_case_replay
+    from app.vision.onnx_infer import WaferOnnxClassifier
+
+    # 1. Single-connection wafer detail + routing & batch wafer fetch
+    real_ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    orig_connect = real_ddb._connect
+    ddb_connects = 0
+
+    def _counting_ddb_connect():
+        nonlocal ddb_connects
+        ddb_connects += 1
+        return orig_connect()
+
+    monkeypatch.setattr(real_ddb, "_connect", _counting_ddb_connect)
+
+    detail = real_ddb.get_wafer_detail_with_routing("LOT-202612-01-W01")
+    assert detail is not None
+    assert detail["wafer_id"] == "LOT-202612-01-W01"
+    assert isinstance(detail["routing"], list) and len(detail["routing"]) > 0
+    assert ddb_connects == 1
+
+    # Missing wafer returns None in 1 connection
+    assert real_ddb.get_wafer_detail_with_routing("NO-SUCH-WAFER") is None
+    assert ddb_connects == 2
+
+    # Empty batch makes ZERO connections; multi-wafer batch with duplicates makes 1 connection
+    assert real_ddb.get_wafer_records_batch([]) == {}
+    assert ddb_connects == 2
+    batch = real_ddb.get_wafer_records_batch(
+        ["LOT-202612-01-W01", "LOT-202612-01-W01", "LOT-202612-01-W02", "NO-SUCH-WAFER"]
+    )
+    assert set(batch.keys()) == {"LOT-202612-01-W01", "LOT-202612-01-W02"}
+    assert ddb_connects == 3
+
+    # 2. SQLite new composite indexes & bounded memory cache PRAGMA
+    sdb = YmsSqliteStore(tmp_path / "perf_replay.db")
+    with sdb._session() as conn:
+        idx_names = {
+            r["name"]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        cache_sz = int(conn.execute("PRAGMA cache_size").fetchone()[0])
+    assert {"idx_analyses_status_updated", "idx_fdc_archive_status_updated"} <= idx_names
+    assert cache_sz == -4000
+
+    # 3. Bad-case replay eliminates N+1 DuckDB, ONNX, and SQLite queries
+    for idx, (wid, pat) in enumerate(
+        [
+            ("LOT-202612-01-W01", "Scratch"),
+            ("LOT-202612-01-W01", "Center"),
+            ("LOT-202612-01-W02", "Donut"),
+            ("LOT-202612-01-W02", "Loc"),
+            ("MISSING-WAFER-99", "Random"),
+        ],
+        start=1,
+    ):
+        aid = f"YMS-N1-{idx}"
+        sdb.save_analysis(
+            analysis_id=aid,
+            wafer_id=wid,
+            lot_id="LOT-202612-01",
+            vision_route="onnx_only",
+            final_pattern=pat,
+            yield_pct=81.0,
+            status="pending_review",
+            report={
+                "defect_pattern": pat,
+                "executive_summary": f"误判 {pat}",
+                "root_cause_hypotheses": [{"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}],
+            },
+            trace=[],
+            usage={},
+        )
+        sdb.submit_review(aid, decision="rejected", rejection_reason="视觉误判")
+
+    ddb_connects = 0
+    orig_list_verified = sdb.list_verified_cases
+    orig_list_rejected = sdb.list_rejected_bad_cases
+    verified_calls = 0
+    rejected_calls = 0
+
+    def _count_verified(*args, **kwargs):
+        nonlocal verified_calls
+        verified_calls += 1
+        return orig_list_verified(*args, **kwargs)
+
+    def _count_rejected(*args, **kwargs):
+        nonlocal rejected_calls
+        rejected_calls += 1
+        return orig_list_rejected(*args, **kwargs)
+
+    monkeypatch.setattr(sdb, "list_verified_cases", _count_verified)
+    monkeypatch.setattr(sdb, "list_rejected_bad_cases", _count_rejected)
+
+    clf = WaferOnnxClassifier.get_instance(get_settings())
+    orig_predict = clf.predict
+    predict_calls = 0
+
+    def _count_predict(*args, **kwargs):
+        nonlocal predict_calls
+        predict_calls += 1
+        return orig_predict(*args, **kwargs)
+
+    monkeypatch.setattr(clf, "predict", _count_predict)
+
+    replay = run_bad_case_replay(sdb, real_ddb, get_settings(), limit=20)
+    assert replay["total_bad_cases"] == 5
+    assert replay["replayed_with_duckdb"] == 4
+    assert replay["skipped_missing_wafer"] == 1
+    assert replay["pitfall_injected_count"] >= 4
+    # 1 DuckDB batch wafer query + 1 lot commonality query = 2 (instead of 5+1=6)
+    assert ddb_connects == 2
+    # 2 unique wafers -> 2 ONNX predictions (instead of 4)
+    assert predict_calls == 2
+    # SQLite verified_cases queried once, rejected_bad_cases queried twice (initial list + single pitfall prefetch)
+    assert verified_calls == 1
+    assert rejected_calls == 2
+
+
+def test_sse_safe_gzip_cache_headers_bounded_stream_body_and_concurrent_fdc(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    from app.hub import fdc_client
+
+    client = TestClient(app)
+
+    # 1. Large JSON response is GZip-compressed when client accepts gzip
+    wafer_resp = client.get("/api/yms/wafers/LOT-202612-01-W01", headers={"Accept-Encoding": "gzip"})
+    assert wafer_resp.status_code == 200
+    assert wafer_resp.headers.get("content-encoding") == "gzip"
+    assert "routing" in wafer_resp.json()
+
+    # 2. Index HTML uses no-cache; hashed /assets/* gets immutable long-lived cache + gzip
+    dist_dir = BASE_DIR / "frontend" / "dist"
+    if (dist_dir / "index.html").exists():
+        root_resp = client.get("/", headers={"Accept-Encoding": "gzip"})
+        assert root_resp.status_code == 200
+        assert "no-cache" in root_resp.headers.get("cache-control", "")
+        js_files = list((dist_dir / "assets").glob("*.js")) if (dist_dir / "assets").exists() else []
+        if js_files:
+            asset_resp = client.get(f"/assets/{js_files[0].name}", headers={"Accept-Encoding": "gzip"})
+            assert asset_resp.status_code == 200
+            assert "immutable" in asset_resp.headers.get("cache-control", "")
+            assert asset_resp.headers.get("content-encoding") == "gzip"
+
+    # 3. SSE stream MUST bypass GZip even when client sends Accept-Encoding: gzip
+    async def _tiny_stream(**_kwargs):
+        yield {"event": "stage", "data": {"node": "test", "message": "x" * 700}}
+
+    monkeypatch.setattr(main_mod, "stream_yms_analysis", _tiny_stream)
+    with client.stream(
+        "POST",
+        "/api/yms/analyses/stream",
+        json={"wafer_id": "LOT-202612-01-W01"},
+        headers={"Accept-Encoding": "gzip"},
+    ) as sse_resp:
+        assert sse_resp.status_code == 200
+        assert sse_resp.headers.get("content-encoding") is None
+        sse_body = "".join(sse_resp.iter_text())
+    assert "event: stage" in sse_body
+
+    # 4. _read_bounded_body aborts early on oversized chunked stream (no Content-Length) without consuming tail
+    chunks_yielded = 0
+
+    class _FakeStreamRequest:
+        headers: dict[str, str] = {}
+
+        async def stream(self):
+            nonlocal chunks_yielded
+            for _ in range(10):
+                chunks_yielded += 1
+                yield b"A" * 400
+
+    with pytest.raises(main_mod.HTTPException) as exc_info:
+        asyncio.run(main_mod._read_bounded_body(_FakeStreamRequest(), max_bytes=1000))  # type: ignore[arg-type]
+    assert exc_info.value.status_code == 413
+    assert chunks_yielded == 3  # stopped immediately when 3rd chunk pushed total to 1200 > 1000
+
+    # 5. query_fdc_equipment_async runs wafer detail & related cases concurrently and tolerates cases failure
+    in_flight = 0
+    max_in_flight = 0
+
+    class _MockResp:
+        def __init__(self, status_code: int, payload) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self):
+            return self._payload
+
+    cases_should_fail = False
+
+    class _ConcurrentAsyncFdcClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url: str, params=None):
+            nonlocal in_flight, max_in_flight
+            if url.endswith("/api/alarms"):
+                return _MockResp(
+                    200,
+                    [{"wafer_id": "l3120", "experiment": "l31", "chamber_id": "CH-B", "health_index": 30.0}],
+                )
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            try:
+                await asyncio.sleep(0.03)
+                if url.endswith("/api/wafers/l3120"):
+                    return _MockResp(
+                        200,
+                        {
+                            "top_contributors": [{"variable": "Vat Valve", "subsystem": "vacuum_pressure", "z_score": 7.5}],
+                            "causal_analysis": {"likely_upstream_roots": ["vacuum_pressure"]},
+                            "multivariate": {"t2": 40.0, "spe": 9.0, "is_mv_anomaly": True},
+                        },
+                    )
+                if url.endswith("/api/knowledge/cases"):
+                    if cases_should_fail:
+                        raise RuntimeError("cases endpoint timeout")
+                    return _MockResp(200, [{"chunk_id": "case-l31", "title": "Vat Valve"}])
+                raise AssertionError(f"Unexpected URL {url}")
+            finally:
+                in_flight -= 1
+
+    monkeypatch.setattr(fdc_client.httpx, "AsyncClient", _ConcurrentAsyncFdcClient)
+    res_ok = asyncio.run(fdc_client.query_fdc_equipment_async("ETCH_MAIN", "ETCH-02", "CH-B"))
+    assert res_ok["status"] == "anomaly_detected"
+    assert res_ok["related_cases"][0]["chunk_id"] == "case-l31"
+    assert max_in_flight == 2  # confirms /api/wafers/{id} and /api/knowledge/cases overlapped concurrently
+
+    cases_should_fail = True
+    res_partial = asyncio.run(fdc_client.query_fdc_equipment_async("ETCH_MAIN", "ETCH-02", "CH-B"))
+    assert res_partial["status"] == "anomaly_detected"
+    assert res_partial["related_cases"] == []
+
+    # 6. /api/hub/fdc/cases Write -> Read-Back with concurrent upstream + SQLite
+    sdb = YmsSqliteStore(tmp_path / "fdc_cases_parallel.db")
+    sdb.archive_fdc_case(chunk_id="case-rev-1", title="Revoked Case", subsystem="rf_match", body="body", reason="old")
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+
+    class _HubCasesClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url: str, **kwargs):
+            return _MockResp(
+                200,
+                [
+                    {"chunk_id": "case-act-1", "title": "Active Case", "subsystem": "vacuum_pressure", "text": "active body"},
+                    "non-dict-noise",
+                ],
+            )
+
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", _HubCasesClient)
+    hub_resp = client.get("/api/hub/fdc/cases")
+    assert hub_resp.status_code == 200
+    hub_data = hub_resp.json()
+    assert hub_data["active_count"] == 1 and hub_data["active"][0]["chunk_id"] == "case-act-1"
+    assert hub_data["revoked_count"] == 1 and hub_data["revoked"][0]["chunk_id"] == "case-rev-1"

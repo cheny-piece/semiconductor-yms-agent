@@ -125,6 +125,29 @@ class YmsDuckDBStore:
             cols = [d[0] for d in cur.description]
             return [dict(zip(cols, r)) for r in cur.fetchall()]
 
+    _WAFER_RECORD_COLS = (
+        "wafer_id", "lot_id", "slot_no", "product_code", "yield_pct",
+        "total_dies", "fail_dies", "is_abnormal", "true_pattern",
+        "is_composite", "created_date", "wafer_map_json", "feature_vec_json",
+    )
+
+    @classmethod
+    def _parse_wafer_row(cls, row: tuple[Any, ...]) -> dict[str, Any]:
+        rec = dict(zip(cls._WAFER_RECORD_COLS, row))
+        raw_map = rec.pop("wafer_map_json", None)
+        raw_vec = rec.pop("feature_vec_json", None)
+        try:
+            parsed_map = json.loads(raw_map) if raw_map else []
+            rec["wafer_map"] = parsed_map if isinstance(parsed_map, list) else []
+        except (json.JSONDecodeError, TypeError, ValueError):
+            rec["wafer_map"] = []
+        try:
+            parsed_vec = json.loads(raw_vec) if raw_vec else []
+            rec["feature_vec"] = parsed_vec if isinstance(parsed_vec, list) else []
+        except (json.JSONDecodeError, TypeError, ValueError):
+            rec["feature_vec"] = []
+        return rec
+
     def get_wafer_record(self, wafer_id: str) -> dict[str, Any] | None:
         sql = """
         SELECT
@@ -138,25 +161,57 @@ class YmsDuckDBStore:
             row = conn.execute(sql, [wafer_id]).fetchone()
             if row is None:
                 return None
-            cols = [
-                "wafer_id", "lot_id", "slot_no", "product_code", "yield_pct",
-                "total_dies", "fail_dies", "is_abnormal", "true_pattern",
-                "is_composite", "created_date", "wafer_map_json", "feature_vec_json",
-            ]
-            rec = dict(zip(cols, row))
-            raw_map = rec.pop("wafer_map_json", None)
-            raw_vec = rec.pop("feature_vec_json", None)
-            try:
-                parsed_map = json.loads(raw_map) if raw_map else []
-                rec["wafer_map"] = parsed_map if isinstance(parsed_map, list) else []
-            except (json.JSONDecodeError, TypeError, ValueError):
-                rec["wafer_map"] = []
-            try:
-                parsed_vec = json.loads(raw_vec) if raw_vec else []
-                rec["feature_vec"] = parsed_vec if isinstance(parsed_vec, list) else []
-            except (json.JSONDecodeError, TypeError, ValueError):
-                rec["feature_vec"] = []
+            return self._parse_wafer_row(row)
+
+    def get_wafer_detail_with_routing(self, wafer_id: str) -> dict[str, Any] | None:
+        """Fetch wafer record and MES routing in a single read-only DuckDB connection."""
+        wafer_sql = """
+        SELECT
+            wafer_id, lot_id, slot_no, product_code, yield_pct,
+            total_dies, fail_dies, is_abnormal, true_pattern,
+            is_composite, created_date, wafer_map_json, feature_vec_json
+        FROM wafers
+        WHERE wafer_id = ?
+        """
+        routing_sql = """
+        SELECT step_seq, step_id, tool_id, chamber_id, recipe_id, process_time
+        FROM v_lot_routing
+        WHERE wafer_id = ?
+        ORDER BY step_seq
+        """
+        with self._connect() as conn:
+            row = conn.execute(wafer_sql, [wafer_id]).fetchone()
+            if row is None:
+                return None
+            rec = self._parse_wafer_row(row)
+            cur = conn.execute(routing_sql, [wafer_id])
+            cols = [d[0] for d in cur.description]
+            rec["routing"] = [dict(zip(cols, r)) for r in cur.fetchall()]
             return rec
+
+    def get_wafer_records_batch(self, wafer_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Batch-fetch multiple wafer records in a single read-only DuckDB connection."""
+        unique_ids = list(dict.fromkeys(str(w).strip() for w in wafer_ids if str(w or "").strip()))
+        if not unique_ids:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        with self._connect() as conn:
+            chunk_size = 200
+            for start in range(0, len(unique_ids), chunk_size):
+                chunk = unique_ids[start : start + chunk_size]
+                placeholders = ", ".join(["?"] * len(chunk))
+                sql = f"""
+                SELECT
+                    wafer_id, lot_id, slot_no, product_code, yield_pct,
+                    total_dies, fail_dies, is_abnormal, true_pattern,
+                    is_composite, created_date, wafer_map_json, feature_vec_json
+                FROM wafers
+                WHERE wafer_id IN ({placeholders})
+                """
+                for row in conn.execute(sql, chunk).fetchall():
+                    parsed = self._parse_wafer_row(row)
+                    out[str(parsed["wafer_id"])] = parsed
+        return out
 
     def get_wafer_routing(self, wafer_id: str) -> list[dict[str, Any]]:
         sql = """
