@@ -762,3 +762,184 @@ def test_sse_safe_gzip_cache_headers_bounded_stream_body_and_concurrent_fdc(tmp_
     hub_data = hub_resp.json()
     assert hub_data["active_count"] == 1 and hub_data["active"][0]["chunk_id"] == "case-act-1"
     assert hub_data["revoked_count"] == 1 and hub_data["revoked"][0]["chunk_id"] == "case-rev-1"
+
+
+def test_round55_low_mem_onnx_duckdb_metadata_cache_single_conn_commonality_and_sqlite_sessions(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import asyncio
+    from app.agent import graph as graph_mod
+    from app.analytics.commonality import (
+        run_lot_commonality_analysis,
+        run_lot_commonality_with_wafer_routing,
+    )
+    from app.vision.onnx_infer import WaferOnnxClassifier
+
+    # 1. ONNX Runtime low-memory SessionOptions + intact prediction output
+    clf = WaferOnnxClassifier.get_instance(get_settings())
+    assert clf.session_options.intra_op_num_threads == 1
+    assert clf.session_options.inter_op_num_threads == 1
+    assert clf.session_options.enable_cpu_mem_arena is False
+    assert clf.session_options.enable_mem_pattern is False
+
+    # 2. DuckDB threads=1 + mtime-keyed cache for is_ready / list_lots / list_wafers + invalidation + negative guards
+    YmsDuckDBStore.clear_caches()
+    db_path = tmp_path / "meta_cache.duckdb"
+    _create_wafers_duckdb(
+        db_path,
+        [
+            ("W-A1", "LOT-A", 81.5, "Edge-Ring", True, json.dumps([1.0, 0.0, 0.0, 0.0])),
+            ("W-A2", "LOT-A", 97.2, "none", False, json.dumps([0.0, 1.0, 0.0, 0.0])),
+        ],
+    )
+    store = YmsDuckDBStore(db_path)
+    with store._connect() as conn:
+        threads_setting = int(conn.execute("SELECT current_setting('threads')").fetchone()[0])
+    assert threads_setting == 1
+
+    orig_connect = store._connect
+    connect_calls = 0
+
+    def _counting_connect():
+        nonlocal connect_calls
+        connect_calls += 1
+        return orig_connect()
+
+    monkeypatch.setattr(store, "_connect", _counting_connect)
+
+    # Cold reads hit DuckDB once each; repeated reads hit in-process caches with zero extra DuckDB connects
+    assert store.is_ready() is True
+    assert store.is_ready() is True
+    assert connect_calls == 1
+
+    lots_1 = store.list_lots()
+    lots_2 = store.list_lots()
+    assert connect_calls == 2
+    assert len(lots_1) == 1 and lots_1[0]["lot_id"] == "LOT-A" and lots_1 == lots_2
+    lots_1[0]["lot_id"] = "MUTATED"
+    assert store.list_lots()[0]["lot_id"] == "LOT-A"
+    assert connect_calls == 2
+
+    wafers_1 = store.list_wafers("LOT-A")
+    wafers_2 = store.list_wafers("LOT-A")
+    assert connect_calls == 3
+    assert [w["wafer_id"] for w in wafers_1] == ["W-A1", "W-A2"] and wafers_1 == wafers_2
+    wafers_1[0]["wafer_id"] = "MUTATED"
+    assert store.list_wafers("LOT-A")[0]["wafer_id"] == "W-A1"
+    assert connect_calls == 3
+
+    # Boundary: unknown lot_id returns [] without polluting or evicting _LOT_WAFERS_CACHE
+    cache_keys_before = set(YmsDuckDBStore._LOT_WAFERS_CACHE.keys())
+    assert store.list_wafers("NO-SUCH-LOT-999") == []
+    assert set(YmsDuckDBStore._LOT_WAFERS_CACHE.keys()) == cache_keys_before
+
+    # Disk update invalidates lots/wafers caches automatically
+    conn = duckdb.connect(str(db_path))
+    conn.execute(
+        "INSERT INTO wafers VALUES ('W-B1', 'LOT-B', 1, 'PROD-B', 96.5, 700, 24, FALSE, 'none', FALSE, '2026-12-26', '[]', ?)",
+        [json.dumps([0.0, 0.0, 1.0, 0.0])],
+    )
+    conn.close()
+    lots_after = store.list_lots()
+    assert [l["lot_id"] for l in lots_after] == ["LOT-A", "LOT-B"]
+
+    # Negative: missing & corrupt DuckDB never cache ready=True; replacing with valid DB recovers cleanly
+    corrupt_path = tmp_path / "corrupt_then_valid.duckdb"
+    corrupt_store = YmsDuckDBStore(corrupt_path)
+    assert corrupt_store.is_ready() is False
+    corrupt_path.write_text("not-a-valid-duckdb-file", encoding="utf-8")
+    assert corrupt_store.is_ready() is False
+    corrupt_path.unlink()
+    _create_wafers_duckdb(corrupt_path, [("W-OK", "LOT-OK", 98.0, "none", False, json.dumps([1.0, 0.0]))])
+    assert corrupt_store.is_ready() is True
+
+    # 3. Single-connection commonality + wafer routing parity & stream_yms_analysis integration
+    real_ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    expected_comm = run_lot_commonality_analysis(real_ddb, lot_id="LOT-202612-01", top_k=6)
+    expected_routing = real_ddb.get_wafer_routing("LOT-202612-01-W01")
+
+    real_orig_connect = real_ddb._connect
+    real_connects = 0
+
+    def _counting_real_connect():
+        nonlocal real_connects
+        real_connects += 1
+        return real_orig_connect()
+
+    monkeypatch.setattr(real_ddb, "_connect", _counting_real_connect)
+    merged_comm, merged_routing = run_lot_commonality_with_wafer_routing(
+        real_ddb, lot_id="LOT-202612-01", wafer_id="LOT-202612-01-W01", top_k=6
+    )
+    assert real_connects == 1
+    assert merged_comm == expected_comm
+    assert merged_routing == expected_routing
+
+    # Verify stream_yms_analysis uses single DuckDB connection for commonality + routing
+    sdb = YmsSqliteStore(tmp_path / "single_session.db")
+    cfg = replace(get_settings(), sqlite_path=sdb.db_path, deepseek_api_key="", vision_vlm_enabled=False)
+    rec = real_ddb.get_wafer_record("LOT-202612-01-W01")
+    assert rec is not None
+    real_connects = 0
+
+    async def _collect_events():
+        evts = []
+        async for ev in graph_mod.stream_yms_analysis(
+            wafer_map=rec["wafer_map"],
+            wafer_id="LOT-202612-01-W01",
+            lot_id="LOT-202612-01",
+            settings=cfg,
+            duckdb_store=real_ddb,
+            sqlite_store=sdb,
+        ):
+            evts.append(ev)
+        return evts
+
+    events = asyncio.run(_collect_events())
+    done_ev = next(e["data"] for e in events if e["event"] == "done")
+    assert done_ev["analysis_id"]
+    assert real_connects == 1  # commonality + wafer_routing fetched together in 1 DuckDB connection
+
+    # 4. SQLite _connect_autocommit PRAGMA parity + single-session /api/yms/analyses & /api/yms/cases + Write->Read-back
+    auto_conn = sdb._connect_autocommit()
+    try:
+        assert int(auto_conn.execute("PRAGMA cache_size").fetchone()[0]) == -4000
+        assert int(auto_conn.execute("PRAGMA synchronous").fetchone()[0]) == 1  # NORMAL
+    finally:
+        auto_conn.close()
+
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+
+    orig_sdb_connect = sdb._connect
+    sdb_connects = 0
+
+    def _counting_sdb_connect():
+        nonlocal sdb_connects
+        sdb_connects += 1
+        return orig_sdb_connect()
+
+    monkeypatch.setattr(sdb, "_connect", _counting_sdb_connect)
+    client = TestClient(app)
+
+    # Confirm the freshly analyzed wafer (Write -> Read-Back) via autocommit transaction
+    rev_resp = client.post(f"/api/yms/analyses/{done_ev['analysis_id']}/review", json={"decision": "confirmed"})
+    assert rev_resp.status_code == 200
+    created_case_id = rev_resp.json()["case_id"]
+    assert created_case_id
+
+    sdb_connects = 0
+    analyses_resp = client.get("/api/yms/analyses?limit=10")
+    assert analyses_resp.status_code == 200
+    assert sdb_connects == 1  # single SQLite session for list + summary
+    analyses_body = analyses_resp.json()
+    assert analyses_body["summary"]["confirmed_count"] == 1
+    assert analyses_body["analyses"][0]["analysis_id"] == done_ev["analysis_id"]
+    assert analyses_body["analyses"][0]["linked_case_id"] == created_case_id
+
+    sdb_connects = 0
+    cases_resp = client.get("/api/yms/cases?status=all")
+    assert cases_resp.status_code == 200
+    assert sdb_connects == 1  # single SQLite session for cases + counts
+    cases_body = cases_resp.json()
+    assert cases_body["active_count"] == 1
+    assert cases_body["cases"][0]["case_id"] == created_case_id

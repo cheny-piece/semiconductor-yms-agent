@@ -13,7 +13,11 @@ import numpy as np
 from app.agent.knowledge import compact_documents_for_llm, search_knowledge_and_cases
 from app.agent.tools import DUCKDB_SCHEMA_HINT, YmsToolExecutor, build_tool_schemas
 from app.agent.verifier import build_deterministic_fallback_report, collect_valid_entities, verify_report
-from app.analytics.commonality import run_lot_commonality_analysis
+from app.analytics.commonality import (
+    run_lot_commonality_analysis,
+    run_lot_commonality_with_wafer_routing,
+)
+_DEFAULT_RUN_LOT_COMMONALITY = run_lot_commonality_analysis
 from app.analytics.duckdb_store import YmsDuckDBStore
 from app.config import Settings, get_settings
 from app.db.sqlite_store import YmsSqliteStore
@@ -325,8 +329,21 @@ async def stream_yms_analysis(
     # --- Node 3: Deterministic MES Commonality Analysis ---
     yield {"event": "stage", "data": {"analysis_id": analysis_id, "node": "commonality_engine", "message": f"正在对批次 {lot_id} 执行 Fisher 精确检验共性归因..."}}
     if lot_id and lot_id != "CUSTOM_UPLOAD":
-        commonality = await asyncio.to_thread(run_lot_commonality_analysis, ddb, lot_id=lot_id, top_k=6)
-        wafer_routing = await asyncio.to_thread(ddb.get_wafer_routing, wafer_id)
+        if (
+            run_lot_commonality_analysis is _DEFAULT_RUN_LOT_COMMONALITY
+            and type(ddb).get_wafer_routing is YmsDuckDBStore.get_wafer_routing
+            and "get_wafer_routing" not in getattr(ddb, "__dict__", {})
+        ):
+            commonality, wafer_routing = await asyncio.to_thread(
+                run_lot_commonality_with_wafer_routing,
+                ddb,
+                lot_id=lot_id,
+                wafer_id=wafer_id,
+                top_k=6,
+            )
+        else:
+            commonality = await asyncio.to_thread(run_lot_commonality_analysis, ddb, lot_id=lot_id, top_k=6)
+            wafer_routing = await asyncio.to_thread(ddb.get_wafer_routing, wafer_id)
     else:
         commonality = {
             "lot_id": lot_id,

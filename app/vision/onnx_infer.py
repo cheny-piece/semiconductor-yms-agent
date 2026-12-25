@@ -49,8 +49,15 @@ class WaferOnnxClassifier:
                 self.classes = list(DEFECT_CLASSES)
 
         opts = ort.SessionOptions()
-        opts.intra_op_num_threads = 2
+        opts.intra_op_num_threads = 1
         opts.inter_op_num_threads = 1
+        opts.enable_cpu_mem_arena = False
+        opts.enable_mem_pattern = False
+        try:
+            opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        except Exception:
+            pass
+        self.session_options = opts
         self.session = ort.InferenceSession(
             str(model_path),
             sess_options=opts,

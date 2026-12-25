@@ -297,14 +297,7 @@ async def list_analyses(
 ) -> dict[str, Any]:
     sdb = YmsSqliteStore.from_settings()
     filter_status = status if status in {"pending_review", "confirmed", "rejected", "fast_pass"} else None
-
-    def _query() -> dict[str, Any]:
-        return {
-            "analyses": sdb.list_recent_analyses(limit=limit, status=filter_status),
-            "summary": sdb.get_audit_summary(),
-        }
-
-    return await asyncio.to_thread(_query)
+    return await asyncio.to_thread(sdb.list_analyses_with_summary, limit=limit, status=filter_status)
 
 
 @app.get("/api/yms/analyses/bad-cases.jsonl", response_class=PlainTextResponse)
@@ -384,17 +377,7 @@ async def list_cases(
 ) -> dict[str, Any]:
     sdb = YmsSqliteStore.from_settings()
     allowed = status if status in {"active", "revoked", "all"} else "all"
-
-    def _query() -> dict[str, Any]:
-        cases = sdb.list_verified_cases(limit=limit, status=allowed)
-        counts = sdb.get_verified_case_counts()
-        return {
-            "cases": cases,
-            "active_count": counts["active_count"],
-            "revoked_count": counts["revoked_count"],
-        }
-
-    return await asyncio.to_thread(_query)
+    return await asyncio.to_thread(sdb.list_cases_with_counts, limit=limit, status=allowed)
 
 
 @app.post("/api/yms/cases/{case_id}/revoke")

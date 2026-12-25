@@ -20,10 +20,16 @@ class YmsDuckDBStore:
 
     _FEATURE_CACHE_LOCK = threading.Lock()
     _FEATURE_MATRIX_CACHE: OrderedDict[
-        tuple[str, int, int, int, int],
+        tuple[str, int, int, int, int, int],
         dict[int, tuple[np.ndarray, list[dict[str, Any]]]],
     ] = OrderedDict()
+    _LOTS_CACHE: OrderedDict[tuple[str, int, int, int, int, int], list[dict[str, Any]]] = OrderedDict()
+    _LOT_WAFERS_CACHE: OrderedDict[
+        tuple[tuple[str, int, int, int, int, int], str], list[dict[str, Any]]
+    ] = OrderedDict()
+    _READY_CACHE: OrderedDict[tuple[str, int, int, int, int, int], bool] = OrderedDict()
     _MAX_FEATURE_CACHE_ENTRIES = 8
+    _MAX_METADATA_CACHE_ENTRIES = 32
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -33,6 +39,15 @@ class YmsDuckDBStore:
         """Clear the in-process wafer feature matrix cache."""
         with cls._FEATURE_CACHE_LOCK:
             cls._FEATURE_MATRIX_CACHE.clear()
+
+    @classmethod
+    def clear_caches(cls) -> None:
+        """Clear all in-process DuckDB read-only metadata, readiness, and feature caches."""
+        with cls._FEATURE_CACHE_LOCK:
+            cls._FEATURE_MATRIX_CACHE.clear()
+            cls._LOTS_CACHE.clear()
+            cls._LOT_WAFERS_CACHE.clear()
+            cls._READY_CACHE.clear()
 
     @classmethod
     def from_settings(cls, settings: Settings | None = None) -> YmsDuckDBStore:
@@ -46,18 +61,32 @@ class YmsDuckDBStore:
             )
         conn = duckdb.connect(str(self.db_path), read_only=True)
         conn.execute("SET memory_limit='256MB'")
-        conn.execute("SET threads=2")
+        conn.execute("SET threads=1")
         return conn
 
     def is_ready(self) -> bool:
-        if not self.db_path.exists():
+        try:
+            sig = self._db_file_signature()
+        except (FileNotFoundError, OSError):
             return False
+
+        with self._FEATURE_CACHE_LOCK:
+            if self._READY_CACHE.get(sig) is True:
+                self._READY_CACHE.move_to_end(sig)
+                return True
+
         try:
             with self._connect() as conn:
-                conn.execute("SELECT COUNT(*) FROM v_wafer_summary").fetchone()
-            return True
+                conn.execute("SELECT 1 FROM v_wafer_summary LIMIT 1").fetchone()
         except Exception:
             return False
+
+        with self._FEATURE_CACHE_LOCK:
+            self._READY_CACHE[sig] = True
+            self._READY_CACHE.move_to_end(sig)
+            while len(self._READY_CACHE) > self._MAX_FEATURE_CACHE_ENTRIES:
+                self._READY_CACHE.popitem(last=False)
+        return True
 
     def execute_readonly_sql(self, raw_sql: str, max_limit: int = 50) -> dict[str, Any]:
         validated = validate_and_rewrite_sql(raw_sql, max_limit=max_limit)
@@ -94,6 +123,13 @@ class YmsDuckDBStore:
         }
 
     def list_lots(self) -> list[dict[str, Any]]:
+        sig = self._db_file_signature()
+        with self._FEATURE_CACHE_LOCK:
+            cached = self._LOTS_CACHE.get(sig)
+            if cached is not None:
+                self._LOTS_CACHE.move_to_end(sig)
+                return [dict(r) for r in cached]
+
         sql = """
         SELECT
             lot_id,
@@ -110,9 +146,24 @@ class YmsDuckDBStore:
         with self._connect() as conn:
             cur = conn.execute(sql)
             cols = [d[0] for d in cur.description]
-            return [dict(zip(cols, r)) for r in cur.fetchall()]
+            rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+
+        with self._FEATURE_CACHE_LOCK:
+            self._LOTS_CACHE[sig] = rows
+            self._LOTS_CACHE.move_to_end(sig)
+            while len(self._LOTS_CACHE) > self._MAX_FEATURE_CACHE_ENTRIES:
+                self._LOTS_CACHE.popitem(last=False)
+        return [dict(r) for r in rows]
 
     def list_wafers(self, lot_id: str) -> list[dict[str, Any]]:
+        sig = self._db_file_signature()
+        cache_key = (sig, str(lot_id))
+        with self._FEATURE_CACHE_LOCK:
+            cached = self._LOT_WAFERS_CACHE.get(cache_key)
+            if cached is not None:
+                self._LOT_WAFERS_CACHE.move_to_end(cache_key)
+                return [dict(r) for r in cached]
+
         sql = """
         SELECT
             wafer_id, lot_id, slot_no, product_code, yield_pct,
@@ -125,7 +176,15 @@ class YmsDuckDBStore:
         with self._connect() as conn:
             cur = conn.execute(sql, [lot_id])
             cols = [d[0] for d in cur.description]
-            return [dict(zip(cols, r)) for r in cur.fetchall()]
+            rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+
+        if rows:
+            with self._FEATURE_CACHE_LOCK:
+                self._LOT_WAFERS_CACHE[cache_key] = rows
+                self._LOT_WAFERS_CACHE.move_to_end(cache_key)
+                while len(self._LOT_WAFERS_CACHE) > self._MAX_METADATA_CACHE_ENTRIES:
+                    self._LOT_WAFERS_CACHE.popitem(last=False)
+        return [dict(r) for r in rows]
 
     _WAFER_RECORD_COLS = (
         "wafer_id", "lot_id", "slot_no", "product_code", "yield_pct",
@@ -227,7 +286,7 @@ class YmsDuckDBStore:
             cols = [d[0] for d in cur.description]
             return [dict(zip(cols, r)) for r in cur.fetchall()]
 
-    def _db_file_signature(self) -> tuple[str, int, int, int, int]:
+    def _db_file_signature(self) -> tuple[str, int, int, int, int, int]:
         if not self.db_path.exists():
             raise FileNotFoundError(
                 f"DuckDB database not found at {self.db_path}. Run `python -m scripts.seed_yms_db` first."
@@ -239,7 +298,14 @@ class YmsDuckDBStore:
             wal_sig = (int(wst.st_mtime_ns), int(wst.st_size))
         else:
             wal_sig = (0, 0)
-        return (str(self.db_path.resolve()), int(st.st_mtime_ns), int(st.st_size), wal_sig[0], wal_sig[1])
+        return (
+            str(self.db_path.resolve()),
+            int(st.st_mtime_ns),
+            int(st.st_size),
+            int(st.st_ctime_ns),
+            wal_sig[0],
+            wal_sig[1],
+        )
 
     def _get_feature_matrix_by_dim(self) -> dict[int, tuple[np.ndarray, list[dict[str, Any]]]]:
         sig = self._db_file_signature()

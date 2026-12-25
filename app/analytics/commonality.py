@@ -98,49 +98,30 @@ def _evaluate_chamber_in_universe(
     }
 
 
-def run_lot_commonality_analysis(
-    store: YmsDuckDBStore,
+def _compute_lot_commonality(
     lot_id: str,
+    wafer_rows: list[tuple[Any, ...]],
+    routing_rows: list[tuple[Any, ...]],
     top_k: int = 6,
 ) -> dict[str, Any]:
-    """Run Fisher's exact test with BH-FDR correction and composite dual-chamber unmasking."""
-    with store._connect() as conn:
-        wafer_rows = conn.execute(
-            """
-            SELECT wafer_id, yield_pct, is_abnormal
-            FROM v_wafer_summary
-            WHERE lot_id = ?
-            """,
-            [lot_id],
-        ).fetchall()
-
-        if not wafer_rows:
-            return {
-                "lot_id": lot_id,
-                "total_wafers": 0,
-                "abnormal_wafers": 0,
-                "normal_wafers": 0,
-                "tested_chambers": 0,
-                "fdr_method": "benjamini_hochberg",
-                "composite_unmasked": False,
-                "suspects": [],
-            }
-
-        wafer_info = {
-            str(wid): {"yield_pct": _safe_yield_float(yld), "is_abnormal": bool(abn)}
-            for wid, yld, abn in wafer_rows
+    if not wafer_rows:
+        return {
+            "lot_id": lot_id,
+            "total_wafers": 0,
+            "abnormal_wafers": 0,
+            "normal_wafers": 0,
+            "tested_chambers": 0,
+            "fdr_method": "benjamini_hochberg",
+            "composite_unmasked": False,
+            "suspects": [],
         }
-        abn_set = {w for w, info in wafer_info.items() if info["is_abnormal"]}
-        norm_set = {w for w, info in wafer_info.items() if not info["is_abnormal"]}
 
-        routing_rows = conn.execute(
-            """
-            SELECT wafer_id, step_seq, step_id, tool_id, chamber_id
-            FROM v_lot_routing
-            WHERE lot_id = ?
-            """,
-            [lot_id],
-        ).fetchall()
+    wafer_info = {
+        str(wid): {"yield_pct": _safe_yield_float(yld), "is_abnormal": bool(abn)}
+        for wid, yld, abn in wafer_rows
+    }
+    abn_set = {w for w, info in wafer_info.items() if info["is_abnormal"]}
+    norm_set = {w for w, info in wafer_info.items() if not info["is_abnormal"]}
 
     chamber_wafers: dict[tuple[int, str, str, str], set[str]] = {}
     for wid, step_seq, step_id, tool_id, chamber_id in routing_rows:
@@ -346,3 +327,76 @@ def run_lot_commonality_analysis(
         "composite_unmasked": composite_unmasked,
         "suspects": top_suspects,
     }
+
+
+def run_lot_commonality_analysis(
+    store: YmsDuckDBStore,
+    lot_id: str,
+    top_k: int = 6,
+) -> dict[str, Any]:
+    """Run Fisher's exact test with BH-FDR correction and composite dual-chamber unmasking."""
+    with store._connect() as conn:
+        wafer_rows = conn.execute(
+            """
+            SELECT wafer_id, yield_pct, is_abnormal
+            FROM v_wafer_summary
+            WHERE lot_id = ?
+            """,
+            [lot_id],
+        ).fetchall()
+        routing_rows = (
+            conn.execute(
+                """
+                SELECT wafer_id, step_seq, step_id, tool_id, chamber_id
+                FROM v_lot_routing
+                WHERE lot_id = ?
+                """,
+                [lot_id],
+            ).fetchall()
+            if wafer_rows
+            else []
+        )
+    return _compute_lot_commonality(lot_id, wafer_rows, routing_rows, top_k=top_k)
+
+
+def run_lot_commonality_with_wafer_routing(
+    store: YmsDuckDBStore,
+    lot_id: str,
+    wafer_id: str,
+    top_k: int = 6,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Run lot commonality and fetch a single wafer's full MES routing in one DuckDB connection."""
+    with store._connect() as conn:
+        wafer_rows = conn.execute(
+            """
+            SELECT wafer_id, yield_pct, is_abnormal
+            FROM v_wafer_summary
+            WHERE lot_id = ?
+            """,
+            [lot_id],
+        ).fetchall()
+        routing_rows = (
+            conn.execute(
+                """
+                SELECT wafer_id, step_seq, step_id, tool_id, chamber_id
+                FROM v_lot_routing
+                WHERE lot_id = ?
+                """,
+                [lot_id],
+            ).fetchall()
+            if wafer_rows
+            else []
+        )
+        cur = conn.execute(
+            """
+            SELECT step_seq, step_id, tool_id, chamber_id, recipe_id, process_time
+            FROM v_lot_routing
+            WHERE wafer_id = ?
+            ORDER BY step_seq
+            """,
+            [wafer_id],
+        )
+        cols = [d[0] for d in cur.description]
+        wafer_routing = [dict(zip(cols, r)) for r in cur.fetchall()]
+    commonality = _compute_lot_commonality(lot_id, wafer_rows, routing_rows, top_k=top_k)
+    return commonality, wafer_routing

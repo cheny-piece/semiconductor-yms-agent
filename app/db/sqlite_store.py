@@ -80,6 +80,16 @@ class YmsSqliteStore:
         conn.execute("PRAGMA cache_size=-4000;")
         return conn
 
+    def _connect_autocommit(self) -> sqlite3.Connection:
+        """Open an explicit-transaction SQLite connection with the same bounded memory/sync PRAGMAs."""
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=10000;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
+        conn.execute("PRAGMA cache_size=-4000;")
+        return conn
+
     @contextmanager
     def _session(self) -> Iterator[sqlite3.Connection]:
         """Context manager that commits/rolls back and deterministically closes the SQLite connection."""
@@ -191,10 +201,8 @@ class YmsSqliteStore:
         safe_tokens = _safe_nonneg_int(tokens)
         today = date.today().isoformat()
         col = "llm_calls" if kind == "llm" else "vlm_calls"
-        conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
+        conn = self._connect_autocommit()
         try:
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout=10000;")
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "INSERT OR IGNORE INTO daily_usage (usage_date, llm_calls, vlm_calls, total_tokens) VALUES (?, 0, 0, 0)",
@@ -290,78 +298,85 @@ class YmsSqliteStore:
             rec["usage"] = _safe_json_loads(rec.pop("usage_json", None), dict, dict)
             return rec
 
-    def list_recent_analyses(self, limit: int = 20, status: str | None = None) -> list[dict[str, Any]]:
+    def _list_recent_analyses_conn(
+        self,
+        conn: sqlite3.Connection,
+        limit: int = 20,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
         allowed_statuses = {"pending_review", "confirmed", "rejected", "fast_pass"}
+        base_sql = """
+            SELECT a.analysis_id, a.wafer_id, a.lot_id, a.vision_route, a.final_pattern,
+                   a.yield_pct, a.status, a.rejection_reason, a.reviewer_note,
+                   a.report_json, a.created_at,
+                   (
+                       SELECT vc.case_id FROM verified_cases vc
+                       WHERE a.status = 'confirmed' AND vc.analysis_id = a.analysis_id
+                       ORDER BY CASE WHEN vc.status = 'active' THEN 0 ELSE 1 END, vc.created_at DESC
+                       LIMIT 1
+                   ) AS linked_case_id
+            FROM analyses a
+        """
+        if status in allowed_statuses:
+            rows = conn.execute(
+                base_sql + " WHERE a.status = ? ORDER BY a.created_at DESC LIMIT ?",
+                (status, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                base_sql + " ORDER BY a.created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+
+        results: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            rep = _safe_json_loads(item.pop("report_json", None), dict, dict)
+            hyps = rep.get("root_cause_hypotheses")
+            hyps_list = hyps if isinstance(hyps, list) else []
+            top_h = hyps_list[0] if hyps_list and isinstance(hyps_list[0], dict) else {}
+            raw_eight_d = rep.get("eight_d_draft")
+            eight_d = raw_eight_d if isinstance(raw_eight_d, dict) else {}
+            d5 = eight_d.get("d5_corrective_actions") or []
+            cited = rep.get("cited_evidence_ids")
+            item["executive_summary"] = str(rep.get("executive_summary") or "")
+            item["root_step"] = str(top_h.get("step_id") or "")
+            item["root_tool"] = str(top_h.get("tool_id") or "")
+            item["root_chamber"] = str(top_h.get("chamber_id") or "")
+            item["d5_actions"] = d5 if isinstance(d5, list) else [str(d5)]
+            item["cited_evidence_ids"] = cited if isinstance(cited, list) else []
+            results.append(item)
+        return results
+
+    def list_recent_analyses(self, limit: int = 20, status: str | None = None) -> list[dict[str, Any]]:
         with self._session() as conn:
-            base_sql = """
-                SELECT a.analysis_id, a.wafer_id, a.lot_id, a.vision_route, a.final_pattern,
-                       a.yield_pct, a.status, a.rejection_reason, a.reviewer_note,
-                       a.report_json, a.created_at,
-                       (
-                           SELECT vc.case_id FROM verified_cases vc
-                           WHERE a.status = 'confirmed' AND vc.analysis_id = a.analysis_id
-                           ORDER BY CASE WHEN vc.status = 'active' THEN 0 ELSE 1 END, vc.created_at DESC
-                           LIMIT 1
-                       ) AS linked_case_id
-                FROM analyses a
+            return self._list_recent_analyses_conn(conn, limit=limit, status=status)
+
+    def _get_audit_summary_conn(self, conn: sqlite3.Connection) -> dict[str, Any]:
+        status_rows = conn.execute(
+            "SELECT status, COUNT(*) AS cnt FROM analyses GROUP BY status"
+        ).fetchall()
+        counts = {str(r["status"]): int(r["cnt"]) for r in status_rows}
+        total = sum(counts.values())
+        pending = counts.get("pending_review", 0)
+        confirmed = counts.get("confirmed", 0)
+        rejected = counts.get("rejected", 0)
+        fast_pass = counts.get("fast_pass", 0)
+        reviewed = confirmed + rejected
+        acceptance_rate = round((confirmed / reviewed) * 100.0, 1) if reviewed > 0 else None
+        fast_pass_rate = round((fast_pass / total) * 100.0, 1) if total > 0 else 0.0
+
+        reason_rows = conn.execute(
             """
-            if status in allowed_statuses:
-                rows = conn.execute(
-                    base_sql + " WHERE a.status = ? ORDER BY a.created_at DESC LIMIT ?",
-                    (status, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    base_sql + " ORDER BY a.created_at DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()
-
-            results: list[dict[str, Any]] = []
-            for r in rows:
-                item = dict(r)
-                rep = _safe_json_loads(item.pop("report_json", None), dict, dict)
-                hyps = rep.get("root_cause_hypotheses")
-                hyps_list = hyps if isinstance(hyps, list) else []
-                top_h = hyps_list[0] if hyps_list and isinstance(hyps_list[0], dict) else {}
-                raw_eight_d = rep.get("eight_d_draft")
-                eight_d = raw_eight_d if isinstance(raw_eight_d, dict) else {}
-                d5 = eight_d.get("d5_corrective_actions") or []
-                cited = rep.get("cited_evidence_ids")
-                item["executive_summary"] = str(rep.get("executive_summary") or "")
-                item["root_step"] = str(top_h.get("step_id") or "")
-                item["root_tool"] = str(top_h.get("tool_id") or "")
-                item["root_chamber"] = str(top_h.get("chamber_id") or "")
-                item["d5_actions"] = d5 if isinstance(d5, list) else [str(d5)]
-                item["cited_evidence_ids"] = cited if isinstance(cited, list) else []
-                results.append(item)
-            return results
-
-    def get_audit_summary(self) -> dict[str, Any]:
-        with self._session() as conn:
-            status_rows = conn.execute(
-                "SELECT status, COUNT(*) AS cnt FROM analyses GROUP BY status"
-            ).fetchall()
-            counts = {str(r["status"]): int(r["cnt"]) for r in status_rows}
-            total = sum(counts.values())
-            pending = counts.get("pending_review", 0)
-            confirmed = counts.get("confirmed", 0)
-            rejected = counts.get("rejected", 0)
-            fast_pass = counts.get("fast_pass", 0)
-            reviewed = confirmed + rejected
-            acceptance_rate = round((confirmed / reviewed) * 100.0, 1) if reviewed > 0 else None
-            fast_pass_rate = round((fast_pass / total) * 100.0, 1) if total > 0 else 0.0
-
-            reason_rows = conn.execute(
-                """
-                SELECT COALESCE(NULLIF(TRIM(rejection_reason), ''), '未填写原因') AS reason,
-                       COUNT(*) AS cnt
-                FROM analyses
-                WHERE status = 'rejected'
-                GROUP BY reason
-                ORDER BY cnt DESC, reason ASC
-                """
-            ).fetchall()
-            breakdown = [{"reason": str(r["reason"]), "count": int(r["cnt"])} for r in reason_rows]
+            SELECT COALESCE(NULLIF(TRIM(rejection_reason), ''), '未填写原因') AS reason,
+                   COUNT(*) AS cnt
+            FROM analyses
+            WHERE status = 'rejected'
+            GROUP BY reason
+            ORDER BY cnt DESC, reason ASC
+            """
+        ).fetchall()
+        breakdown = [{"reason": str(r["reason"]), "count": int(r["cnt"])} for r in reason_rows]
 
         return {
             "total_analyses": total,
@@ -374,6 +389,18 @@ class YmsSqliteStore:
             "fast_pass_rate_pct": fast_pass_rate,
             "rejection_breakdown": breakdown,
         }
+
+    def get_audit_summary(self) -> dict[str, Any]:
+        with self._session() as conn:
+            return self._get_audit_summary_conn(conn)
+
+    def list_analyses_with_summary(self, limit: int = 20, status: str | None = None) -> dict[str, Any]:
+        """Fetch recent analyses and audit summary in a single SQLite session."""
+        with self._session() as conn:
+            return {
+                "analyses": self._list_recent_analyses_conn(conn, limit=limit, status=status),
+                "summary": self._get_audit_summary_conn(conn),
+            }
 
     def list_rejected_bad_cases(self, limit: int = 200) -> list[dict[str, Any]]:
         safe_limit = max(1, min(int(limit), 500))
@@ -445,11 +472,8 @@ class YmsSqliteStore:
         # Execute read-check-write inside a single BEGIN IMMEDIATE transaction so concurrent
         # review submissions cannot double-increment hit_count, insert duplicate CASE-* rows,
         # or leave active verified_cases behind when a confirmed analysis is later rejected.
-        conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
+        conn = self._connect_autocommit()
         try:
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout=10000;")
-            conn.execute("PRAGMA synchronous=NORMAL;")
             conn.execute("BEGIN IMMEDIATE")
 
             row = conn.execute(
@@ -694,73 +718,95 @@ class YmsSqliteStore:
             "updated_at": now,
         }
 
-    def list_verified_cases(self, limit: int = 30, status: str = "active") -> list[dict[str, Any]]:
+    def _list_verified_cases_conn(
+        self,
+        conn: sqlite3.Connection,
+        limit: int = 30,
+        status: str = "active",
+    ) -> list[dict[str, Any]]:
         safe_limit = 30 if isinstance(limit, bool) else max(1, min(int(limit), 200))
-        with self._session() as conn:
-            if status == "all":
-                # Query active and revoked buckets independently so >limit active cases never mask the revoked tab.
-                active_rows = conn.execute(
-                    """
-                    SELECT * FROM verified_cases
-                    WHERE COALESCE(NULLIF(TRIM(status), ''), 'active') = 'active'
-                    ORDER BY hit_count DESC, created_at DESC
-                    LIMIT ?
-                    """,
-                    (safe_limit,),
-                ).fetchall()
-                revoked_rows = conn.execute(
-                    """
-                    SELECT * FROM verified_cases
-                    WHERE status = 'revoked'
-                    ORDER BY COALESCE(revoked_at, created_at) DESC, created_at DESC
-                    LIMIT ?
-                    """,
-                    (safe_limit,),
-                ).fetchall()
-                return [dict(r) for r in active_rows] + [dict(r) for r in revoked_rows]
-            if status == "active":
-                rows = conn.execute(
-                    """
-                    SELECT * FROM verified_cases
-                    WHERE COALESCE(NULLIF(TRIM(status), ''), 'active') = 'active'
-                    ORDER BY hit_count DESC, created_at DESC
-                    LIMIT ?
-                    """,
-                    (safe_limit,),
-                ).fetchall()
-            elif status == "revoked":
-                rows = conn.execute(
-                    """
-                    SELECT * FROM verified_cases
-                    WHERE status = 'revoked'
-                    ORDER BY COALESCE(revoked_at, created_at) DESC, created_at DESC
-                    LIMIT ?
-                    """,
-                    (safe_limit,),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM verified_cases WHERE status = ? ORDER BY hit_count DESC, created_at DESC LIMIT ?",
-                    (status, safe_limit),
-                ).fetchall()
-            return [dict(r) for r in rows]
-
-    def get_verified_case_counts(self) -> dict[str, int]:
-        """Return active and revoked verified_cases counts via SQL COUNT aggregation."""
-        with self._session() as conn:
+        if status == "all":
+            # Query active and revoked buckets independently so >limit active cases never mask the revoked tab.
+            active_rows = conn.execute(
+                """
+                SELECT * FROM verified_cases
+                WHERE COALESCE(NULLIF(TRIM(status), ''), 'active') = 'active'
+                ORDER BY hit_count DESC, created_at DESC
+                LIMIT ?
+                """,
+                (safe_limit,),
+            ).fetchall()
+            revoked_rows = conn.execute(
+                """
+                SELECT * FROM verified_cases
+                WHERE status = 'revoked'
+                ORDER BY COALESCE(revoked_at, created_at) DESC, created_at DESC
+                LIMIT ?
+                """,
+                (safe_limit,),
+            ).fetchall()
+            return [dict(r) for r in active_rows] + [dict(r) for r in revoked_rows]
+        if status == "active":
             rows = conn.execute(
                 """
-                SELECT COALESCE(NULLIF(TRIM(status), ''), 'active') AS status_key,
-                       COUNT(*) AS cnt
-                FROM verified_cases
-                GROUP BY COALESCE(NULLIF(TRIM(status), ''), 'active')
-                """
+                SELECT * FROM verified_cases
+                WHERE COALESCE(NULLIF(TRIM(status), ''), 'active') = 'active'
+                ORDER BY hit_count DESC, created_at DESC
+                LIMIT ?
+                """,
+                (safe_limit,),
             ).fetchall()
+        elif status == "revoked":
+            rows = conn.execute(
+                """
+                SELECT * FROM verified_cases
+                WHERE status = 'revoked'
+                ORDER BY COALESCE(revoked_at, created_at) DESC, created_at DESC
+                LIMIT ?
+                """,
+                (safe_limit,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM verified_cases WHERE status = ? ORDER BY hit_count DESC, created_at DESC LIMIT ?",
+                (status, safe_limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_verified_cases(self, limit: int = 30, status: str = "active") -> list[dict[str, Any]]:
+        with self._session() as conn:
+            return self._list_verified_cases_conn(conn, limit=limit, status=status)
+
+    def _get_verified_case_counts_conn(self, conn: sqlite3.Connection) -> dict[str, int]:
+        rows = conn.execute(
+            """
+            SELECT COALESCE(NULLIF(TRIM(status), ''), 'active') AS status_key,
+                   COUNT(*) AS cnt
+            FROM verified_cases
+            GROUP BY COALESCE(NULLIF(TRIM(status), ''), 'active')
+            """
+        ).fetchall()
         counts = {str(r["status_key"]): int(r["cnt"]) for r in rows}
         return {
             "active_count": counts.get("active", 0),
             "revoked_count": counts.get("revoked", 0),
         }
+
+    def get_verified_case_counts(self) -> dict[str, int]:
+        """Return active and revoked verified_cases counts via SQL COUNT aggregation."""
+        with self._session() as conn:
+            return self._get_verified_case_counts_conn(conn)
+
+    def list_cases_with_counts(self, limit: int = 50, status: str = "all") -> dict[str, Any]:
+        """Fetch verified cases and active/revoked totals in a single SQLite session."""
+        with self._session() as conn:
+            cases = self._list_verified_cases_conn(conn, limit=limit, status=status)
+            counts = self._get_verified_case_counts_conn(conn)
+            return {
+                "cases": cases,
+                "active_count": counts["active_count"],
+                "revoked_count": counts["revoked_count"],
+            }
 
     def revoke_verified_case(self, case_id: str, reason: str = "误操作或结论已过时") -> dict[str, Any]:
         now = _utc_now()
