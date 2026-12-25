@@ -214,32 +214,119 @@ def _doc_corpus(doc: dict[str, Any]) -> str:
     )
 
 
-_CANONICAL_DEFECT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
-    (
-        doc["defect_type"].lower(),
-        re.compile(rf"(?<![a-z0-9_\-]){re.escape(doc['defect_type'].lower())}(?![a-z0-9_\-])"),
-    )
-    for doc in sorted(YMS_KNOWLEDGE_DOCS, key=lambda d: len(d["defect_type"]), reverse=True)
+_NON_DEFECT_SENTINELS: frozenset[str] = frozenset(
+    {"none", "null", "unknown", "n/a", "na", "无", "正常", "无缺陷"}
 )
 
 
+def _build_defect_alias_map() -> dict[str, str]:
+    alias_map: dict[str, str] = {}
+    for doc in YMS_KNOWLEDGE_DOCS:
+        canonical = doc["defect_type"].lower()
+        norm_dash = re.sub(r"[\s_]+", "-", canonical)
+        alias_map[canonical] = canonical
+        alias_map[norm_dash] = canonical
+        alias_map[norm_dash.replace("-", " ")] = canonical
+        alias_map[norm_dash.replace("-", "_")] = canonical
+        alias_map[norm_dash.replace("-", "")] = canonical
+        for alias in doc.get("aliases") or []:
+            low_alias = str(alias).strip().lower()
+            if low_alias:
+                alias_map[low_alias] = canonical
+                alias_map[re.sub(r"[\s_\-]+", "", low_alias)] = canonical
+    return alias_map
+
+
+_DEFECT_ALIAS_TO_CANONICAL: dict[str, str] = _build_defect_alias_map()
+
+
+def _normalize_defect_part(part: str) -> str | None:
+    cleaned = part.strip().lower()
+    if not cleaned or cleaned in _NON_DEFECT_SENTINELS:
+        return None
+    direct = _DEFECT_ALIAS_TO_CANONICAL.get(cleaned)
+    if direct:
+        return direct
+    dash_norm = re.sub(r"[\s_]+", "-", cleaned)
+    if dash_norm in _DEFECT_ALIAS_TO_CANONICAL:
+        return _DEFECT_ALIAS_TO_CANONICAL[dash_norm]
+    compact = re.sub(r"[\s_\-]+", "", cleaned)
+    if compact in _DEFECT_ALIAS_TO_CANONICAL:
+        return _DEFECT_ALIAS_TO_CANONICAL[compact]
+    return None
+
+
+def _parse_defect_parts(raw: str) -> set[str]:
+    """Parse canonical defect types from English variants, Chinese aliases, and composite labels."""
+    text = str(raw or "").strip().lower()
+    if not text:
+        return set()
+    parts: set[str] = set()
+    for seg in re.split(r"[+/,;、&|]+", text):
+        seg_clean = seg.strip()
+        if not seg_clean or seg_clean in _NON_DEFECT_SENTINELS:
+            continue
+        mapped = _normalize_defect_part(seg_clean)
+        if mapped:
+            parts.add(mapped)
+            continue
+        # Fallback: space-separated multiple defects (e.g. "Edge-Ring Scratch")
+        sub_tokens = [tok for tok in re.split(r"\s+", seg_clean) if tok and tok not in _NON_DEFECT_SENTINELS]
+        matched_any = False
+        for tok in sub_tokens:
+            sub_mapped = _normalize_defect_part(tok)
+            if sub_mapped:
+                parts.add(sub_mapped)
+                matched_any = True
+        if not matched_any:
+            parts.add(seg_clean)
+    return parts
+
+
+def _build_canonical_defect_patterns() -> tuple[tuple[str, re.Pattern[str]], ...]:
+    patterns: list[tuple[str, re.Pattern[str]]] = []
+    for doc in sorted(YMS_KNOWLEDGE_DOCS, key=lambda d: len(d["defect_type"]), reverse=True):
+        canonical = doc["defect_type"].lower()
+        if "-" in canonical:
+            left, right = canonical.split("-", 1)
+            pat_str = rf"(?<![a-z0-9_\-]){re.escape(left)}(?:[\s_\-]?){re.escape(right)}(?![a-z0-9_\-])"
+        else:
+            pat_str = rf"(?<![a-z0-9_\-]){re.escape(canonical)}(?![a-z0-9_\-])"
+        patterns.append((canonical, re.compile(pat_str)))
+    return tuple(patterns)
+
+
+_CANONICAL_DEFECT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = _build_canonical_defect_patterns()
+
+
 def _infer_defect_parts_from_query(query: str) -> set[str]:
-    """Detect exact boundary-delimited defect names in query when defect_type is omitted."""
+    """Detect exact boundary-delimited defect names (including space/underscore variants) in query."""
     low = query.strip().lower()
     if not low:
         return set()
-    return {name for name, pat in _CANONICAL_DEFECT_PATTERNS if pat.search(low)}
+    matched: set[str] = set()
+    covered_spans: list[tuple[int, int]] = []
+    for name, pat in _CANONICAL_DEFECT_PATTERNS:
+        for m in pat.finditer(low):
+            start, end = m.span()
+            if any(start >= cs and end <= ce for cs, ce in covered_spans):
+                continue
+            matched.add(name)
+            covered_spans.append((start, end))
+    return matched
 
 
 def _resolve_defect_filter(query: str, defect_type: str) -> tuple[set[str], list[str], set[str]]:
     """Compute effective exact defect parts and query-only terms/tokens stripped of defect sub-tokens."""
-    defect_low = defect_type.strip().lower()
-    defect_parts = {p.strip() for p in re.split(r"[+/,;\s]+", defect_low) if p.strip()}
+    defect_parts = _parse_defect_parts(defect_type)
     if not defect_parts:
         defect_parts = _infer_defect_parts_from_query(query)
-    defect_source = " ".join(sorted(defect_parts))
-    defect_terms = set(_extract_query_terms(defect_source)) if defect_source else set()
+    defect_source_parts = sorted(defect_parts)
+    if defect_type.strip() and defect_parts:
+        defect_source_parts.append(defect_type.strip().lower())
+    defect_source = " ".join(defect_source_parts)
     defect_tokens = _tokenize(defect_source, drop_stopwords=True) if defect_source else set()
+    defect_terms = (set(_extract_query_terms(defect_source)) | defect_tokens) if defect_source else set()
     query_only_terms = [t for t in _extract_query_terms(query) if t not in defect_terms]
     query_only_tokens = (_tokenize(query, drop_stopwords=True) or _tokenize(query, drop_stopwords=False)) - defect_tokens
     return defect_parts, query_only_terms, query_only_tokens
@@ -289,13 +376,14 @@ def search_rejected_pitfalls(
     """Retrieve negative-feedback pitfall warnings from human-rejected analyses to prevent repeat misdiagnoses."""
     if (sqlite_store is None and rejected_bad_cases is None) or int(top_k) <= 0:
         return []
-    combined = f"{query} {defect_type}".strip()
+    defect_parts, query_only_terms, query_only_tokens = _resolve_defect_filter(query, defect_type)
+    canonical_hint = " ".join(sorted(defect_parts))
+    combined = f"{query} {defect_type} {canonical_hint}".strip()
     if not combined:
         return []
 
     raw_terms = _extract_query_terms(combined)
     q_tokens = _tokenize(combined, drop_stopwords=True) or _tokenize(combined, drop_stopwords=False)
-    defect_parts, query_only_terms, query_only_tokens = _resolve_defect_filter(query, defect_type)
 
     bad_case_rows = (
         rejected_bad_cases
@@ -312,7 +400,7 @@ def search_rejected_pitfalls(
         note = str(bc.get("reviewer_note") or "")
         summary = str(bc.get("executive_summary") or "")
 
-        case_parts = {p.strip() for p in re.split(r"[+/,;\s]+", pat.lower()) if p.strip()}
+        case_parts = _parse_defect_parts(pat)
         defect_matched = bool(defect_parts and case_parts and (defect_parts & case_parts))
         defect_mismatch = bool(defect_parts and case_parts and not defect_matched)
 
@@ -387,12 +475,13 @@ def search_knowledge_and_cases(
     rejected_bad_cases: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Deterministic IDF-weighted lexical + CJK n-gram + exact defect_type search over YMS KB, verified cases, and rejected pitfalls."""
-    combined = f"{query} {defect_type}".strip()
+    defect_parts, query_only_terms, query_only_tokens = _resolve_defect_filter(query, defect_type)
+    canonical_hint = " ".join(sorted(defect_parts))
+    combined = f"{query} {defect_type} {canonical_hint}".strip()
     raw_terms = _extract_query_terms(combined)
     q_tokens = _tokenize(combined, drop_stopwords=True)
     if not q_tokens:
         q_tokens = _tokenize(combined, drop_stopwords=False)
-    defect_parts, query_only_terms, query_only_tokens = _resolve_defect_filter(query, defect_type)
     results: list[tuple[float, dict[str, Any]]] = []
 
     for doc in YMS_KNOWLEDGE_DOCS:
@@ -440,9 +529,7 @@ def search_knowledge_and_cases(
             else (sqlite_store.list_verified_cases(limit=30, status="active") if sqlite_store is not None else [])
         )
         for case in case_rows:
-            case_parts = {
-                p.strip() for p in re.split(r"[+/,;\s]+", str(case["defect_pattern"]).lower()) if p.strip()
-            }
+            case_parts = _parse_defect_parts(str(case["defect_pattern"]))
             defect_matched = bool(defect_parts and case_parts and (defect_parts & case_parts))
             defect_mismatch = bool(defect_parts and case_parts and not defect_matched)
             if defect_mismatch:

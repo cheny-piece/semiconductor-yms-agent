@@ -639,6 +639,7 @@ def _build_followup_context(rec: dict[str, Any], max_chars: int = 6000) -> str:
     onnx_summary: dict[str, Any] | None = None
     vlm_summary: dict[str, Any] | None = None
     commonality_summary: dict[str, Any] | None = None
+    pitfall_warnings: list[dict[str, Any]] = []
     tool_evidences: list[dict[str, Any]] = []
 
     for item in trace:
@@ -675,6 +676,10 @@ def _build_followup_context(rec: dict[str, Any], max_chars: int = 6000) -> str:
                 "composite_unmasked": bool(data.get("composite_unmasked", False)),
                 "suspects": (data.get("suspects") or [])[:4],
             }
+        elif node == "pitfall_guard":
+            raw_pitfalls = data.get("pitfalls")
+            if isinstance(raw_pitfalls, list):
+                pitfall_warnings = [p for p in raw_pitfalls if isinstance(p, dict)][:2]
         elif node == "tool_call":
             res = data.get("result")
             tool_evidences.append(
@@ -684,6 +689,15 @@ def _build_followup_context(rec: dict[str, Any], max_chars: int = 6000) -> str:
                     "result": _compact_tool_result(res, row_limit=8) if isinstance(res, dict) else res,
                 }
             )
+
+    evidence_trace: dict[str, Any] = {
+        "onnx": onnx_summary,
+        "vlm": vlm_summary,
+        "commonality": commonality_summary,
+        "tool_evidences": tool_evidences,
+    }
+    if pitfall_warnings:
+        evidence_trace["rejected_pitfalls"] = pitfall_warnings
 
     ctx: dict[str, Any] = {
         "meta": {
@@ -696,12 +710,7 @@ def _build_followup_context(rec: dict[str, Any], max_chars: int = 6000) -> str:
             "status": rec.get("status"),
         },
         "report": rep,
-        "evidence_trace": {
-            "onnx": onnx_summary,
-            "vlm": vlm_summary,
-            "commonality": commonality_summary,
-            "tool_evidences": tool_evidences,
-        },
+        "evidence_trace": evidence_trace,
     }
 
     serialized = json.dumps(ctx, ensure_ascii=False)
@@ -747,6 +756,26 @@ def _build_offline_followup_answer(rec: dict[str, Any], prefix: str) -> str:
     )
 
 
+def _normalize_followup_turns(history: list[FollowupTurn], question: str) -> list[dict[str, str]]:
+    """Keep follow-up turns strictly alternating (dropping orphan leading assistant turns and merging adjacent same-role turns)."""
+    normalized: list[dict[str, str]] = []
+    for turn in history[-10:]:
+        content = turn.content.strip()
+        if not content:
+            continue
+        if not normalized and turn.role == "assistant":
+            continue
+        if normalized and normalized[-1]["role"] == turn.role:
+            normalized[-1]["content"] = f"{normalized[-1]['content']}\n{content}"
+        else:
+            normalized.append({"role": turn.role, "content": content})
+    if normalized and normalized[-1]["role"] == "user":
+        normalized[-1]["content"] = f"{normalized[-1]['content']}\n{question}"
+    else:
+        normalized.append({"role": "user", "content": question})
+    return normalized
+
+
 @app.post("/api/yms/analyses/{analysis_id}/followup")
 async def yms_followup(analysis_id: str, req: FollowupRequest) -> dict[str, Any]:
     """Multi-turn follow-up Q&A grounded in a completed YMS analysis report and tool trace."""
@@ -787,11 +816,7 @@ async def yms_followup(analysis_id: str, req: FollowupRequest) -> dict[str, Any]
             ),
         }
     ]
-    for turn in req.history[-10:]:
-        content = turn.content.strip()
-        if content:
-            messages.append({"role": turn.role, "content": content})
-    messages.append({"role": "user", "content": question})
+    messages.extend(_normalize_followup_turns(req.history, question))
 
     try:
         async with borrow_async_client(timeout=25.0) as client:

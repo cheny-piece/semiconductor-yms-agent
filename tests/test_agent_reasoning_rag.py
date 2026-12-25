@@ -1817,3 +1817,341 @@ def test_p1_19_custom_upload_empty_valid_entities_guard_and_vlm_fallback_seconda
     assert persisted["final_pattern"] == "Edge-Ring"
     assert persisted["report"]["root_cause_hypotheses"] == []
 
+
+def test_round56_perspective_d_rag_aliases_routing_fallback_proactive_pitfalls_and_followup_turns(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from app.agent.knowledge import search_rejected_pitfalls
+    from app.agent.verifier import build_deterministic_fallback_report
+
+    # 1. RAG defect_type normalization: space/underscore variants, Chinese aliases, composite labels,
+    #    'none' sentinel handling, and strict Edge-Loc vs Loc isolation
+    for variant_dt, expected_id in [
+        ("Edge Ring", "KB-01"),
+        ("edge_ring", "KB-01"),
+        ("边缘环", "KB-01"),
+        ("Edge Loc", "KB-05"),
+        ("near_full", "KB-08"),
+        ("划痕", "KB-03"),
+    ]:
+        hits = search_knowledge_and_cases(query="", defect_type=variant_dt, sqlite_store=None, top_k=3)
+        assert hits, f"Expected non-empty recall for defect_type={variant_dt!r}"
+        assert hits[0]["evidence_id"] == expected_id
+
+    # Composite mixed Chinese + English underscore variant boosts both KB-01 & KB-03
+    comp_hits = search_knowledge_and_cases(query="", defect_type="Edge_Ring+划痕", sqlite_store=None, top_k=3)
+    assert {d["evidence_id"] for d in comp_hits[:2]} == {"KB-01", "KB-03"}
+
+    # Sentinel defect_type="none" / "正常" must NOT force defect_mismatch on lexical query
+    none_sentinel_hits = search_knowledge_and_cases(
+        query="聚焦环磨损 接触电阻",
+        defect_type="none",
+        sqlite_store=None,
+        top_k=3,
+    )
+    assert none_sentinel_hits and none_sentinel_hits[0]["evidence_id"] == "KB-01"
+    assert search_knowledge_and_cases(query="", defect_type="none", sqlite_store=None, top_k=3) == []
+
+    # Space-variant "Edge Loc" in query without defect_type must match KB-05 and NOT boost KB-06 (Loc)
+    edge_loc_space = search_knowledge_and_cases(query="Edge Loc", defect_type="", sqlite_store=None, top_k=4)
+    assert edge_loc_space and edge_loc_space[0]["evidence_id"] == "KB-05"
+    assert all(d["evidence_id"] != "KB-06" for d in edge_loc_space)
+
+    # API contract on /api/yms/knowledge/search with Chinese alias & space variant
+    client = TestClient(app)
+    api_zh = client.get("/api/yms/knowledge/search", params={"q": "接触电阻", "defect_type": "边缘环", "top_k": 3})
+    assert api_zh.status_code == 200
+    assert api_zh.json()["results"][0]["evidence_id"] == "KB-01"
+    assert api_zh.json()["results"][0]["title"] and api_zh.json()["results"][0]["mechanism"]
+
+    api_sp = client.get("/api/yms/knowledge/search", params={"q": "", "defect_type": "Edge Ring", "top_k": 3})
+    assert api_sp.status_code == 200
+    assert api_sp.json()["results"][0]["evidence_id"] == "KB-01"
+
+    # 2. Verifier strictness: blank 8D fields / empty action list / blank hypothesis rationale rejected
+    valid_entities = {("ETCH_MAIN", "ETCH-03", "CH-B")}
+    valid_eids = {"ONNX-01", "STAT-01"}
+    blank_8d_report = {
+        "defect_pattern": "Edge-Ring",
+        "is_composite": False,
+        "severity": "high",
+        "executive_summary": "ETCH-03 CH-B 异常",
+        "root_cause_hypotheses": [
+            {
+                "step_id": "ETCH_MAIN",
+                "tool_id": "ETCH-03",
+                "chamber_id": "CH-B",
+                "confidence": 0.9,
+                "rationale": "   ",
+                "evidence_ids": ["STAT-01"],
+            }
+        ],
+        "cited_evidence_ids": ["ONNX-01", "STAT-01"],
+        "eight_d_draft": {
+            "d2_problem": "   ",
+            "d3_containment": ["  "],
+            "d4_root_cause": "",
+            "d5_corrective_actions": [],
+            "d6_verification": ["控片验证"],
+        },
+    }
+    parsed_blank, errs_blank = verify_report(blank_8d_report, valid_eids, valid_entities=valid_entities)
+    assert parsed_blank is None
+    assert any("d2_problem" in e for e in errs_blank)
+    assert any("d4_root_cause" in e for e in errs_blank)
+    assert any("d3_containment" in e for e in errs_blank)
+    assert any("d5_corrective_actions" in e for e in errs_blank)
+    assert any("rationale" in e for e in errs_blank)
+
+    # 3. Routing-aware deterministic fallback on dual-chamber composite lot
+    dual_commonality = {
+        "composite_unmasked": True,
+        "suspects": [
+            {
+                "evidence_id": "STAT-01",
+                "step_id": "ETCH_MAIN",
+                "tool_id": "ETCH-03",
+                "chamber_id": "CH-B",
+                "p_value": 0.0002,
+                "p_value_fdr": 0.001,
+                "odds_ratio": 18.0,
+                "abnormal_coverage": 0.55,
+                "yield_delta_pct": -14.0,
+                "is_significant": True,
+            },
+            {
+                "evidence_id": "STAT-02",
+                "step_id": "CMP_POLISH",
+                "tool_id": "CMP-01",
+                "chamber_id": "PLATEN-2",
+                "p_value": 0.0009,
+                "p_value_fdr": 0.004,
+                "odds_ratio": 15.0,
+                "abnormal_coverage": 0.50,
+                "yield_delta_pct": -11.5,
+                "is_significant": True,
+            },
+        ],
+    }
+    # Wafer visited ONLY CMP-01/PLATEN-2 (and healthy ETCH-02/CH-A) -> must NOT blame unvisited ETCH-03/CH-B
+    fb_cmp_only = build_deterministic_fallback_report(
+        wafer_id="W-CMP-ONLY",
+        lot_id="LOT-COMP",
+        final_pattern="Scratch",
+        is_composite=False,
+        yield_pct=83.0,
+        commonality=dual_commonality,
+        kb_docs=[],
+        vlm_result=None,
+        fallback_reason="no_key",
+        wafer_routing=[
+            {"step_id": "ETCH_MAIN", "tool_id": "ETCH-02", "chamber_id": "CH-A"},
+            {"step_id": "CMP_POLISH", "tool_id": "CMP-01", "chamber_id": "PLATEN-2"},
+        ],
+    )
+    assert len(fb_cmp_only["root_cause_hypotheses"]) == 1
+    assert fb_cmp_only["root_cause_hypotheses"][0]["tool_id"] == "CMP-01"
+    assert fb_cmp_only["root_cause_hypotheses"][0]["chamber_id"] == "PLATEN-2"
+    assert "ETCH-03" not in fb_cmp_only["executive_summary"]
+
+    # Wafer visited NEITHER significant chamber -> root_cause_hypotheses=[] with explicit explanation
+    fb_unvisited = build_deterministic_fallback_report(
+        wafer_id="W-CLEAN-ROUTE",
+        lot_id="LOT-COMP",
+        final_pattern="Random",
+        is_composite=False,
+        yield_pct=88.0,
+        commonality=dual_commonality,
+        kb_docs=[],
+        vlm_result=None,
+        fallback_reason="no_key",
+        wafer_routing=[
+            {"step_id": "ETCH_MAIN", "tool_id": "ETCH-02", "chamber_id": "CH-A"},
+            {"step_id": "CMP_POLISH", "tool_id": "CMP-02", "chamber_id": "PLATEN-1"},
+        ],
+    )
+    assert fb_unvisited["root_cause_hypotheses"] == []
+    assert "未经过批次显著嫌疑腔室" in fb_unvisited["executive_summary"]
+    assert "ONNX-01" in fb_unvisited["cited_evidence_ids"]
+
+    # 4. Write -> Read-Back E2E: Reject a bad analysis -> proactive PITFALL-* injection into stream_yms_analysis
+    #    user_context (without calling search_yms_knowledge) + wafer_visited annotation + follow-up history normalization
+    db_path = tmp_path / "round56_e2e.db"
+    sdb = YmsSqliteStore(db_path)
+    ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    rec = ddb.get_wafer_record("LOT-202612-01-W01")
+    assert rec is not None
+
+    cfg = SimpleNamespace(
+        deepseek_api_key="test-key",
+        deepseek_base_url="https://example.invalid/v1",
+        deepseek_model="deepseek-chat",
+        vlm_api_key="",
+        vlm_base_url="",
+        vlm_model="glm-4v-flash",
+        vision_vlm_enabled=False,
+        vision_vlm_confidence_threshold=0.78,
+        vision_vlm_margin_threshold=0.18,
+        onnx_model_path=BASE_DIR / "models" / "wafer_classifier.onnx",
+        duckdb_path=BASE_DIR / "data" / "yms_analytics.duckdb",
+        sqlite_path=db_path,
+        registry_path=BASE_DIR / "config" / "agent_registry.json",
+        fdc_base_url="http://127.0.0.1:8001",
+        fdc_admin_api_key="",
+        max_daily_llm_calls=50,
+        max_daily_vlm_calls=50,
+        normal_yield_fast_pass_threshold=96.0,
+        max_agent_steps=2,
+    )
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _c=None: sdb)
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+
+    # Seed and reject a bad analysis via HTTP review API (using variant spacing 'Edge Ring')
+    sdb.save_analysis(
+        analysis_id="YMS-REJ-56",
+        wafer_id="LOT-202612-01-W02",
+        lot_id="LOT-202612-01",
+        vision_route="onnx_only",
+        final_pattern="Edge Ring",
+        yield_pct=81.0,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge Ring",
+            "executive_summary": "误将 Edge Ring 归因于 CVD-01 CH-A",
+            "root_cause_hypotheses": [
+                {"step_id": "CVD_OXIDE", "tool_id": "CVD-01", "chamber_id": "CH-A", "confidence": 0.85}
+            ],
+        },
+        trace=[],
+        usage={},
+    )
+    rev_resp = client.post(
+        "/api/yms/analyses/YMS-REJ-56/review",
+        json={"decision": "rejected", "rejection_reason": "共性归因偏差", "reviewer_note": "勿误判 CVD-01，应查 ETCH-03 CH-B"},
+    )
+    assert rev_resp.status_code == 200
+    assert search_rejected_pitfalls(query="", defect_type="边缘环", sqlite_store=sdb, top_k=2)[0]["evidence_id"] == "PITFALL-REJ-56"
+
+    captured_stream_ctx: list[dict] = []
+    captured_followup_msgs: list[list[dict]] = []
+
+    class _E2EResp:
+        def __init__(self, content: str) -> None:
+            self._content = content
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "choices": [{"message": {"role": "assistant", "content": self._content}}],
+                "usage": {"prompt_tokens": 35, "completion_tokens": 25, "total_tokens": 60},
+            }
+
+    class _E2EClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url: str, headers=None, json=None):
+            msgs = json["messages"]
+            if "已完成归因上下文" in msgs[0]["content"]:
+                captured_followup_msgs.append(list(msgs))
+                return _E2EResp("已参考 PITFALL-REJ-56 避开 CVD-01 误判，确认根因为 ETCH-03 CH-B（STAT-01）。")
+            payload_str = msgs[1]["content"].split("\n", 1)[1]
+            captured_stream_ctx.append(json_loads_56(payload_str))
+            rep = {
+                "defect_pattern": "Edge-Ring",
+                "is_composite": False,
+                "severity": "high",
+                "executive_summary": "避开 PITFALL-REJ-56 历史误判，结合过站与 STAT-01 确认 ETCH-03 CH-B。",
+                "root_cause_hypotheses": [
+                    {
+                        "step_id": "ETCH_MAIN",
+                        "tool_id": "ETCH-03",
+                        "chamber_id": "CH-B",
+                        "confidence": 0.95,
+                        "rationale": "STAT-01 显著且 wafer_visited=true",
+                        "evidence_ids": ["STAT-01"],
+                    }
+                ],
+                "cited_evidence_ids": ["ONNX-01", "STAT-01", "PITFALL-REJ-56"],
+                "eight_d_draft": {
+                    "d2_problem": "Edge-Ring 良率异常",
+                    "d3_containment": ["临时 Hold ETCH-03 CH-B"],
+                    "d4_root_cause": "CH-B 聚焦环磨损",
+                    "d5_corrective_actions": ["更换 CH-B 聚焦环"],
+                    "d6_verification": ["控片良率 >= 96%"],
+                },
+            }
+            return _E2EResp(json_dumps_56(rep))
+
+    def json_loads_56(s: str) -> dict:
+        return json.loads(s)
+
+    def json_dumps_56(obj: dict) -> str:
+        return json.dumps(obj, ensure_ascii=False)
+
+    monkeypatch.setattr(graph_mod.httpx, "AsyncClient", _E2EClient)
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", _E2EClient)
+
+    async def _run_e2e() -> list[dict]:
+        out = []
+        async for ev in graph_mod.stream_yms_analysis(
+            wafer_map=np.asarray(rec["wafer_map"], dtype=np.uint8),
+            wafer_id=rec["wafer_id"],
+            lot_id=rec["lot_id"],
+            force_deep=True,
+            settings=cfg,
+            duckdb_store=ddb,
+            sqlite_store=sdb,
+        ):
+            out.append(ev)
+        return out
+
+    evts = asyncio.run(_run_e2e())
+    assert captured_stream_ctx
+    uctx = captured_stream_ctx[0]
+    assert any(p["evidence_id"] == "PITFALL-REJ-56" for p in uctx["rejected_pitfalls"])
+    assert uctx["commonality_top_suspects"][0]["wafer_visited"] is True
+    assert uctx["matched_fdc_bridges"][0]["wafer_visited"] is True
+
+    done_data = next(e["data"] for e in evts if e["event"] == "done")
+    new_aid = done_data["analysis_id"]
+    assert "PITFALL-REJ-56" in done_data["report"]["cited_evidence_ids"]
+    assert done_data["report"]["generation_mode"] == "deepseek_verified:deepseek-chat"
+
+    # Read-back via GET /api/yms/analyses/{id} confirms persisted pitfall_guard trace
+    persisted = client.get(f"/api/yms/analyses/{new_aid}").json()
+    assert any(t.get("node") == "pitfall_guard" for t in persisted["trace"])
+
+    # Follow-up with orphan leading assistant turn + consecutive user turns + trailing user turn
+    fu_resp = client.post(
+        f"/api/yms/analyses/{new_aid}/followup",
+        json={
+            "question": "这次分析是否避开了历史误判？",
+            "history": [
+                {"role": "assistant", "content": "孤立开场助手回复应被丢弃"},
+                {"role": "user", "content": "先确认机台"},
+                {"role": "user", "content": "是 ETCH-03 吗"},
+                {"role": "assistant", "content": "是的，ETCH-03 CH-B"},
+                {"role": "user", "content": "那历史驳回案例呢？"},
+            ],
+        },
+    )
+    assert fu_resp.status_code == 200
+    assert fu_resp.json()["fallback"] is False
+    assert captured_followup_msgs
+    sent_fu = captured_followup_msgs[0]
+    assert [m["role"] for m in sent_fu] == ["system", "user", "assistant", "user"]
+    assert "PITFALL-REJ-56" in sent_fu[0]["content"]
+    assert "先确认机台\n是 ETCH-03 吗" == sent_fu[1]["content"]
+    assert "那历史驳回案例呢？\n这次分析是否避开了历史误判？" == sent_fu[3]["content"]
+
+

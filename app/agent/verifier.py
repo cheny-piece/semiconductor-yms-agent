@@ -104,9 +104,22 @@ def verify_report(
         errors.append("defect_pattern must be non-empty.")
     if not parsed.executive_summary.strip():
         errors.append("executive_summary must be non-empty.")
+    if not parsed.eight_d_draft.d2_problem.strip():
+        errors.append("eight_d_draft.d2_problem must be non-empty.")
+    if not parsed.eight_d_draft.d4_root_cause.strip():
+        errors.append("eight_d_draft.d4_root_cause must be non-empty.")
+    for field_name in ("d3_containment", "d5_corrective_actions", "d6_verification"):
+        items = getattr(parsed.eight_d_draft, field_name)
+        cleaned_items = [str(item).strip() for item in items if str(item).strip()]
+        if not cleaned_items:
+            errors.append(f"eight_d_draft.{field_name} must contain at least one non-empty item.")
+        else:
+            setattr(parsed.eight_d_draft, field_name, cleaned_items)
 
     all_cited = set(parsed.cited_evidence_ids)
-    for hyp in parsed.root_cause_hypotheses:
+    for idx, hyp in enumerate(parsed.root_cause_hypotheses):
+        if not hyp.rationale.strip():
+            errors.append(f"root_cause_hypotheses[{idx}].rationale must be non-empty.")
         all_cited.update(hyp.evidence_ids)
 
     invalid_ids = sorted(eid for eid in all_cited if eid not in valid_evidence_ids)
@@ -170,17 +183,49 @@ def build_deterministic_fallback_report(
     kb_docs: list[dict[str, Any]],
     vlm_result: dict[str, Any] | None,
     fallback_reason: str,
+    wafer_routing: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Safe deterministic fallback report when LLM is unavailable or verification fails."""
-    suspects = commonality.get("suspects") or []
-    sig_suspects = [s for s in suspects if s.get("is_significant")] or suspects[:2]
+    suspects = [s for s in (commonality.get("suspects") or []) if isinstance(s, dict)]
+    raw_sig_suspects = [s for s in suspects if s.get("is_significant")]
+    visited_entities: set[tuple[str, str, str]] = set()
+    for r in wafer_routing or []:
+        if isinstance(r, dict):
+            ent = _extract_entity_tuple(r)
+            if ent:
+                visited_entities.add(ent)
+
+    unvisited_sig_note = ""
+    if visited_entities:
+        if raw_sig_suspects:
+            visited_sig = [s for s in raw_sig_suspects if _extract_entity_tuple(s) in visited_entities]
+            if visited_sig:
+                selected_suspects = visited_sig[:2]
+            else:
+                selected_suspects = []
+                lot_sig_desc = "、".join(
+                    f"{s.get('step_id')}/{s.get('tool_id')}/{s.get('chamber_id')}"
+                    for s in raw_sig_suspects[:2]
+                )
+                unvisited_sig_note = (
+                    f"当前晶圆实际过站路由未经过批次显著嫌疑腔室（{lot_sig_desc}），不强行归因至未过站机台"
+                )
+        else:
+            visited_any = [s for s in suspects if _extract_entity_tuple(s) in visited_entities]
+            selected_suspects = visited_any[:2]
+    else:
+        selected_suspects = (raw_sig_suspects or suspects)[:2]
 
     hyps: list[dict[str, Any]] = []
     cited: list[str] = ["ONNX-01"]
     if vlm_result:
         cited.append(str(vlm_result.get("evidence_id", "VLM-01")))
+    if unvisited_sig_note and raw_sig_suspects:
+        lot_eid = str(raw_sig_suspects[0].get("evidence_id", "STAT-01"))
+        if lot_eid not in cited:
+            cited.append(lot_eid)
 
-    for s in sig_suspects[:2]:
+    for s in selected_suspects:
         eid = str(s.get("evidence_id", "STAT-01"))
         if eid not in cited:
             cited.append(eid)
@@ -229,7 +274,7 @@ def build_deterministic_fallback_report(
         severity = "medium"
 
     significant_hyps = [
-        h for h, s in zip(hyps, sig_suspects[:2]) if s.get("is_significant")
+        h for h, s in zip(hyps, selected_suspects) if s.get("is_significant")
     ]
     if len(significant_hyps) >= 2:
         top_str = " 与 ".join(
@@ -238,12 +283,29 @@ def build_deterministic_fallback_report(
     elif hyps:
         top_str = f"{hyps[0]['step_id']} / {hyps[0]['tool_id']} / {hyps[0]['chamber_id']}"
     else:
-        top_str = "未检测到单一显著腔室"
-    summary = (
-        f"[确定性规则报告 · {fallback_reason}] 晶圆 {wafer_id}（批次 {lot_id}）良率 {yield_pct:.2f}%，"
-        f"缺陷模式判定为 {final_pattern}{'（复合缺陷）' if is_composite else ''}；"
-        f"统计学共性归因指向首要嫌疑机台 {top_str}。"
-    )
+        top_str = "未检测到当前晶圆过站的单一显著腔室" if unvisited_sig_note else "未检测到单一显著腔室"
+    if unvisited_sig_note:
+        summary = (
+            f"[确定性规则报告 · {fallback_reason}] 晶圆 {wafer_id}（批次 {lot_id}）良率 {yield_pct:.2f}%，"
+            f"缺陷模式判定为 {final_pattern}{'（复合缺陷）' if is_composite else ''}；"
+            f"{unvisited_sig_note}。"
+        )
+        d4_root = f"{unvisited_sig_note}。" + (f" 参考工艺机理：{' '.join(mech_parts)}" if mech_parts else " 建议核查单片传输与随机颗粒基线。")
+        d3_containment = [
+            "隔离当前异常晶圆待 PIE/YE 复核，避免误停无关腔室",
+            "核对单片过站记录与同批次对照晶圆缺陷分布",
+        ]
+    else:
+        summary = (
+            f"[确定性规则报告 · {fallback_reason}] 晶圆 {wafer_id}（批次 {lot_id}）良率 {yield_pct:.2f}%，"
+            f"缺陷模式判定为 {final_pattern}{'（复合缺陷）' if is_composite else ''}；"
+            f"统计学共性归因指向首要嫌疑机台 {top_str}。"
+        )
+        d4_root = " ".join(mech_parts) or f"共性统计指向 {top_str}，需结合机台 PM 与 FDC 波形进一步确认。"
+        d3_containment = [
+            f"临时 Hold 经过 {top_str} 的在制高风险批次",
+            "隔离同批次异常晶圆待 PIE/YE 复核",
+        ]
 
     return {
         "defect_pattern": final_pattern,
@@ -254,11 +316,8 @@ def build_deterministic_fallback_report(
         "cited_evidence_ids": cited,
         "eight_d_draft": {
             "d2_problem": f"批次 {lot_id} 晶圆 {wafer_id} 出现 {final_pattern} 缺陷，实测良率 {yield_pct:.2f}%。",
-            "d3_containment": [
-                f"临时 Hold 经过 {top_str} 的在制高风险批次",
-                "隔离同批次异常晶圆待 PIE/YE 复核",
-            ],
-            "d4_root_cause": " ".join(mech_parts) or f"共性统计指向 {top_str}，需结合机台 PM 与 FDC 波形进一步确认。",
+            "d3_containment": d3_containment,
+            "d4_root_cause": d4_root,
             "d5_corrective_actions": actions[:4],
             "d6_verification": [
                 "完成机台维护后连续追踪 2 批控片（Monitor Wafer）良率恢复至 >= 96%",
