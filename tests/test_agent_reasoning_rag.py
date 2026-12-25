@@ -1233,3 +1233,365 @@ def test_reflection_retry_turn_alternation_rag_defect_isolation_and_followup_com
     assert ctx_obj["evidence_trace"]["commonality"]["composite_unmasked"] is True
     assert len(ctx_obj["evidence_trace"]["tool_evidences"]) == 4
     assert ctx_obj["evidence_trace"]["tool_evidences_truncated"] is True
+
+
+def test_perspective_d_rag_aliases_vlm_label_norm_routing_context_and_verifier_guards(tmp_path, monkeypatch) -> None:
+    from app.agent.verifier import build_deterministic_fallback_report, render_8d_markdown
+    from app.vision.onnx_infer import VisionPrediction
+    from app.vision import vlm_reviewer
+
+    # 1. RAG Chinese alias recall & defect_type="" exact boundary inference (Loc vs Edge-Loc, composite query)
+    scratch_hits = search_knowledge_and_cases(query="晶圆划痕怎么排查", defect_type="", sqlite_store=None, top_k=3)
+    assert scratch_hits and scratch_hits[0]["evidence_id"] == "KB-03"
+
+    mask_hits = search_knowledge_and_cases(query="掩膜污染局部团块", defect_type="", sqlite_store=None, top_k=3)
+    assert mask_hits and mask_hits[0]["evidence_id"] == "KB-06"
+
+    rf_hits = search_knowledge_and_cases(query="射频时长超限边缘环", defect_type="", sqlite_store=None, top_k=3)
+    assert rf_hits and rf_hits[0]["evidence_id"] == "KB-01"
+
+    rag_db = YmsSqliteStore(tmp_path / "rag_infer.db")
+    rag_db.save_analysis(
+        analysis_id="YMS-ELOC-P1",
+        wafer_id="W-ELOC-9",
+        lot_id="LOT-ELOC-9",
+        vision_route="onnx_only",
+        final_pattern="Edge-Loc",
+        yield_pct=84.5,
+        status="pending_review",
+        report={"defect_pattern": "Edge-Loc", "executive_summary": "EBR 偏心"},
+        trace=[],
+        usage={},
+    )
+    rag_db.submit_review("YMS-ELOC-P1", decision="rejected", rejection_reason="视觉误判")
+
+    loc_no_filter = search_knowledge_and_cases(query="Loc", defect_type="", sqlite_store=rag_db, top_k=4, include_pitfalls=True)
+    assert loc_no_filter and loc_no_filter[0]["evidence_id"] == "KB-06"
+    assert all(h["defect_type"] != "Edge-Loc" for h in loc_no_filter)
+
+    comp_no_filter = search_knowledge_and_cases(query="Edge-Ring+Scratch", defect_type="", sqlite_store=None, top_k=3)
+    assert {d["evidence_id"] for d in comp_no_filter[:2]} == {"KB-01", "KB-03"}
+    assert search_knowledge_and_cases(query="", defect_type="", sqlite_store=None, top_k=3) == []
+
+    # API contract check on /api/yms/knowledge/search
+    client = TestClient(app)
+    api_scratch = client.get("/api/yms/knowledge/search", params={"q": "晶圆划痕怎么排查", "top_k": 3})
+    assert api_scratch.status_code == 200
+    api_scratch_res = api_scratch.json()["results"]
+    assert api_scratch_res and api_scratch_res[0]["evidence_id"] == "KB-03"
+    assert api_scratch_res[0]["title"] and api_scratch_res[0]["mechanism"]
+
+    api_loc = client.get("/api/yms/knowledge/search", params={"q": "Loc", "top_k": 3})
+    assert api_loc.status_code == 200
+    assert api_loc.json()["results"][0]["evidence_id"] == "KB-06"
+
+    # 2. VLM label normalization: composite "Edge-Ring+Scratch", case/space variants, and rejecting "none" secondary
+    pred = VisionPrediction(
+        top1_label="Center",
+        top1_prob=0.65,
+        top2_label="Scratch",
+        top2_prob=0.25,
+        margin=0.40,
+        probabilities={"Center": 0.65, "Scratch": 0.25},
+        needs_vlm_review=True,
+        vlm_trigger_reasons=["low_confidence"],
+        inference_ms=1.0,
+        feature_summary={"composite_score": 0.2},
+        feature_vector=[0.0] * 28,
+    )
+    vlm_payloads = [
+        {"final_label": "edge ring+scratch", "is_composite": False, "secondary_label": None, "confidence": 0.88},
+        {"final_label": "near_full", "is_composite": False, "secondary_label": "none", "confidence": 0.91},
+        {"final_label": "none", "is_composite": True, "secondary_label": "none", "confidence": 0.95},
+    ]
+    vlm_idx = 0
+
+    class _VlmResp:
+        def __init__(self, payload: dict) -> None:
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"choices": [{"message": {"content": json.dumps(self._payload)}}], "usage": {"total_tokens": 20}}
+
+    class _VlmClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, *args, **kwargs):
+            nonlocal vlm_idx
+            payload = vlm_payloads[vlm_idx]
+            vlm_idx += 1
+            return _VlmResp(payload)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _VlmClient)
+    vlm_cfg = SimpleNamespace(
+        vision_vlm_enabled=True,
+        vlm_api_key="test-key",
+        vlm_base_url="https://example.invalid/v1",
+        vlm_model="glm-4v-flash",
+    )
+    wafer = np.ones((16, 16), dtype=np.uint8)
+    r_comp = asyncio.run(vlm_reviewer.review_wafer_with_vlm(wafer, pred, settings=vlm_cfg))
+    assert r_comp["final_label"] == "Edge-Ring"
+    assert r_comp["secondary_label"] == "Scratch"
+    assert r_comp["is_composite"] is True
+
+    r_nf = asyncio.run(vlm_reviewer.review_wafer_with_vlm(wafer, pred, settings=vlm_cfg))
+    assert r_nf["final_label"] == "Near-full"
+    assert r_nf["secondary_label"] is None
+    assert r_nf["is_composite"] is False
+
+    r_none = asyncio.run(vlm_reviewer.review_wafer_with_vlm(wafer, pred, settings=vlm_cfg))
+    assert r_none["final_label"] == "none"
+    assert r_none["secondary_label"] is None
+    assert r_none["is_composite"] is False
+
+    # 3. Verifier guards: blank fields, PITFALL-only / empty hypothesis evidence, top-level cited merge,
+    #    composite dual-chamber fallback, and finite 8D confidence formatting
+    valid_entities = {("ETCH_MAIN", "ETCH-03", "CH-B")}
+    valid_eids = {"ONNX-01", "STAT-01", "SQL-01", "PITFALL-OLD1"}
+    base_d8 = {
+        "d2_problem": "Edge-Ring",
+        "d3_containment": ["暂停 CH-B"],
+        "d4_root_cause": "Focus Ring 磨损",
+        "d5_corrective_actions": ["更换聚焦环"],
+        "d6_verification": ["控片验证"],
+    }
+
+    # Negative: PITFALL-only hypothesis evidence & blank summary rejected
+    pitfall_only_rep = {
+        "defect_pattern": "   ",
+        "is_composite": False,
+        "severity": "high",
+        "executive_summary": "   ",
+        "root_cause_hypotheses": [
+            {
+                "step_id": "ETCH_MAIN",
+                "tool_id": "ETCH-03",
+                "chamber_id": "CH-B",
+                "confidence": 0.9,
+                "rationale": "仅引用避坑",
+                "evidence_ids": ["PITFALL-OLD1"],
+            }
+        ],
+        "cited_evidence_ids": ["ONNX-01", "PITFALL-OLD1"],
+        "eight_d_draft": base_d8,
+    }
+    p_bad, errs_bad = verify_report(pitfall_only_rep, valid_eids, valid_entities=valid_entities)
+    assert p_bad is None
+    assert any("defect_pattern" in e for e in errs_bad)
+    assert any("executive_summary" in e for e in errs_bad)
+    assert any("non-PITFALL" in e for e in errs_bad)
+
+    # Happy: hypothesis cites SQL-01 missing from cited_evidence_ids -> merged cleanly; PITFALL-* allowed in top-level
+    merge_rep = {
+        "defect_pattern": "Edge-Ring",
+        "is_composite": False,
+        "severity": "high",
+        "executive_summary": "已避开 PITFALL-OLD1 误判并由 STAT-01/SQL-01 确认 ETCH-03 CH-B",
+        "root_cause_hypotheses": [
+            {
+                "step_id": "ETCH_MAIN",
+                "tool_id": "ETCH-03",
+                "chamber_id": "CH-B",
+                "confidence": 0.94,
+                "rationale": "STAT-01 & SQL-01",
+                "evidence_ids": ["STAT-01", "SQL-01"],
+            }
+        ],
+        "cited_evidence_ids": ["ONNX-01", "PITFALL-OLD1"],
+        "eight_d_draft": base_d8,
+    }
+    p_ok, errs_ok = verify_report(merge_rep, valid_eids, valid_entities=valid_entities)
+    assert p_ok is not None and errs_ok == []
+    assert p_ok.cited_evidence_ids == ["ONNX-01", "PITFALL-OLD1", "STAT-01", "SQL-01"]
+
+    # Composite dual-chamber deterministic fallback includes both significant chambers
+    dual_fb = build_deterministic_fallback_report(
+        wafer_id="W-DUAL",
+        lot_id="LOT-DUAL",
+        final_pattern="Edge-Ring+Scratch",
+        is_composite=True,
+        yield_pct=71.2,
+        commonality={
+            "composite_unmasked": True,
+            "suspects": [
+                {
+                    "evidence_id": "STAT-01",
+                    "step_id": "ETCH_MAIN",
+                    "tool_id": "ETCH-03",
+                    "chamber_id": "CH-B",
+                    "p_value": 0.0002,
+                    "p_value_fdr": 0.002,
+                    "odds_ratio": 18.0,
+                    "abnormal_coverage": 0.55,
+                    "yield_delta_pct": -14.2,
+                    "is_significant": True,
+                },
+                {
+                    "evidence_id": "STAT-02",
+                    "step_id": "CMP_POLISH",
+                    "tool_id": "CMP-01",
+                    "chamber_id": "PLATEN-2",
+                    "p_value": 0.001,
+                    "p_value_fdr": 0.008,
+                    "odds_ratio": 14.5,
+                    "abnormal_coverage": 0.50,
+                    "yield_delta_pct": -12.6,
+                    "is_significant": True,
+                },
+            ],
+        },
+        kb_docs=[],
+        vlm_result=None,
+        fallback_reason="test_dual",
+    )
+    assert "ETCH-03" in dual_fb["executive_summary"] and "CMP-01" in dual_fb["executive_summary"]
+    assert "ETCH-03" in dual_fb["eight_d_draft"]["d3_containment"][0]
+    assert "CMP-01" in dual_fb["eight_d_draft"]["d3_containment"][0]
+
+    # 8D Markdown confidence column sanitizes non-finite & bool values
+    md_bad_conf = render_8d_markdown(
+        {
+            "analysis_id": "YMS-CONF",
+            "wafer_id": "W-1",
+            "lot_id": "L-1",
+            "yield_pct": 80.0,
+            "report": {
+                "defect_pattern": "Edge-Ring",
+                "executive_summary": "ok",
+                "root_cause_hypotheses": [
+                    {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B", "confidence": float("inf"), "evidence_ids": ["STAT-01"]},
+                    {"step_id": "CMP_POLISH", "tool_id": "CMP-01", "chamber_id": "P-2", "confidence": True, "evidence_ids": ["STAT-02"]},
+                ],
+                "cited_evidence_ids": ["STAT-01", "STAT-02"],
+            },
+        }
+    )
+    assert "| -- |" in md_bad_conf
+    assert "inf" not in md_bad_conf.lower()
+
+    # 4. E2E stream_yms_analysis exposes wafer_routing + BH-FDR/composite metadata in user_context,
+    #    merges hypothesis evidence into cited_evidence_ids, and persists cleanly (Write -> Read-Back)
+    db_path = tmp_path / "e2e_routing_ctx.db"
+    sdb = YmsSqliteStore(db_path)
+    ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    rec = ddb.get_wafer_record("LOT-202612-01-W01")
+    assert rec is not None
+    captured_user_ctx: list[dict] = []
+
+    class _CtxResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            rep = {
+                "defect_pattern": "Edge-Ring",
+                "is_composite": False,
+                "severity": "high",
+                "executive_summary": "已核对 wafer_routing 与 STAT-01，锁定 ETCH-03 CH-B",
+                "root_cause_hypotheses": [
+                    {
+                        "step_id": "ETCH_MAIN",
+                        "tool_id": "ETCH-03",
+                        "chamber_id": "CH-B",
+                        "confidence": 0.95,
+                        "rationale": "当前晶圆过站 CH-B 且 BH-FDR 显著",
+                        "evidence_ids": ["STAT-01"],
+                    }
+                ],
+                "cited_evidence_ids": ["ONNX-01"],  # intentionally omits STAT-01 to verify auto-merge
+                "eight_d_draft": base_d8,
+            }
+            return {
+                "choices": [{"message": {"role": "assistant", "content": json.dumps(rep, ensure_ascii=False)}}],
+                "usage": {"prompt_tokens": 30, "completion_tokens": 20, "total_tokens": 50},
+            }
+
+    class _CtxClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url: str, headers=None, json=None):
+            user_msg = json["messages"][1]["content"]
+            payload_json = user_msg.split("\n", 1)[1]
+            captured_user_ctx.append(json_loads_safe(payload_json))
+            return _CtxResp()
+
+    def json_loads_safe(s: str) -> dict:
+        return json.loads(s)
+
+    cfg = SimpleNamespace(
+        deepseek_api_key="test-key",
+        deepseek_base_url="https://example.invalid/v1",
+        deepseek_model="deepseek-chat",
+        vlm_api_key="",
+        vlm_base_url="",
+        vlm_model="glm-4v-flash",
+        vision_vlm_enabled=False,
+        vision_vlm_confidence_threshold=0.78,
+        vision_vlm_margin_threshold=0.18,
+        onnx_model_path=BASE_DIR / "models" / "wafer_classifier.onnx",
+        duckdb_path=BASE_DIR / "data" / "yms_analytics.duckdb",
+        sqlite_path=db_path,
+        registry_path=BASE_DIR / "config" / "agent_registry.json",
+        fdc_base_url="http://127.0.0.1:8001",
+        fdc_admin_api_key="",
+        max_daily_llm_calls=50,
+        max_daily_vlm_calls=50,
+        normal_yield_fast_pass_threshold=96.0,
+        max_agent_steps=2,
+    )
+    monkeypatch.setattr(graph_mod.httpx, "AsyncClient", _CtxClient)
+
+    async def _run_ctx_stream() -> list[dict]:
+        evts = []
+        async for ev in graph_mod.stream_yms_analysis(
+            wafer_map=np.asarray(rec["wafer_map"], dtype=np.uint8),
+            wafer_id=rec["wafer_id"],
+            lot_id=rec["lot_id"],
+            force_deep=True,
+            settings=cfg,
+            duckdb_store=ddb,
+            sqlite_store=sdb,
+        ):
+            evts.append(ev)
+        return evts
+
+    evts = asyncio.run(_run_ctx_stream())
+    assert captured_user_ctx
+    uctx = captured_user_ctx[0]
+    assert isinstance(uctx.get("wafer_routing"), list) and len(uctx["wafer_routing"]) > 0
+    assert any(r["tool_id"] == "ETCH-03" and r["chamber_id"] == "CH-B" for r in uctx["wafer_routing"])
+    assert uctx["commonality_summary"]["fdr_method"] == "benjamini_hochberg"
+    assert uctx["commonality_summary"]["tested_chambers"] > 0
+    assert "composite_unmasked" in uctx["commonality_summary"]
+
+    done_data = next(e["data"] for e in evts if e["event"] == "done")
+    aid = done_data["analysis_id"]
+    assert done_data["report"]["cited_evidence_ids"] == ["ONNX-01", "STAT-01"]
+
+    # Write -> Read-Back via API JSON & 8D Markdown
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _c=None: sdb)
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+    read_json = client.get(f"/api/yms/analyses/{aid}").json()
+    assert read_json["report"]["cited_evidence_ids"] == ["ONNX-01", "STAT-01"]
+    read_md = client.get(f"/api/yms/analyses/{aid}/report.md")
+    assert read_md.status_code == 200
+    assert "`ONNX-01`, `STAT-01`" in read_md.text
+

@@ -15,6 +15,76 @@ from app.vision.features import DEFECT_CLASSES, render_wafer_png_base64
 from app.vision.onnx_infer import VisionPrediction
 
 
+_CANONICAL_DEFECT_MAP: dict[str, str] = {}
+for _cls in DEFECT_CLASSES:
+    _norm = re.sub(r"[\s_]+", "-", _cls.strip().lower())
+    _CANONICAL_DEFECT_MAP[_norm] = _cls
+    _CANONICAL_DEFECT_MAP[_norm.replace("-", "")] = _cls
+
+
+def _normalize_defect_label(raw: Any) -> str | None:
+    """Normalize case/spacing/hyphen variants into a canonical DEFECT_CLASSES label."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = re.sub(r"[\s_]+", "-", raw.strip().lower())
+    if not cleaned:
+        return None
+    return _CANONICAL_DEFECT_MAP.get(cleaned) or _CANONICAL_DEFECT_MAP.get(cleaned.replace("-", ""))
+
+
+def _parse_vlm_labels(
+    parsed: dict[str, Any],
+    fallback_label: str,
+    default_composite: bool,
+) -> tuple[str, str | None, bool]:
+    """Parse & sanitize VLM primary/secondary defect labels including composite 'A+B' outputs."""
+    raw_final = parsed.get("final_label")
+    inferred_secondary: str | None = None
+    final_label: str | None = None
+
+    if isinstance(raw_final, str) and raw_final.strip():
+        direct = _normalize_defect_label(raw_final)
+        if direct is not None:
+            final_label = direct
+        else:
+            parts = [p.strip() for p in re.split(r"[+/,;&]+", raw_final) if p.strip()]
+            valid_parts: list[str] = []
+            for p in parts:
+                norm_p = _normalize_defect_label(p)
+                if norm_p and norm_p != "none" and norm_p not in valid_parts:
+                    valid_parts.append(norm_p)
+            if valid_parts:
+                final_label = valid_parts[0]
+                if len(valid_parts) >= 2:
+                    inferred_secondary = valid_parts[1]
+
+    if final_label is None:
+        final_label = fallback_label
+
+    raw_secondary = parsed.get("secondary_label")
+    explicit_secondary = _normalize_defect_label(raw_secondary)
+    if explicit_secondary in {None, "none", final_label}:
+        explicit_secondary = None
+    secondary_label = explicit_secondary or (
+        inferred_secondary if inferred_secondary not in {None, "none", final_label} else None
+    )
+
+    raw_comp = parsed.get("is_composite", default_composite)
+    if isinstance(raw_comp, bool):
+        is_composite = raw_comp
+    elif isinstance(raw_comp, str):
+        is_composite = raw_comp.strip().lower() in {"true", "1", "yes"}
+    else:
+        is_composite = bool(raw_comp)
+
+    if secondary_label is not None:
+        is_composite = True
+    elif final_label == "none":
+        is_composite = False
+
+    return final_label, secondary_label, is_composite
+
+
 def _normalize_message_content(content: Any) -> str:
     """Normalize OpenAI-compatible string or multimodal content-part lists into plain text."""
     if isinstance(content, str):
@@ -111,27 +181,12 @@ async def review_wafer_with_vlm(
             data = resp.json()
         raw_content = _normalize_message_content(data["choices"][0]["message"]["content"])
         parsed = _extract_json_object(raw_content) or {}
-        final_label = str(parsed.get("final_label", onnx_pred.top1_label))
-        if final_label not in DEFECT_CLASSES:
-            final_label = onnx_pred.top1_label
-
-        raw_secondary = parsed.get("secondary_label")
-        secondary_label = (
-            str(raw_secondary)
-            if isinstance(raw_secondary, str)
-            and raw_secondary in DEFECT_CLASSES
-            and raw_secondary != final_label
-            else None
-        )
-
         default_composite = onnx_pred.feature_summary.get("composite_score", 0) >= 0.5
-        raw_comp = parsed.get("is_composite", default_composite)
-        if isinstance(raw_comp, bool):
-            is_composite = raw_comp
-        elif isinstance(raw_comp, str):
-            is_composite = raw_comp.strip().lower() in {"true", "1", "yes"}
-        else:
-            is_composite = bool(raw_comp)
+        final_label, secondary_label, is_composite = _parse_vlm_labels(
+            parsed=parsed,
+            fallback_label=onnx_pred.top1_label,
+            default_composite=default_composite,
+        )
 
         default_conf = max(onnx_pred.top1_prob, 0.80)
         raw_conf = parsed.get("confidence", default_conf)

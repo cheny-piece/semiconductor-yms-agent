@@ -100,6 +100,11 @@ def verify_report(
     except ValidationError as exc:
         return None, [f"Schema validation error: {err['loc']} - {err['msg']}" for err in exc.errors()]
 
+    if not parsed.defect_pattern.strip():
+        errors.append("defect_pattern must be non-empty.")
+    if not parsed.executive_summary.strip():
+        errors.append("executive_summary must be non-empty.")
+
     all_cited = set(parsed.cited_evidence_ids)
     for hyp in parsed.root_cause_hypotheses:
         all_cited.update(hyp.evidence_ids)
@@ -115,6 +120,14 @@ def verify_report(
             f"Report cited zero evidence_ids. Must cite at least one valid evidence_id from: {sorted(valid_evidence_ids)}"
         )
 
+    has_positive_evidence = any(not eid.startswith("PITFALL-") for eid in valid_evidence_ids)
+    for idx, hyp in enumerate(parsed.root_cause_hypotheses):
+        positive_hyp_eids = [eid for eid in hyp.evidence_ids if not eid.startswith("PITFALL-")]
+        if require_evidence and has_positive_evidence and not positive_hyp_eids:
+            errors.append(
+                f"root_cause_hypotheses[{idx}] must cite at least one non-PITFALL positive evidence_id."
+            )
+
     if valid_entities:
         for idx, hyp in enumerate(parsed.root_cause_hypotheses):
             ent = (hyp.step_id.strip(), hyp.tool_id.strip(), hyp.chamber_id.strip())
@@ -125,6 +138,20 @@ def verify_report(
 
     if errors:
         return None, errors
+
+    # Ensure top-level cited_evidence_ids is always a deduplicated superset of all hypothesis evidence_ids
+    merged_cited: list[str] = []
+    seen_cited: set[str] = set()
+    for eid in parsed.cited_evidence_ids:
+        if eid not in seen_cited:
+            seen_cited.add(eid)
+            merged_cited.append(eid)
+    for hyp in parsed.root_cause_hypotheses:
+        for eid in hyp.evidence_ids:
+            if eid not in seen_cited:
+                seen_cited.add(eid)
+                merged_cited.append(eid)
+    parsed.cited_evidence_ids = merged_cited
     return parsed, []
 
 
@@ -196,11 +223,17 @@ def build_deterministic_fallback_report(
     else:
         severity = "medium"
 
-    top_str = (
-        f"{hyps[0]['step_id']} / {hyps[0]['tool_id']} / {hyps[0]['chamber_id']}"
-        if hyps
-        else "未检测到单一显著腔室"
-    )
+    significant_hyps = [
+        h for h, s in zip(hyps, sig_suspects[:2]) if s.get("is_significant")
+    ]
+    if len(significant_hyps) >= 2:
+        top_str = " 与 ".join(
+            f"{h['step_id']} / {h['tool_id']} / {h['chamber_id']}" for h in significant_hyps
+        )
+    elif hyps:
+        top_str = f"{hyps[0]['step_id']} / {hyps[0]['tool_id']} / {hyps[0]['chamber_id']}"
+    else:
+        top_str = "未检测到单一显著腔室"
     summary = (
         f"[确定性规则报告 · {fallback_reason}] 晶圆 {wafer_id}（批次 {lot_id}）良率 {yield_pct:.2f}%，"
         f"缺陷模式判定为 {final_pattern}{'（复合缺陷）' if is_composite else ''}；"
@@ -405,10 +438,7 @@ def render_8d_markdown(analysis: dict[str, Any]) -> str:
             if not isinstance(h, dict):
                 continue
             eids = ", ".join(str(x) for x in (h.get("evidence_ids") or []))
-            try:
-                conf_str = f"{float(h.get('confidence')):.2f}"
-            except (TypeError, ValueError):
-                conf_str = "--"
+            conf_str = _format_metric(h.get("confidence"), 2)
             lines.append(
                 f"| {_sanitize_md_cell(h.get('step_id'))} | {_sanitize_md_cell(h.get('tool_id'))} | "
                 f"{_sanitize_md_cell(h.get('chamber_id'))} | {conf_str} | `{eids}` | "

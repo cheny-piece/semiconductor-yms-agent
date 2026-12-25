@@ -75,8 +75,9 @@ SYSTEM_PROMPT = f"""你是半导体晶圆厂资深 YMS（良率管理系统）�
 
 严格规则：
 - 最多调用 3~4 次只读工具来交叉验证嫌疑机台（比如查嫌疑腔室 vs 其他腔室的 WAT 指标差异、查该机台近期 RF 时长与 PM 记录、查对应缺陷机理手册；仅当嫌疑工序/机台命中上下文 `fdc_bridge_targets` 或 `matched_fdc_bridges` 中的刻蚀探针映射时，才调用 `query_fdc_equipment_health` 并务必传入 `step_id`、`tool_id` 与 `chamber_id` 拉取 `FDC-01`；对 CVD/CMP/LITHO 等非刻蚀或未注册探针的工序严禁无效调用 FDC 工具）。
-- **绝对禁止编造任何未出现在工具返回或初始证据中的 `evidence_id`、机台名、腔室名或数字**；未调用 `search_yms_knowledge` 时严禁引用 `KB-*` 或 `CASE-*`。
-- 当 `is_composite` 为 `true` 时，请在 `root_cause_hypotheses` 中尽量分别归因各缺陷分量对应的嫌疑工序/机台/腔室（每条假设的 `step_id`/`tool_id`/`chamber_id` 必须严格来自共性统计或工具实测证据）。
+- 优先结合 Benjamini-Hochberg FDR 校正显著性（`p_value_fdr < 0.05`）与当前晶圆实际过站路由 `wafer_routing` 做归因交叉核验；若 `commonality_summary.composite_unmasked` 为 `true`（复合双腔室去遮蔽），请同时关注 `residual_p_value_fdr` 并核对当前晶圆实际经过的嫌疑腔室。
+- **绝对禁止编造任何未出现在工具返回或初始证据中的 `evidence_id`、机台名、腔室名或数字**；未调用 `search_yms_knowledge` 时严禁引用 `KB-*` 或 `CASE-*`；`PITFALL-*` 仅为历史驳回避坑警示，**严禁**将 `PITFALL-*` 作为 `root_cause_hypotheses[].evidence_ids` 的唯一正向证据或直接复刻其中被驳回的错误机台。
+- 当 `is_composite` 为 `true` 时，请在 `root_cause_hypotheses` 中尽量分别归因各缺陷分量对应的嫌疑工序/机台/腔室（每条假设的 `step_id`/`tool_id`/`chamber_id` 必须严格来自共性统计、单片路由或工具实测证据）。
 - 当收集够证据后，直接输出**严格 JSON 对象**（不要 Markdown 代码块，不要多余解释），字段结构如下：
 {{
   "defect_pattern": "<最终缺陷模式>",
@@ -427,6 +428,17 @@ async def stream_yms_analysis(
                         "is_significant": bool(s.get("is_significant")),
                     }
                 )
+        compact_routing = [
+            {
+                "step_seq": r.get("step_seq"),
+                "step_id": r.get("step_id"),
+                "tool_id": r.get("tool_id"),
+                "chamber_id": r.get("chamber_id"),
+                "recipe_id": r.get("recipe_id"),
+            }
+            for r in wafer_routing
+            if isinstance(r, dict)
+        ]
         user_context = {
             "wafer_id": wafer_id,
             "lot_id": lot_id,
@@ -434,6 +446,7 @@ async def stream_yms_analysis(
             "vision_route": vision_route,
             "final_pattern": final_pattern,
             "is_composite": is_composite,
+            "wafer_routing": compact_routing,
             "onnx_evidence": {
                 "evidence_id": "ONNX-01",
                 "top1": pred.top1_label,
@@ -445,6 +458,9 @@ async def stream_yms_analysis(
                 "total_wafers": commonality.get("total_wafers", 0),
                 "abnormal_wafers": commonality.get("abnormal_wafers", 0),
                 "normal_wafers": commonality.get("normal_wafers", 0),
+                "tested_chambers": commonality.get("tested_chambers", 0),
+                "fdr_method": commonality.get("fdr_method"),
+                "composite_unmasked": bool(commonality.get("composite_unmasked", False)),
             },
             "commonality_top_suspects": top_suspects,
             "fdc_bridge_targets": fdc_bridge_targets,

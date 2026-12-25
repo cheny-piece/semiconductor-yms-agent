@@ -12,6 +12,7 @@ YMS_KNOWLEDGE_DOCS: list[dict[str, Any]] = [
         "doc_id": "KB-01",
         "defect_type": "Edge-Ring",
         "title": "Edge-Ring（边缘环状缺陷）工艺机理与排查指南",
+        "aliases": ["边缘环", "边缘环缺陷", "射频时长", "聚焦环磨损", "focus ring"],
         "typical_steps": ["ETCH_MAIN", "CVD_OXIDE", "CMP_POLISH"],
         "mechanism": "常见于等离子刻蚀腔室边缘聚焦环（Focus Ring / Edge Ring）RF 累计时长超限磨损，导致晶圆边缘电场畸变、刻蚀速率不均或边缘 CD 漂移；也见于 CVD 边缘气体分布异常或 CMP 边缘过抛。",
         "wat_signature": "接触电阻（contact_res_ohm）与边缘线宽（edge_cd_nm）显著升高。",
@@ -25,6 +26,7 @@ YMS_KNOWLEDGE_DOCS: list[dict[str, Any]] = [
         "doc_id": "KB-02",
         "defect_type": "Center",
         "title": "Center（中心聚集缺陷）工艺机理与排查指南",
+        "aliases": ["中心聚集", "中心不良", "中心区域失效", "喷淋头堵塞"],
         "typical_steps": ["CVD_OXIDE", "ETCH_MAIN"],
         "mechanism": "多由 CVD 腔室中心喷淋头（Showerhead）孔洞微堵、中心气体流量计（MFC）零点漂移或温控中心区偏移导致膜厚/应力异常。",
         "wat_signature": "NMOS 阈值电压（vt_nmos_mv）中心偏高，膜厚均匀性（WiW NU%）恶化。",
@@ -38,6 +40,7 @@ YMS_KNOWLEDGE_DOCS: list[dict[str, Any]] = [
         "doc_id": "KB-03",
         "defect_type": "Scratch",
         "title": "Scratch（线性/弧形划伤）工艺机理与排查指南",
+        "aliases": ["划痕", "微划痕", "线状划痕", "弧形划痕", "机械手划伤"],
         "typical_steps": ["CMP_POLISH", "LITHO_DUV", "ETCH_MAIN"],
         "mechanism": "通常由 CMP 研磨垫（Pad）修整过期、研磨液（Slurry）大颗粒团聚引起弧形微划伤，或机械手（Robot Blade）/晶圆对准器接触异常引起直线划伤。",
         "wat_signature": "划伤路径上金属线断路或桥接，局部 Die 失效呈高长宽比线状分布。",
@@ -51,6 +54,7 @@ YMS_KNOWLEDGE_DOCS: list[dict[str, Any]] = [
         "doc_id": "KB-04",
         "defect_type": "Donut",
         "title": "Donut（甜甜圈中环缺陷）工艺机理与排查指南",
+        "aliases": ["甜甜圈", "中环缺陷", "中环离焦", "静电吸盘", "圆环失效"],
         "typical_steps": ["LITHO_DUV", "ETCH_MAIN"],
         "mechanism": "多与光刻机晶圆卡盘（Wafer Chuck）中环真空吸附不均引起局部离焦（Defocus），或刻蚀腔室静电卡盘（ESC）中环背吹氦气冷却异常有关。",
         "wat_signature": "栅氧击穿电压（gate_ox_bdv_v）下降，中环光刻套刻/焦深窗口收窄。",
@@ -64,6 +68,7 @@ YMS_KNOWLEDGE_DOCS: list[dict[str, Any]] = [
         "doc_id": "KB-05",
         "defect_type": "Edge-Loc",
         "title": "Edge-Loc（单侧边缘局部缺陷）工艺机理与排查指南",
+        "aliases": ["边缘局部", "边沿局部", "单侧边缘失效", "去边偏心"],
         "typical_steps": ["ETCH_MAIN", "LITHO_DUV", "CMP_POLISH"],
         "mechanism": "晶圆单侧边缘局部聚集失效，常见于传输机械手夹持边缘损伤、光刻涂胶边缘去边（EBR）偏心或腔室局部排气口气流扰动。",
         "wat_signature": "单侧边缘 Die 集中失效，其余方位良率正常。",
@@ -76,6 +81,7 @@ YMS_KNOWLEDGE_DOCS: list[dict[str, Any]] = [
         "doc_id": "KB-06",
         "defect_type": "Loc",
         "title": "Loc（非中心局部块状缺陷）工艺机理与排查指南",
+        "aliases": ["局部块状", "局部团块", "掩膜污染", "掩模污染", "固定坐标失效"],
         "typical_steps": ["CVD_OXIDE", "LITHO_DUV", "ETCH_MAIN"],
         "mechanism": "常由光罩（Reticle）局部污染、腔室顶部颗粒掉落形成局部死区，或液滴残留导致块状图形缺陷。",
         "wat_signature": "局部连续区域高密度失效，可能呈现周期性或固定坐标重复。",
@@ -88,6 +94,7 @@ YMS_KNOWLEDGE_DOCS: list[dict[str, Any]] = [
         "doc_id": "KB-07",
         "defect_type": "Random",
         "title": "Random（全片随机分布缺陷）工艺机理与排查指南",
+        "aliases": ["随机缺陷", "随机散点", "全片散点", "均匀散点"],
         "typical_steps": ["CVD_OXIDE", "ETCH_MAIN", "CMP_POLISH"],
         "mechanism": "全片均匀散点失效，多与洁净室颗粒基线升高、化学品/超纯水过滤失效、或整批材料微缺陷有关。",
         "wat_signature": "各分区坏点密度接近，无明显空间聚集或方位偏好。",
@@ -100,6 +107,7 @@ YMS_KNOWLEDGE_DOCS: list[dict[str, Any]] = [
         "doc_id": "KB-08",
         "defect_type": "Near-full",
         "title": "Near-full（整片大面积失效）工艺机理与排查指南",
+        "aliases": ["整片失效", "整片不良", "全片失效", "假性失效", "探针卡接触不良"],
         "typical_steps": ["LITHO_DUV", "ETCH_MAIN", "CVD_OXIDE"],
         "mechanism": "整片 65% 以上 Die 失效，通常为重大工艺事故：漏做工序、Recipe 错配、光刻严重套刻偏移或测试程序/探针卡接触故障。",
         "wat_signature": "整片良率暴跌至 35% 以下，需第一时间排查测试机台（CP Probe Card）误测。",
@@ -199,10 +207,42 @@ def _extract_query_terms(text: str) -> list[str]:
 
 def _doc_corpus(doc: dict[str, Any]) -> str:
     actions = " ".join(doc.get("recommended_actions") or [])
+    aliases = " ".join(doc.get("aliases") or [])
     return (
-        f"{doc['defect_type']} {doc['title']} {doc['mechanism']} "
+        f"{doc['defect_type']} {doc['title']} {aliases} {doc['mechanism']} "
         f"{doc['wat_signature']} {' '.join(doc['typical_steps'])} {actions}"
     )
+
+
+_CANONICAL_DEFECT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (
+        doc["defect_type"].lower(),
+        re.compile(rf"(?<![a-z0-9_\-]){re.escape(doc['defect_type'].lower())}(?![a-z0-9_\-])"),
+    )
+    for doc in sorted(YMS_KNOWLEDGE_DOCS, key=lambda d: len(d["defect_type"]), reverse=True)
+)
+
+
+def _infer_defect_parts_from_query(query: str) -> set[str]:
+    """Detect exact boundary-delimited defect names in query when defect_type is omitted."""
+    low = query.strip().lower()
+    if not low:
+        return set()
+    return {name for name, pat in _CANONICAL_DEFECT_PATTERNS if pat.search(low)}
+
+
+def _resolve_defect_filter(query: str, defect_type: str) -> tuple[set[str], list[str], set[str]]:
+    """Compute effective exact defect parts and query-only terms/tokens stripped of defect sub-tokens."""
+    defect_low = defect_type.strip().lower()
+    defect_parts = {p.strip() for p in re.split(r"[+/,;\s]+", defect_low) if p.strip()}
+    if not defect_parts:
+        defect_parts = _infer_defect_parts_from_query(query)
+    defect_source = " ".join(sorted(defect_parts))
+    defect_terms = set(_extract_query_terms(defect_source)) if defect_source else set()
+    defect_tokens = _tokenize(defect_source, drop_stopwords=True) if defect_source else set()
+    query_only_terms = [t for t in _extract_query_terms(query) if t not in defect_terms]
+    query_only_tokens = (_tokenize(query, drop_stopwords=True) or _tokenize(query, drop_stopwords=False)) - defect_tokens
+    return defect_parts, query_only_terms, query_only_tokens
 
 
 def _build_kb_index() -> tuple[dict[str, set[str]], dict[str, str], dict[str, float]]:
@@ -255,12 +295,7 @@ def search_rejected_pitfalls(
 
     raw_terms = _extract_query_terms(combined)
     q_tokens = _tokenize(combined, drop_stopwords=True) or _tokenize(combined, drop_stopwords=False)
-    defect_low = defect_type.strip().lower()
-    defect_parts = {p.strip() for p in re.split(r"[+/,;\s]+", defect_low) if p.strip()}
-    defect_terms = set(_extract_query_terms(defect_type)) if defect_low else set()
-    defect_tokens = _tokenize(defect_type, drop_stopwords=True) if defect_low else set()
-    query_only_terms = [t for t in _extract_query_terms(query) if t not in defect_terms]
-    query_only_tokens = (_tokenize(query, drop_stopwords=True) or _tokenize(query, drop_stopwords=False)) - defect_tokens
+    defect_parts, query_only_terms, query_only_tokens = _resolve_defect_filter(query, defect_type)
 
     bad_case_rows = (
         rejected_bad_cases
@@ -357,12 +392,7 @@ def search_knowledge_and_cases(
     q_tokens = _tokenize(combined, drop_stopwords=True)
     if not q_tokens:
         q_tokens = _tokenize(combined, drop_stopwords=False)
-    defect_low = defect_type.strip().lower()
-    defect_parts = {p.strip() for p in re.split(r"[+/,;\s]+", defect_low) if p.strip()}
-    defect_terms = set(_extract_query_terms(defect_type)) if defect_low else set()
-    defect_tokens = _tokenize(defect_type, drop_stopwords=True) if defect_low else set()
-    query_only_terms = [t for t in _extract_query_terms(query) if t not in defect_terms]
-    query_only_tokens = (_tokenize(query, drop_stopwords=True) or _tokenize(query, drop_stopwords=False)) - defect_tokens
+    defect_parts, query_only_terms, query_only_tokens = _resolve_defect_filter(query, defect_type)
     results: list[tuple[float, dict[str, Any]]] = []
 
     for doc in YMS_KNOWLEDGE_DOCS:
