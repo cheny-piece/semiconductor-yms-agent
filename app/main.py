@@ -830,6 +830,7 @@ _FDC_PROXY_ALLOWLIST: dict[str, tuple[re.Pattern[str], ...]] = {
         re.compile(r"^api/knowledge/search$"),
         re.compile(r"^api/knowledge/cases$"),
         re.compile(r"^api/wafers/[A-Za-z0-9_.:-]+(?:/channel)?$"),
+        re.compile(r"^api/analyses/[A-Za-z0-9_-]+/export$"),
     ),
     "POST": (
         re.compile(r"^api/analyses/stream$"),

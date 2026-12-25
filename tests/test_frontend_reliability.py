@@ -1161,4 +1161,182 @@ def test_live_yms_settings_fdc_drawer_guard_registry_and_wafer_a11y_contracts(mo
         assert token in wafer_canvas
 
 
+def _run_sanitize_waveform_points(points) -> dict | None:
+    node = _find_node()
+    if not node:
+        pytest.skip("Node.js runtime not found")
+    util_url = (FRONTEND_SRC / "utils" / "waveformSanitize.js").resolve().as_uri()
+    script = (
+        f"import {{ sanitizeWaveformPoints }} from '{util_url}';"
+        "const input = JSON.parse(process.argv[1]);"
+        "console.log(JSON.stringify(sanitizeWaveformPoints(input)));"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script, json.dumps(points)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def test_fdc_export_proxy_waveform_sanitize_and_cross_wafer_race_contracts(tmp_path, monkeypatch) -> None:
+    # 1. Happy path: sanitizeWaveformPoints sorts by ascending time and computes finite ±2σ bounds
+    unsorted = [
+        {"time": 3, "value": 14.0, "ref": 10.0, "ref_std": 1.0},
+        {"time": 1, "value": 9.0, "ref": 10.0, "ref_std": 0.5},
+        {"time": 2, "value": 11.0, "ref": 10.0, "ref_std": 1.5},
+    ]
+    clean = _run_sanitize_waveform_points(unsorted)
+    assert clean is not None
+    assert [p["time"] for p in clean["points"]] == [1, 2, 3]
+    assert clean["minY"] == 7.0
+    assert clean["maxY"] == 14.0
+    assert clean["spanY"] == 7.0
+
+    # 2. Boundary & empty states: null, empty, 1 point, flat constant signal, negative ref_std
+    assert _run_sanitize_waveform_points(None) is None
+    assert _run_sanitize_waveform_points([]) is None
+    assert _run_sanitize_waveform_points([{"time": 0, "value": 1, "ref": 1}]) is None
+    flat = _run_sanitize_waveform_points(
+        [
+            {"time": 0, "value": 5.0, "ref": 5.0, "ref_std": -2.0},
+            {"time": 1, "value": 5.0, "ref": 5.0, "ref_std": None},
+        ]
+    )
+    assert flat is not None
+    assert flat["minY"] == 4.0 and flat["maxY"] == 6.0 and flat["spanY"] == 2.0
+    assert all(p["ref_std"] == 0 for p in flat["points"])
+
+    # 3. Negative: malformed / null / blank / boolean / NaN-like strings filtered without poisoning bounds
+    dirty = [
+        None,
+        "bad",
+        {"time": 0, "value": None, "ref": 10},
+        {"time": 1, "value": "", "ref": 10},
+        {"time": 2, "value": True, "ref": 10},
+        {"time": 3, "value": "NaN", "ref": 10},
+        {"time": 4, "value": "Infinity", "ref": 10},
+        {"time": 5, "value": 12.5, "ref": 10.0, "ref_std": "NaN"},
+        {"time": "bad-t", "value": 8.5, "ref": 10.0, "ref_std": 0.5},
+    ]
+    sanitized_dirty = _run_sanitize_waveform_points(dirty)
+    assert sanitized_dirty is not None
+    assert len(sanitized_dirty["points"]) == 2
+    assert sanitized_dirty["minY"] == 8.5
+    assert sanitized_dirty["maxY"] == 12.5
+    assert sanitized_dirty["points"][0]["time"] == 5
+    assert sanitized_dirty["points"][1]["time"] == 8  # fallback to original array index
+
+    # 4. Write -> Read-Back + FDC export markdown proxy pass-through contract
+    db_path = tmp_path / "export_readback.db"
+    store = YmsSqliteStore(db_path)
+    store.save_analysis(
+        analysis_id="YMS-EXP-01",
+        wafer_id="LOT-202612-01-W01",
+        lot_id="LOT-202612-01",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=77.2,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "ETCH-03 CH-B 边缘环异常",
+            "root_cause_hypotheses": [],
+            "eight_d_draft": {"d5_corrective_actions": ["更换聚焦环"]},
+            "cited_evidence_ids": ["ONNX-01"],
+        },
+        trace=[],
+        usage={},
+    )
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: store)
+
+    captured_proxy: list[tuple[str, str, dict]] = []
+
+    class _FakeExportResp:
+        status_code = 200
+        headers = {
+            "content-type": "text/markdown; charset=utf-8",
+            "content-disposition": 'attachment; filename="FDC-99_report.md"',
+        }
+        content = "# FDC Report\n- Wafer: l2918\n".encode("utf-8")
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def request(self, method: str, url: str, headers=None, content=None):
+            captured_proxy.append((method, url, dict(headers or {})))
+            return _FakeExportResp()
+
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr(
+        main_mod,
+        "get_settings",
+        lambda: SimpleNamespace(
+            fdc_base_url="http://fdc.invalid:8001",
+            fdc_admin_api_key="secret-admin-key",
+            sqlite_path=db_path,
+        ),
+    )
+
+    client = TestClient(app)
+    yms_md = client.get("/api/yms/analyses/YMS-EXP-01/report.md")
+    assert yms_md.status_code == 200
+    assert "LOT-202612-01-W01" in yms_md.text
+
+    fdc_md = client.get("/fdc-proxy/api/analyses/FDC-99/export?format=md")
+    assert fdc_md.status_code == 200
+    assert "# FDC Report" in fdc_md.text
+    assert "attachment;" in fdc_md.headers.get("content-disposition", "")
+    assert captured_proxy[-1][0] == "GET"
+    assert captured_proxy[-1][1] == "http://fdc.invalid:8001/api/analyses/FDC-99/export?format=md"
+    assert not any(k.lower() == "x-api-key" for k in captured_proxy[-1][2])
+
+    # 5. Frontend contracts: App.jsx, FdcWorkbenchView.jsx & FdcDrawer.jsx race guards & waveform sanitization
+    app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
+    fdc_view = (FRONTEND_SRC / "components" / "FdcWorkbenchView.jsx").read_text(encoding="utf-8")
+    fdc_drawer = (FRONTEND_SRC / "components" / "FdcDrawer.jsx").read_text(encoding="utf-8")
+
+    for token in (
+        "followupAbortRef",
+        "reviewAbortRef",
+        "hubAbortRef",
+        "reader.onerror",
+        "/api/yms/analyses/${encodeURIComponent(aid)}/followup",
+        "/api/yms/analyses/${encodeURIComponent(aid)}/review",
+        "/api/yms/analyses/${encodeURIComponent(doneData.analysis_id)}/report.md",
+        "selectedLot !== demo.lotId ? demo.waferId : null",
+        "selectedLot !== rec.lot_id ? rec.wafer_id : null",
+    ):
+        assert token in app_jsx
+    assert "/api/yms/analyses/${doneData.analysis_id}/report.md" not in app_jsx
+    assert "/api/yms/analyses/${doneData.analysis_id}/followup" not in app_jsx
+    assert "/api/yms/analyses/${doneData.analysis_id}/review" not in app_jsx
+
+    for token in (
+        "sanitizeWaveformPoints",
+        "streamingWaferRef",
+        "followupAbortRef",
+        "reviewAbortRef",
+        "promoteAbortRef",
+        "kbSearchAbortRef",
+        "alarmsAbortRef",
+        "abortAnalysisActions",
+        "isSameStreamingWafer",
+        "reader.onerror",
+    ):
+        assert token in fdc_view
+
+    assert "sanitizeWaveformPoints" in fdc_drawer
+
+
+
 

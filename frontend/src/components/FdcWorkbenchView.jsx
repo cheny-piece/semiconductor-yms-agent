@@ -27,6 +27,7 @@ import {
 import { InlineBoldText } from "../utils/formatText.jsx";
 import { encodeUtf8ToBase64 } from "../utils/base64.js";
 import { readHttpError } from "../utils/httpError.js";
+import { sanitizeWaveformPoints } from "../utils/waveformSanitize.js";
 
 const SUBSYSTEM_ZH = {
   vacuum_pressure: "真空压力子系统",
@@ -92,31 +93,20 @@ function fmtAxis(v, span) {
 }
 
 function WaveformCard({ name, points, isDark, highlight }) {
-  if (!points || points.length < 2) return null;
-  const sorted = [...points].sort((a, b) => Number(a.time || 0) - Number(b.time || 0));
+  const sanitized = sanitizeWaveformPoints(points);
+  if (!sanitized) return null;
+  const { points: sorted, minY, maxY, spanY } = sanitized;
   const W = 420;
   const H = 135;
   const pad = { l: 42, r: 10, t: 10, b: 20 };
 
-  const vals = [];
-  sorted.forEach((p) => {
-    vals.push(p.value, p.ref + 2 * (p.ref_std || 0), p.ref - 2 * (p.ref_std || 0));
-  });
-  let minY = Math.min(...vals);
-  let maxY = Math.max(...vals);
-  if (maxY - minY < 1e-6) {
-    minY -= 1;
-    maxY += 1;
-  }
-  const spanY = maxY - minY;
-
   const sx = (i) => pad.l + (i / (sorted.length - 1)) * (W - pad.l - pad.r);
   const sy = (v) => pad.t + ((maxY - v) / spanY) * (H - pad.t - pad.b);
 
-  const upper = sorted.map((p, i) => `${sx(i).toFixed(1)},${sy(p.ref + 2 * (p.ref_std || 0)).toFixed(1)}`);
+  const upper = sorted.map((p, i) => `${sx(i).toFixed(1)},${sy(p.ref + 2 * p.ref_std).toFixed(1)}`);
   const lower = [...sorted]
     .reverse()
-    .map((p, ri) => `${sx(sorted.length - 1 - ri).toFixed(1)},${sy(p.ref - 2 * (p.ref_std || 0)).toFixed(1)}`);
+    .map((p, ri) => `${sx(sorted.length - 1 - ri).toFixed(1)},${sy(p.ref - 2 * p.ref_std).toFixed(1)}`);
   const bandPath = `M ${upper.join(" L ")} L ${lower.join(" L ")} Z`;
   const refPath = sorted.map((p, i) => `${i === 0 ? "M" : "L"} ${sx(i).toFixed(1)},${sy(p.ref).toFixed(1)}`).join(" ");
   const valPath = sorted.map((p, i) => `${i === 0 ? "M" : "L"} ${sx(i).toFixed(1)},${sy(p.value).toFixed(1)}`).join(" ");
@@ -209,11 +199,35 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
 
   const fileInputRef = useRef(null);
   const abortRef = useRef(null);
+  const streamingWaferRef = useRef(null);
   const channelAbortRef = useRef(null);
   const uploadDetailAbortRef = useRef(null);
   const kbSettingsAbortRef = useRef(null);
+  const followupAbortRef = useRef(null);
+  const reviewAbortRef = useRef(null);
+  const promoteAbortRef = useRef(null);
+  const kbSearchAbortRef = useRef(null);
+  const alarmsAbortRef = useRef(null);
   const fdcRevokeTriggerRefs = useRef({});
   const fdcRevokeInputRef = useRef(null);
+
+  const abortAnalysisActions = () => {
+    if (followupAbortRef.current) {
+      followupAbortRef.current.abort();
+      followupAbortRef.current = null;
+    }
+    if (reviewAbortRef.current) {
+      reviewAbortRef.current.abort();
+      reviewAbortRef.current = null;
+    }
+    if (promoteAbortRef.current) {
+      promoteAbortRef.current.abort();
+      promoteAbortRef.current = null;
+    }
+    setFollowupBusy(false);
+    setReviewBusy(false);
+    setPromoteBusy(false);
+  };
 
   useEffect(() => {
     return () => {
@@ -221,6 +235,11 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
       channelAbortRef.current?.abort();
       uploadDetailAbortRef.current?.abort();
       kbSettingsAbortRef.current?.abort();
+      followupAbortRef.current?.abort();
+      reviewAbortRef.current?.abort();
+      promoteAbortRef.current?.abort();
+      kbSearchAbortRef.current?.abort();
+      alarmsAbortRef.current?.abort();
     };
   }, []);
 
@@ -256,21 +275,36 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
   }, [fdcRevokeTarget]);
 
   const loadAlarms = () => {
+    if (alarmsAbortRef.current) {
+      alarmsAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    alarmsAbortRef.current = controller;
     setLoading(true);
     setErr("");
-    fetch("/fdc-proxy/api/alarms")
+    fetch("/fdc-proxy/api/alarms", { signal: controller.signal })
       .then(async (r) => {
         if (!r.ok) throw new Error(await readHttpError(r));
         return r.json();
       })
       .then((list) => {
+        if (alarmsAbortRef.current !== controller) return;
         setAlarms(list || []);
         if (list?.length && !selectedWafer && !targetWaferId) {
           setSelectedWafer(list[0].wafer_id);
         }
       })
-      .catch((e) => setErr(`无法连接 FDC 服务: ${e.message}`))
-      .finally(() => setLoading(false));
+      .catch((e) => {
+        if (e.name !== "AbortError" && alarmsAbortRef.current === controller) {
+          setErr(`无法连接 FDC 服务: ${e.message}`);
+        }
+      })
+      .finally(() => {
+        if (alarmsAbortRef.current === controller) {
+          alarmsAbortRef.current = null;
+          setLoading(false);
+        }
+      });
   };
 
   const loadKbAndSettings = async () => {
@@ -398,6 +432,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
 
   useEffect(() => {
     if (!selectedWafer) return;
+    abortAnalysisActions();
     if (channelAbortRef.current) {
       channelAbortRef.current.abort();
       channelAbortRef.current = null;
@@ -406,13 +441,25 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
       uploadDetailAbortRef.current.abort();
       uploadDetailAbortRef.current = null;
     }
+    const isSameStreamingWafer = Boolean(
+      abortRef.current && streamingWaferRef.current === selectedWafer
+    );
+    if (abortRef.current && !isSameStreamingWafer) {
+      abortRef.current.abort();
+      abortRef.current = null;
+      streamingWaferRef.current = null;
+      setStreaming(false);
+      setStageMsg("");
+    }
     const controller = new AbortController();
     setExtraChannel(null);
     setSelectedChannelVar("");
-    setAnalysisResult(null);
-    setToolTrace([]);
-    setFollowups([]);
-    setReviewMsg({ text: "", isError: false });
+    if (!isSameStreamingWafer) {
+      setAnalysisResult(null);
+      setToolTrace([]);
+      setFollowups([]);
+      setReviewMsg({ text: "", isError: false });
+    }
     fetch(`/fdc-proxy/api/wafers/${encodeURIComponent(selectedWafer)}`, { signal: controller.signal })
       .then(async (r) => {
         if (!r.ok) {
@@ -469,6 +516,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
       abortRef.current.abort();
       abortRef.current = null;
     }
+    streamingWaferRef.current = null;
     if (uploadDetailAbortRef.current) {
       uploadDetailAbortRef.current.abort();
       uploadDetailAbortRef.current = null;
@@ -482,6 +530,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
     const wid = waferIdOverride || selectedWafer;
     const q = questionOverride || question;
     if (!wid) return;
+    abortAnalysisActions();
     if (uploadDetailAbortRef.current) {
       uploadDetailAbortRef.current.abort();
       uploadDetailAbortRef.current = null;
@@ -489,6 +538,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
     if (abortRef.current) abortRef.current.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    streamingWaferRef.current = wid;
     const timeoutId = setTimeout(() => controller.abort(), 38000);
 
     setStreaming(true);
@@ -554,6 +604,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
       clearTimeout(timeoutId);
       if (abortRef.current === controller) {
         abortRef.current = null;
+        streamingWaferRef.current = null;
         setStreaming(false);
       }
     }
@@ -574,6 +625,9 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
       return;
     }
     const reader = new FileReader();
+    reader.onerror = () => {
+      setErr("读取 CSV 文件失败，请检查文件状态后重试。");
+    };
     reader.onload = async () => {
       const text = String(reader.result || "");
       const b64 = encodeUtf8ToBase64(text);
@@ -623,6 +677,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
       }
 
       // 2. Stream real SSE analysis from /fdc-proxy/api/uploads/analyze/stream
+      abortAnalysisActions();
       if (uploadDetailAbortRef.current) {
         uploadDetailAbortRef.current.abort();
         uploadDetailAbortRef.current = null;
@@ -630,6 +685,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
       if (abortRef.current) abortRef.current.abort();
       const controller = new AbortController();
       abortRef.current = controller;
+      streamingWaferRef.current = null;
       const timeoutId = setTimeout(() => controller.abort(), 45000);
 
       setStreaming(true);
@@ -730,17 +786,24 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
     const aid = analysisResult?.id || analysisResult?.analysis_id;
     const q = followupInput.trim();
     if (followupBusy || !aid || !q) return;
+    if (followupAbortRef.current) {
+      followupAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    followupAbortRef.current = controller;
     setFollowupBusy(true);
     try {
       const resp = await fetch(`/fdc-proxy/api/analyses/${encodeURIComponent(aid)}/followup`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ question: q }),
+        signal: controller.signal,
       });
       if (!resp.ok) {
         throw new Error(await readHttpError(resp));
       }
       const data = await resp.json().catch(() => ({}));
+      if (followupAbortRef.current !== controller) return;
       const answer = data.answer || data.reply;
       if (!answer) {
         throw new Error("FDC 服务未返回有效追问内容");
@@ -748,15 +811,24 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
       setFollowups((prev) => [...prev, { q, a: answer }]);
       setFollowupInput("");
     } catch (e) {
+      if (e.name === "AbortError" || followupAbortRef.current !== controller) return;
       setErr(`追问失败: ${e.message}`);
     } finally {
-      setFollowupBusy(false);
+      if (followupAbortRef.current === controller) {
+        followupAbortRef.current = null;
+        setFollowupBusy(false);
+      }
     }
   };
 
   const handleReview = async (decision) => {
     const aid = analysisResult?.id || analysisResult?.analysis_id;
     if (reviewBusy || !aid) return;
+    if (reviewAbortRef.current) {
+      reviewAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    reviewAbortRef.current = controller;
     setReviewBusy(true);
     setReviewMsg({ text: "", isError: false });
     try {
@@ -764,7 +836,9 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ decision, note: reviewNote || "EE 复核确认" }),
+        signal: controller.signal,
       });
+      if (reviewAbortRef.current !== controller) return;
       if (resp.ok) {
         setReviewMsg({
           text: decision === "confirmed" ? "已提交 EE 确认复核" : "已提交驳回标注",
@@ -774,23 +848,35 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
         setReviewMsg({ text: `复核失败：${await readHttpError(resp)}`, isError: true });
       }
     } catch (e) {
+      if (e.name === "AbortError" || reviewAbortRef.current !== controller) return;
       setReviewMsg({ text: `复核请求异常：${e.message}`, isError: true });
     } finally {
-      setReviewBusy(false);
+      if (reviewAbortRef.current === controller) {
+        reviewAbortRef.current = null;
+        setReviewBusy(false);
+      }
     }
   };
 
   const handlePromoteCase = async () => {
     const aid = analysisResult?.id || analysisResult?.analysis_id;
     if (promoteBusy || !aid) return;
+    if (promoteAbortRef.current) {
+      promoteAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    promoteAbortRef.current = controller;
     setPromoteBusy(true);
     setReviewMsg({ text: "正在写入 FDC Case Memory 并热更新索引...", isError: false });
     try {
       const resp = await fetch(`/fdc-proxy/api/analyses/${encodeURIComponent(aid)}/promote-case`, {
         method: "POST",
+        signal: controller.signal,
       });
+      if (promoteAbortRef.current !== controller) return;
       if (resp.ok) {
         const data = await resp.json().catch(() => ({}));
+        if (promoteAbortRef.current !== controller) return;
         setReviewMsg({
           text: `📌 已成功沉淀至 FDC Case Memory（${data.chunk_id || data.title || "OK"}）！`,
           isError: false,
@@ -800,29 +886,47 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
         setReviewMsg({ text: `沉淀未通过：${await readHttpError(resp)}`, isError: true });
       }
     } catch (e) {
+      if (e.name === "AbortError" || promoteAbortRef.current !== controller) return;
       setReviewMsg({ text: `沉淀请求异常：${e.message}`, isError: true });
     } finally {
-      setPromoteBusy(false);
+      if (promoteAbortRef.current === controller) {
+        promoteAbortRef.current = null;
+        setPromoteBusy(false);
+      }
     }
   };
 
   const handleKbSearch = async (overrideQuery) => {
     const q = (typeof overrideQuery === "string" ? overrideQuery : kbQuery).trim();
-    if (!q || kbLoading) return;
+    if (!q) return;
+    if (kbSearchAbortRef.current) {
+      kbSearchAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    kbSearchAbortRef.current = controller;
     setKbLoading(true);
     setKbSearched(true);
     setKbError("");
     try {
-      const r = await fetch(`/fdc-proxy/api/knowledge/search?q=${encodeURIComponent(q)}&top_k=5`);
+      const r = await fetch(`/fdc-proxy/api/knowledge/search?q=${encodeURIComponent(q)}&top_k=5`, {
+        signal: controller.signal,
+      });
       if (!r.ok) {
         throw new Error(await readHttpError(r));
       }
       const d = await r.json();
-      setKbHits(Array.isArray(d) ? d : d.results || d.hits || []);
+      if (kbSearchAbortRef.current === controller) {
+        setKbHits(Array.isArray(d) ? d : d.results || d.hits || []);
+      }
     } catch (e) {
-      setKbError(`FDC 知识检索失败：${e.message}`);
+      if (e.name !== "AbortError" && kbSearchAbortRef.current === controller) {
+        setKbError(`FDC 知识检索失败：${e.message}`);
+      }
     } finally {
-      setKbLoading(false);
+      if (kbSearchAbortRef.current === controller) {
+        kbSearchAbortRef.current = null;
+        setKbLoading(false);
+      }
     }
   };
 

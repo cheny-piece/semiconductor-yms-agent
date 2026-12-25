@@ -158,6 +158,9 @@ def test_fdc_proxy_blocks_admin_and_unsafe_paths_without_upstream_call(monkeypat
         ("POST", "/fdc-proxy/api/knowledge/history/snap1/restore"),
         ("GET", "/fdc-proxy/api/audit/backup"),
         ("DELETE", "/fdc-proxy/api/analyses/A-123"),
+        ("POST", "/fdc-proxy/api/analyses/A-123/export"),
+        ("DELETE", "/fdc-proxy/api/analyses/A-123/export"),
+        ("GET", "/fdc-proxy/api/analyses/../settings/export"),
         ("PATCH", "/fdc-proxy/api/settings"),
         ("GET", "/fdc-proxy"),
         ("GET", "/fdc-proxy/api/wafers/%2e%2e/knowledge/chunks"),
@@ -173,13 +176,16 @@ def test_fdc_proxy_blocks_admin_and_unsafe_paths_without_upstream_call(monkeypat
         ("GET", "/fdc-proxy/api/wafers/l3120"),
         ("GET", "/fdc-proxy/api/wafers/l3120/channel?var=Pressure"),
         ("GET", "/fdc-proxy/api/knowledge/search?q=Pressure"),
+        ("GET", "/fdc-proxy/api/analyses/A-123/export?format=md"),
         ("POST", "/fdc-proxy/api/analyses/A-123/promote-case"),
     ]
     for method, path in allowed_no_admin:
         resp = client.request(method, path, headers={"X-API-Key": "attacker-spoof"})
         assert resp.status_code == 200
-        _, _, fwd_headers = upstream_calls[-1]
+        _, fwd_url, fwd_headers = upstream_calls[-1]
         assert not any(k.lower() == "x-api-key" for k in fwd_headers)
+        if path.endswith("/export?format=md"):
+            assert fwd_url == "http://fdc.invalid:8001/api/analyses/A-123/export?format=md"
 
     # Only PUT /fdc-proxy/api/settings attaches the configured admin key
     put_resp = client.put("/fdc-proxy/api/settings", json={"z_threshold": 5.5})

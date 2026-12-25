@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Activity, AlertTriangle, ExternalLink, Layers, Link2, Waves, X } from "lucide-react";
 import { readHttpError } from "../utils/httpError.js";
+import { sanitizeWaveformPoints } from "../utils/waveformSanitize.js";
 
 const SUBSYSTEM_ZH = {
   vacuum_pressure: "真空压力子系统",
@@ -20,29 +21,21 @@ const SHAPE_ZH = {
 };
 
 function MiniSparkline({ name, points }) {
-  if (!points || points.length < 2) return null;
+  const sanitized = sanitizeWaveformPoints(points);
+  if (!sanitized) return null;
+  const { points: sorted, minY, maxY, spanY } = sanitized;
   const W = 380;
   const H = 82;
   const pad = { l: 8, r: 8, t: 8, b: 8 };
-  const vals = [];
-  points.forEach((p) => {
-    vals.push(p.value, p.ref + 2 * (p.ref_std || 0), p.ref - 2 * (p.ref_std || 0));
-  });
-  let minY = Math.min(...vals);
-  let maxY = Math.max(...vals);
-  if (maxY - minY < 1e-6) {
-    minY -= 1;
-    maxY += 1;
-  }
-  const sx = (i) => pad.l + (i / (points.length - 1)) * (W - pad.l - pad.r);
-  const sy = (v) => pad.t + ((maxY - v) / (maxY - minY)) * (H - pad.t - pad.b);
-  const upper = points.map((p, i) => `${sx(i).toFixed(1)},${sy(p.ref + 2 * (p.ref_std || 0)).toFixed(1)}`);
-  const lower = [...points]
+  const sx = (i) => pad.l + (i / (sorted.length - 1)) * (W - pad.l - pad.r);
+  const sy = (v) => pad.t + ((maxY - v) / spanY) * (H - pad.t - pad.b);
+  const upper = sorted.map((p, i) => `${sx(i).toFixed(1)},${sy(p.ref + 2 * p.ref_std).toFixed(1)}`);
+  const lower = [...sorted]
     .reverse()
-    .map((p, ri) => `${sx(points.length - 1 - ri).toFixed(1)},${sy(p.ref - 2 * (p.ref_std || 0)).toFixed(1)}`);
+    .map((p, ri) => `${sx(sorted.length - 1 - ri).toFixed(1)},${sy(p.ref - 2 * p.ref_std).toFixed(1)}`);
   const bandPath = `M ${upper.join(" L ")} L ${lower.join(" L ")} Z`;
-  const refPath = points.map((p, i) => `${i === 0 ? "M" : "L"} ${sx(i).toFixed(1)},${sy(p.ref).toFixed(1)}`).join(" ");
-  const valPath = points.map((p, i) => `${i === 0 ? "M" : "L"} ${sx(i).toFixed(1)},${sy(p.value).toFixed(1)}`).join(" ");
+  const refPath = sorted.map((p, i) => `${i === 0 ? "M" : "L"} ${sx(i).toFixed(1)},${sy(p.ref).toFixed(1)}`).join(" ");
+  const valPath = sorted.map((p, i) => `${i === 0 ? "M" : "L"} ${sx(i).toFixed(1)},${sy(p.value).toFixed(1)}`).join(" ");
 
   return (
     <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">

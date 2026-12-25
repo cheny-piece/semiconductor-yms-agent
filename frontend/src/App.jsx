@@ -265,6 +265,19 @@ export default function App() {
   const pendingWaferRef = useRef(null);
   const abortRef = useRef(null);
   const replayAbortRef = useRef(null);
+  const followupAbortRef = useRef(null);
+  const reviewAbortRef = useRef(null);
+  const hubAbortRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      replayAbortRef.current?.abort();
+      followupAbortRef.current?.abort();
+      reviewAbortRef.current?.abort();
+      hubAbortRef.current?.abort();
+    };
+  }, []);
 
   const fdcUrl = `${window.location.protocol}//${window.location.hostname}:8001`;
 
@@ -292,17 +305,35 @@ export default function App() {
   }, []);
 
   const refreshHub = () => {
+    if (hubAbortRef.current) {
+      hubAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    hubAbortRef.current = controller;
     setHubLoading(true);
-    fetch("/api/hub/agents")
-      .then((r) => r.json())
-      .then(setHubSummary)
+    fetch("/api/hub/agents", { signal: controller.signal })
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
+      .then((d) => {
+        if (hubAbortRef.current === controller) setHubSummary(d);
+      })
       .catch(() => {})
-      .finally(() => setHubLoading(false));
+      .finally(() => {
+        if (hubAbortRef.current === controller) {
+          hubAbortRef.current = null;
+          setHubLoading(false);
+        }
+      });
   };
 
   const refreshCases = () => {
     return fetch("/api/yms/cases?status=all")
-      .then((r) => r.json())
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
       .then((d) => {
         const list = d.cases || [];
         setCasesData({
@@ -315,10 +346,19 @@ export default function App() {
   };
 
   useEffect(() => {
-    fetch("/health").then((r) => r.json()).then(setHealth).catch(() => {});
+    fetch("/health")
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
+      .then(setHealth)
+      .catch(() => {});
     refreshHub();
     fetch("/api/yms/lots")
-      .then((r) => r.json())
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
       .then((d) => {
         const list = d.lots || [];
         setLots(list);
@@ -365,6 +405,16 @@ export default function App() {
   }, [selectedWaferId, waferReloadTick]);
 
   const resetAnalysis = () => {
+    if (followupAbortRef.current) {
+      followupAbortRef.current.abort();
+      followupAbortRef.current = null;
+    }
+    if (reviewAbortRef.current) {
+      reviewAbortRef.current.abort();
+      reviewAbortRef.current = null;
+    }
+    setYmsFollowupBusy(false);
+    setReviewBusy(false);
     setStageMsg("");
     setClassifyData(null);
     setVlmData(null);
@@ -448,6 +498,7 @@ export default function App() {
   };
 
   const handleLotChange = (nextLot) => {
+    pendingWaferRef.current = null;
     if (replayAbortRef.current) {
       replayAbortRef.current.abort();
       replayAbortRef.current = null;
@@ -462,6 +513,7 @@ export default function App() {
   };
 
   const handleWaferChange = (nextWaferId) => {
+    pendingWaferRef.current = null;
     if (replayAbortRef.current) {
       replayAbortRef.current.abort();
       replayAbortRef.current = null;
@@ -486,7 +538,7 @@ export default function App() {
   const handleQuickDemo = (demo) => {
     if (running) return;
     setActiveView("yms");
-    pendingWaferRef.current = demo.waferId;
+    pendingWaferRef.current = selectedLot !== demo.lotId ? demo.waferId : null;
     if (selectedWaferId === demo.waferId && waferDetail?.lot_id === "CUSTOM_UPLOAD") {
       setWaferReloadTick((t) => t + 1);
     }
@@ -507,6 +559,10 @@ export default function App() {
     }
     const uploadedWaferId = file.name.replace(/\.csv$/i, "") || "CUSTOM-WAFER";
     const reader = new FileReader();
+    reader.onerror = () => {
+      resetAnalysis();
+      setErrorMsg("读取 CSV 文件失败，请检查文件状态后重试。");
+    };
     reader.onload = () => {
       const csvText = String(reader.result || "");
       const parsed = parseWaferCsvLocal(csvText);
@@ -532,29 +588,40 @@ export default function App() {
 
   const handleYmsFollowup = async () => {
     const q = ymsFollowupInput.trim();
-    if (ymsFollowupBusy || !doneData?.analysis_id || !q) return;
+    const aid = doneData?.analysis_id;
+    if (ymsFollowupBusy || !aid || !q) return;
+    if (followupAbortRef.current) {
+      followupAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    followupAbortRef.current = controller;
     setYmsFollowupBusy(true);
     try {
       const history = ymsFollowups.slice(-5).flatMap((turn) => [
         { role: "user", content: turn.q },
         { role: "assistant", content: turn.a },
       ]);
-      const r = await fetch(`/api/yms/analyses/${doneData.analysis_id}/followup`, {
+      const r = await fetch(`/api/yms/analyses/${encodeURIComponent(aid)}/followup`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ question: q, history }),
+        signal: controller.signal,
       });
-      const d = await r.json().catch(() => ({}));
       if (!r.ok) {
-        const msg = typeof d?.detail === "string" ? d.detail : d?.detail?.message || d?.error || `HTTP ${r.status}`;
-        throw new Error(msg);
+        throw new Error(await readHttpError(r));
       }
+      const d = await r.json().catch(() => ({}));
+      if (followupAbortRef.current !== controller) return;
       setYmsFollowups((prev) => [...prev, { q, a: d.answer || "暂无回复内容。" }]);
       setYmsFollowupInput("");
     } catch (e) {
+      if (e.name === "AbortError" || followupAbortRef.current !== controller) return;
       setErrorMsg(`追问失败: ${e.message}`);
     } finally {
-      setYmsFollowupBusy(false);
+      if (followupAbortRef.current === controller) {
+        followupAbortRef.current = null;
+        setYmsFollowupBusy(false);
+      }
     }
   };
 
@@ -582,7 +649,7 @@ export default function App() {
       resetAnalysis();
       const isDuckDbLot = Boolean(rec.lot_id && lots.some((l) => l.lot_id === rec.lot_id));
       if (isDuckDbLot) {
-        pendingWaferRef.current = rec.wafer_id;
+        pendingWaferRef.current = selectedLot !== rec.lot_id ? rec.wafer_id : null;
         setSelectedLot(rec.lot_id);
         if (rec.wafer_id) setSelectedWaferId(rec.wafer_id);
         if (
@@ -632,30 +699,43 @@ export default function App() {
   };
 
   const handleReview = async (decision) => {
-    if (reviewBusy || !doneData?.analysis_id) return;
+    const aid = doneData?.analysis_id;
+    if (reviewBusy || !aid) return;
+    if (reviewAbortRef.current) {
+      reviewAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    reviewAbortRef.current = controller;
     setReviewBusy(true);
     try {
-      const resp = await fetch(`/api/yms/analyses/${doneData.analysis_id}/review`, {
+      const resp = await fetch(`/api/yms/analyses/${encodeURIComponent(aid)}/review`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           decision,
           rejection_reason: decision === "rejected" ? rejectReason : null,
         }),
+        signal: controller.signal,
       });
-      const body = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        const msg = typeof body?.detail === "string" ? body.detail : body?.detail?.message || `HTTP ${resp.status}`;
-        setErrorMsg(`人工复核提交失败: ${msg}`);
+        const msg = await readHttpError(resp);
+        if (reviewAbortRef.current === controller) {
+          setErrorMsg(`人工复核提交失败: ${msg}`);
+        }
         return;
       }
+      if (reviewAbortRef.current !== controller) return;
       setReviewStatus(decision);
       setShowRejectBox(false);
       refreshCases();
     } catch (e) {
+      if (e.name === "AbortError" || reviewAbortRef.current !== controller) return;
       setErrorMsg(`人工复核提交失败: ${e.message}`);
     } finally {
-      setReviewBusy(false);
+      if (reviewAbortRef.current === controller) {
+        reviewAbortRef.current = null;
+        setReviewBusy(false);
+      }
     }
   };
 
@@ -1197,7 +1277,7 @@ export default function App() {
                       )}
                     </div>
                     <a
-                      href={`/api/yms/analyses/${doneData.analysis_id}/report.md`}
+                      href={`/api/yms/analyses/${encodeURIComponent(doneData.analysis_id)}/report.md`}
                       target="_blank"
                       rel="noreferrer"
                       className="px-3 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-200 flex items-center gap-1.5 font-medium"
