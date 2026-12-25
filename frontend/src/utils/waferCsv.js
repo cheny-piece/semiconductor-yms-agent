@@ -3,16 +3,25 @@
  * into { waferMap, yieldPct } matching backend parse_wafer_csv semantics.
  * Returns null if the input is invalid, oversized, or non-wafer (e.g. FDC sensor CSV).
  */
+function cleanCsvCell(cell) {
+  let val = String(cell).trim();
+  if (val.length >= 2 && ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))) {
+    val = val.slice(1, -1).trim();
+  }
+  return val;
+}
+
 export function parseWaferCsvLocal(csvText, maxDim = 128, maxCoordRows = maxDim * maxDim) {
   if (typeof csvText !== "string" || maxDim < 1 || maxCoordRows < 1) return null;
   const lines = csvText
+    .replace(/^\uFEFF/, "")
     .trim()
     .split(/\r?\n/)
     .map((ln) => ln.trim())
     .filter(Boolean);
   if (!lines.length) return null;
 
-  const firstParts = lines[0].split(",").map((p) => p.trim().toLowerCase());
+  const firstParts = lines[0].split(",").map((p) => cleanCsvCell(p).toLowerCase());
   const nonWaferHeaders = new Set(["time", "pressure", "rf pwr", "vat valve", "bcl3 flow"]);
   if (firstParts.some((h) => nonWaferHeaders.has(h))) {
     return null;
@@ -32,7 +41,7 @@ export function parseWaferCsvLocal(csvText, maxDim = 128, maxCoordRows = maxDim 
     let minY = 0;
     let maxY = 0;
     for (const ln of lines.slice(1)) {
-      const parts = ln.split(",").map((p) => p.trim());
+      const parts = ln.split(",").map((p) => cleanCsvCell(p));
       if (parts.length < 3) continue;
       const fx = Number(parts[0]);
       const fy = Number(parts[1]);
@@ -82,7 +91,7 @@ export function parseWaferCsvLocal(csvText, maxDim = 128, maxCoordRows = maxDim 
     for (const ln of lines) {
       const parts = ln
         .split(",")
-        .map((p) => p.trim())
+        .map((p) => cleanCsvCell(p))
         .filter((p) => p !== "");
       if (!parts.length) continue;
       if (rows.length >= maxDim || parts.length > maxDim) return null;

@@ -176,8 +176,9 @@ class YmsSqliteStore:
         """Atomically check and increment daily counter via BEGIN IMMEDIATE; return False if circuit breaker tripped."""
         if kind not in {"llm", "vlm"}:
             raise ValueError(f"Unsupported usage kind: {kind}")
-        if max_limit <= 0:
+        if isinstance(max_limit, bool) or max_limit <= 0:
             return False
+        safe_tokens = _safe_nonneg_int(tokens)
         today = date.today().isoformat()
         col = "llm_calls" if kind == "llm" else "vlm_calls"
         conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
@@ -191,7 +192,7 @@ class YmsSqliteStore:
             )
             cur = conn.execute(
                 f"UPDATE daily_usage SET {col} = {col} + 1, total_tokens = total_tokens + ? WHERE usage_date = ? AND {col} < ?",
-                (int(tokens), today, int(max_limit)),
+                (safe_tokens, today, int(max_limit)),
             )
             allowed = cur.rowcount == 1
             conn.execute("COMMIT")
@@ -206,7 +207,8 @@ class YmsSqliteStore:
             conn.close()
 
     def add_tokens(self, tokens: int) -> None:
-        if tokens <= 0:
+        safe_tokens = _safe_nonneg_int(tokens)
+        if safe_tokens <= 0:
             return
         today = date.today().isoformat()
         with self._session() as conn:
@@ -216,7 +218,7 @@ class YmsSqliteStore:
             )
             conn.execute(
                 "UPDATE daily_usage SET total_tokens = total_tokens + ? WHERE usage_date = ?",
-                (int(tokens), today),
+                (safe_tokens, today),
             )
 
     def save_analysis(
@@ -416,14 +418,10 @@ class YmsSqliteStore:
         rejection_reason: str | None = None,
         reviewer_note: str | None = None,
     ) -> dict[str, Any]:
-        rec = self.get_analysis(analysis_id)
-        if rec is None:
-            raise KeyError(f"Analysis {analysis_id} not found.")
         if decision not in {"confirmed", "rejected"}:
             raise ValueError("decision must be 'confirmed' or 'rejected'.")
 
         now = _utc_now()
-        was_confirmed = str(rec.get("status") or "") == "confirmed"
         effective_rejection = (
             None
             if decision == "confirmed"
@@ -432,7 +430,28 @@ class YmsSqliteStore:
         effective_note = reviewer_note.strip() if isinstance(reviewer_note, str) and reviewer_note.strip() else None
         case_id: str | None = None
         merged = False
-        with self._session() as conn:
+
+        # Execute read-check-write inside a single BEGIN IMMEDIATE transaction so concurrent
+        # review submissions cannot double-increment hit_count or insert duplicate CASE-* rows.
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=10000;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("BEGIN IMMEDIATE")
+
+            row = conn.execute(
+                "SELECT status, final_pattern, report_json FROM analyses WHERE analysis_id = ?",
+                (analysis_id,),
+            ).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                raise KeyError(f"Analysis {analysis_id} not found.")
+
+            was_confirmed = str(row["status"] or "") == "confirmed"
+            report = _safe_json_loads(row["report_json"], dict, dict)
+            final_pattern = str(row["final_pattern"] or "")
+
             conn.execute(
                 """
                 UPDATE analyses
@@ -442,15 +461,18 @@ class YmsSqliteStore:
                 (decision, effective_rejection, effective_note, now, analysis_id),
             )
             if decision == "confirmed":
-                report = rec["report"] if isinstance(rec.get("report"), dict) else {}
                 hyps = report.get("root_cause_hypotheses")
                 hyps_list = hyps if isinstance(hyps, list) else []
                 top_h = hyps_list[0] if hyps_list and isinstance(hyps_list[0], dict) else {}
                 raw_eight_d = report.get("eight_d_draft")
                 eight_d = raw_eight_d if isinstance(raw_eight_d, dict) else {}
                 actions = eight_d.get("d5_corrective_actions") or []
-                action_text = "; ".join(actions) if isinstance(actions, list) else str(actions)
-                defect_pat = str(report.get("defect_pattern") or rec["final_pattern"])
+                action_text = (
+                    "; ".join(str(a).strip() for a in actions if a is not None and str(a).strip())
+                    if isinstance(actions, list)
+                    else str(actions).strip()
+                )
+                defect_pat = str(report.get("defect_pattern") or final_pattern)
                 r_step = str(top_h.get("step_id") or "")
                 r_tool = str(top_h.get("tool_id") or "")
                 r_chamber = str(top_h.get("chamber_id") or "")
@@ -517,6 +539,15 @@ class YmsSqliteStore:
                             now,
                         ),
                     )
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
 
         return {
             "analysis_id": analysis_id,

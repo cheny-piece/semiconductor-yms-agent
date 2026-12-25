@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 from dataclasses import dataclass
@@ -40,9 +41,12 @@ class WaferOnnxClassifier:
         self.classes: list[str] = list(DEFECT_CLASSES)
         meta_path = model_path.with_suffix(".meta.json")
         if meta_path.exists():
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            if isinstance(meta.get("classes"), list):
-                self.classes = [str(c) for c in meta["classes"]]
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(meta, dict) and isinstance(meta.get("classes"), list) and meta["classes"]:
+                    self.classes = [str(c) for c in meta["classes"]]
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                self.classes = list(DEFECT_CLASSES)
 
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = 2
@@ -109,13 +113,35 @@ class WaferOnnxClassifier:
         )
 
     def _parse_probabilities(self, outputs: list[Any]) -> dict[str, float]:
+        def _clean_prob(raw_v: Any) -> float:
+            if isinstance(raw_v, bool):
+                return 0.0
+            try:
+                fval = float(raw_v)
+            except (TypeError, ValueError, OverflowError):
+                return 0.0
+            if not math.isfinite(fval):
+                return 0.0
+            return max(0.0, min(1.0, fval))
+
         # skl2onnx zipmap=False outputs [label_array, prob_2d_array]; zipmap=True outputs [label_array, list[dict]]
         if len(outputs) >= 2:
             raw_probs = outputs[1]
             if isinstance(raw_probs, list) and raw_probs and isinstance(raw_probs[0], dict):
-                return {str(k): float(v) for k, v in raw_probs[0].items()}
-            arr = np.asarray(raw_probs, dtype=np.float64).ravel()
-            if len(arr) == len(self.classes):
-                return {self.classes[i]: float(arr[i]) for i in range(len(self.classes))}
-        pred_label = str(np.asarray(outputs[0]).ravel()[0])
+                cleaned = {str(k): _clean_prob(v) for k, v in raw_probs[0].items() if str(k).strip()}
+                if cleaned:
+                    return cleaned
+            try:
+                arr = np.asarray(raw_probs, dtype=np.float64).ravel()
+                if len(arr) == len(self.classes) and len(arr) > 0:
+                    return {self.classes[i]: _clean_prob(arr[i]) for i in range(len(self.classes))}
+            except (TypeError, ValueError):
+                pass
+        pred_label = ""
+        if outputs:
+            flat = np.asarray(outputs[0]).ravel()
+            if flat.size > 0:
+                pred_label = str(flat[0])
+        if pred_label not in self.classes:
+            pred_label = "none" if "none" in self.classes else self.classes[0]
         return {c: (1.0 if c == pred_label else 0.0) for c in self.classes}

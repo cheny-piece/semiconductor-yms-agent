@@ -4,6 +4,7 @@ import asyncio
 import math
 import time
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -271,10 +272,26 @@ def _build_fdc_anomaly_result(
     mapping: dict[str, Any],
     started_at: float,
 ) -> dict[str, Any]:
-    contributors = detail.get("top_contributors") or detail.get("anomalies") or []
-    causal = detail.get("causal_analysis") or detail.get("causal_summary") or {}
-    pca = detail.get("multivariate") or detail.get("pca") or {}
-    upstream_subs = set(causal.get("likely_upstream_roots") or [])
+    safe_detail = detail if isinstance(detail, dict) else {}
+    raw_contributors = safe_detail.get("top_contributors") or safe_detail.get("anomalies") or []
+    contributors = [c for c in raw_contributors if isinstance(c, dict)] if isinstance(raw_contributors, list) else []
+    raw_causal = safe_detail.get("causal_analysis") or safe_detail.get("causal_summary") or {}
+    causal = raw_causal if isinstance(raw_causal, dict) else {}
+    raw_pca = safe_detail.get("multivariate") or safe_detail.get("pca") or {}
+    pca = raw_pca if isinstance(raw_pca, dict) else {}
+    raw_upstream_roots = causal.get("likely_upstream_roots")
+    upstream_roots_list = (
+        [str(x) for x in raw_upstream_roots if isinstance(x, (str, int, float)) and str(x).strip()]
+        if isinstance(raw_upstream_roots, list)
+        else []
+    )
+    upstream_subs = set(upstream_roots_list)
+    raw_downstream_syms = causal.get("likely_downstream_symptoms")
+    downstream_syms_list = (
+        [str(x) for x in raw_downstream_syms if isinstance(x, (str, int, float)) and str(x).strip()]
+        if isinstance(raw_downstream_syms, list)
+        else []
+    )
 
     root_sensors = []
     downstream_sensors = []
@@ -306,9 +323,10 @@ def _build_fdc_anomaly_result(
         except (TypeError, ValueError):
             return (1, 0.0)
 
-    raw_plots = detail.get("plot_series") or {}
+    raw_plots = safe_detail.get("plot_series")
+    safe_plots = raw_plots if isinstance(raw_plots, dict) else {}
     sparklines: list[dict[str, Any]] = []
-    for s_name, pts in list(raw_plots.items())[:2]:
+    for s_name, pts in list(safe_plots.items())[:2]:
         if isinstance(pts, list) and pts:
             dict_pts = [p for p in pts if isinstance(p, dict)]
             if not dict_pts:
@@ -316,6 +334,15 @@ def _build_fdc_anomaly_result(
             sorted_pts = sorted(dict_pts, key=_safe_sparkline_time_key)
             stride = max(1, len(sorted_pts) // 48)
             sparklines.append({"name": s_name, "points": sorted_pts[::stride]})
+
+    raw_det = safe_detail.get("detection")
+    detection = raw_det if isinstance(raw_det, dict) else {}
+    raw_top_subs = safe_detail.get("top_subsystems")
+    fallback_sub = (
+        str(raw_top_subs[0])
+        if isinstance(raw_top_subs, list) and raw_top_subs
+        else (raw_top_subs.strip() if isinstance(raw_top_subs, str) else "")
+    )
 
     return {
         "connected": True,
@@ -328,9 +355,9 @@ def _build_fdc_anomaly_result(
         "alarm_match_mode": match_mode,
         "fdc_wafer_id": fdc_wid,
         "experiment": top_alarm.get("experiment", exp_name),
-        "health_index": top_alarm.get("health_index", (detail.get("detection") or {}).get("health_index")),
+        "health_index": top_alarm.get("health_index", detection.get("health_index")),
         "top_variable": top_alarm.get("top_variable"),
-        "primary_subsystem": top_alarm.get("subsystem") or ((detail.get("top_subsystems") or [""])[0]),
+        "primary_subsystem": top_alarm.get("subsystem") or fallback_sub,
         "pca": {
             "t2": pca.get("t2"),
             "spe": pca.get("spe"),
@@ -342,8 +369,8 @@ def _build_fdc_anomaly_result(
         "downstream_sensors": downstream_sensors[:4],
         "sparklines": sparklines,
         "causal_summary": {
-            "likely_upstream_roots": causal.get("likely_upstream_roots") or [],
-            "likely_downstream_symptoms": causal.get("likely_downstream_symptoms") or [],
+            "likely_upstream_roots": upstream_roots_list,
+            "likely_downstream_symptoms": downstream_syms_list,
         },
         "related_cases": cases,
         "latency_ms": round((time.perf_counter() - started_at) * 1000.0, 1),
@@ -418,7 +445,7 @@ def query_fdc_equipment_sync(
 
             fdc_wid = str(top_alarm["wafer_id"]).strip()
 
-            wafer_resp = client.get(f"{base}/api/wafers/{fdc_wid}")
+            wafer_resp = client.get(f"{base}/api/wafers/{quote(fdc_wid, safe='')}")
             wafer_resp.raise_for_status()
             detail = wafer_resp.json()
 
@@ -499,7 +526,7 @@ async def query_fdc_equipment_async(
             fdc_wid = str(top_alarm["wafer_id"]).strip()
 
             async def _fetch_wafer_detail() -> dict[str, Any]:
-                w_resp = await client.get(f"{base}/api/wafers/{fdc_wid}")
+                w_resp = await client.get(f"{base}/api/wafers/{quote(fdc_wid, safe='')}")
                 w_resp.raise_for_status()
                 return w_resp.json()
 

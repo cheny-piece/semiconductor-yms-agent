@@ -70,7 +70,21 @@ def test_parse_wafer_csv_local_matches_backend_across_happy_boundary_and_error()
     # 4. Negative / user misoperation: empty, FDC sensor CSV, non-numeric matrix
     assert _run_parse_wafer_csv_local("   \n  ") is None
     assert _run_parse_wafer_csv_local("Time,Pressure,RF Pwr\n1,10.2,300\n") is None
+    assert _run_parse_wafer_csv_local("\ufeffTime,Pressure,RF Pwr\n1,10.2,300\n") is None
     assert _run_parse_wafer_csv_local("foo,bar\nbaz,qux\n") is None
+
+    # 5. Excel UTF-8 BOM & quoted CSV parity with backend parse_wafer_csv
+    bom_mat_csv = '\ufeff"0","1","2"\n"1","2","1"\n'
+    local_bom_mat = _run_parse_wafer_csv_local(bom_mat_csv)
+    assert local_bom_mat is not None
+    assert local_bom_mat["waferMap"] == parse_wafer_csv(bom_mat_csv).tolist()
+    assert local_bom_mat["yieldPct"] == 60.0
+
+    bom_coord_csv = '\ufeff"x","y","status"\n"0","0","pass"\n"1","0","fail"\n'
+    local_bom_coord = _run_parse_wafer_csv_local(bom_coord_csv)
+    assert local_bom_coord is not None
+    assert local_bom_coord["waferMap"] == parse_wafer_csv(bom_coord_csv).tolist()
+    assert local_bom_coord["yieldPct"] == 50.0
 
 
 def test_csv_stream_and_followup_error_contracts(tmp_path, monkeypatch) -> None:

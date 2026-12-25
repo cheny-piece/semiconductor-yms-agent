@@ -60,8 +60,8 @@ class YmsDuckDBStore:
             return False
 
     def execute_readonly_sql(self, raw_sql: str, max_limit: int = 50) -> dict[str, Any]:
-        safe_max_limit = max(1, min(int(max_limit), 200))
-        validated = validate_and_rewrite_sql(raw_sql, max_limit=safe_max_limit)
+        validated = validate_and_rewrite_sql(raw_sql, max_limit=max_limit)
+        safe_max_limit = validated.enforced_limit
         t0 = time.perf_counter()
         with self._connect() as conn:
             cur = conn.execute(validated.sql)
@@ -268,12 +268,17 @@ class YmsDuckDBStore:
             v_unit = (v / np.float32(v_norm)).astype(np.float32, copy=False)
             dim = int(v_unit.shape[0])
             vecs_list, metas_list = buckets.setdefault(dim, ([], []))
+            try:
+                yld_f = float(yld) if yld is not None and not isinstance(yld, bool) else 0.0
+                safe_yld = round(yld_f, 2) if math.isfinite(yld_f) else 0.0
+            except (TypeError, ValueError, OverflowError):
+                safe_yld = 0.0
             vecs_list.append(v_unit)
             metas_list.append(
                 {
                     "wafer_id": wid,
                     "lot_id": lid,
-                    "yield_pct": round(float(yld), 2),
+                    "yield_pct": safe_yld,
                     "pattern": pat,
                     "is_abnormal": bool(abn),
                 }

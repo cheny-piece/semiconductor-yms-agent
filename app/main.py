@@ -105,16 +105,16 @@ app.add_middleware(_SSESafeGZipAndCacheMiddleware, minimum_size=500)
 
 
 class AnalyzeRequest(BaseModel):
-    wafer_id: Optional[str] = Field(default=None, description="Existing wafer_id in DuckDB")
+    wafer_id: Optional[str] = Field(default=None, max_length=128, description="Existing wafer_id in DuckDB")
     csv_text: Optional[str] = Field(default=None, description="Optional uploaded CSV wafer map (2D matrix or x,y,status)")
-    lot_id: Optional[str] = Field(default=None, description="Optional lot_id override for CSV uploads")
+    lot_id: Optional[str] = Field(default=None, max_length=128, description="Optional lot_id override for CSV uploads")
     force_deep: bool = Field(default=False, description="Bypass 0-token normal fast pass")
 
 
 class ReviewRequest(BaseModel):
     decision: Literal["confirmed", "rejected"]
-    rejection_reason: Optional[str] = None
-    reviewer_note: Optional[str] = None
+    rejection_reason: Optional[str] = Field(default=None, max_length=200)
+    reviewer_note: Optional[str] = Field(default=None, max_length=1000)
 
 
 class FollowupTurn(BaseModel):
@@ -128,7 +128,7 @@ class FollowupRequest(BaseModel):
 
 
 class CaseRevokeRequest(BaseModel):
-    reason: Optional[str] = "误操作或结论已过时"
+    reason: Optional[str] = Field(default="误操作或结论已过时", max_length=1000)
 
 
 _FAVICON_SVG = (
@@ -227,6 +227,7 @@ async def analyze_wafer_stream(req: AnalyzeRequest) -> StreamingResponse:
     sdb = YmsSqliteStore.from_settings(cfg)
 
     is_custom_upload = bool(req.csv_text)
+    wafer_id_clean = (req.wafer_id or "").strip()
     if req.csv_text:
         if len(req.csv_text.encode("utf-8")) > 2 * 1024 * 1024:
             raise HTTPException(status_code=400, detail="CSV file exceeds 2MB limit.")
@@ -234,12 +235,12 @@ async def analyze_wafer_stream(req: AnalyzeRequest) -> StreamingResponse:
             wafer_map = await asyncio.to_thread(parse_wafer_csv, req.csv_text)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        wafer_id = (req.wafer_id or "").strip() or "CUSTOM-WAFER"
+        wafer_id = wafer_id_clean or "CUSTOM-WAFER"
         lot_id = (req.lot_id or "").strip() or "CUSTOM_UPLOAD"
-    elif req.wafer_id:
-        rec = await asyncio.to_thread(ddb.get_wafer_record, req.wafer_id)
+    elif wafer_id_clean:
+        rec = await asyncio.to_thread(ddb.get_wafer_record, wafer_id_clean)
         if rec is None:
-            raise HTTPException(status_code=404, detail=f"Wafer '{req.wafer_id}' not found.")
+            raise HTTPException(status_code=404, detail=f"Wafer '{wafer_id_clean}' not found.")
         try:
             wafer_map = np.asarray(rec["wafer_map"], dtype=np.uint8)
         except (TypeError, ValueError) as exc:
@@ -406,8 +407,8 @@ async def restore_yms_case(case_id: str) -> dict[str, Any]:
 
 @app.get("/api/yms/knowledge/search")
 async def yms_knowledge_search(
-    q: str = "",
-    defect_type: str = "",
+    q: str = Query(default="", max_length=500),
+    defect_type: str = Query(default="", max_length=100),
     top_k: int = Query(default=6, ge=1, le=12),
 ) -> dict[str, Any]:
     sdb = YmsSqliteStore.from_settings()
@@ -496,7 +497,16 @@ async def hub_fdc_revoke_case(chunk_id: str, req: CaseRevokeRequest) -> dict[str
             list_resp = await client.get(f"{base}/api/knowledge/chunks")
             if list_resp.status_code != 200:
                 raise HTTPException(status_code=502, detail="无法从 FDC 服务读取案例内容。")
-            target = next((c for c in list_resp.json() if str(c.get("chunk_id")) == chunk_id), None)
+            try:
+                raw_chunks = list_resp.json()
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail="FDC 服务返回的案例列表非合法 JSON。") from exc
+            if not isinstance(raw_chunks, list):
+                raise HTTPException(status_code=502, detail="FDC 服务返回的案例列表格式异常。")
+            target = next(
+                (c for c in raw_chunks if isinstance(c, dict) and str(c.get("chunk_id")) == chunk_id),
+                None,
+            )
             if target is None:
                 raise HTTPException(status_code=404, detail=f"未找到 FDC 案例 {chunk_id}。")
 
@@ -504,8 +514,9 @@ async def hub_fdc_revoke_case(chunk_id: str, req: CaseRevokeRequest) -> dict[str
             del_headers = {"X-API-Key": cfg.fdc_admin_api_key} if cfg.fdc_admin_api_key else {}
             del_resp = await client.delete(f"{base}/api/knowledge/chunks/{chunk_id}", headers=del_headers)
             if del_resp.status_code not in (200, 204):
+                err_status = del_resp.status_code if 400 <= del_resp.status_code < 600 else 502
                 raise HTTPException(
-                    status_code=del_resp.status_code,
+                    status_code=err_status,
                     detail=f"FDC 索引摘除失败：{del_resp.text[:200]}",
                 )
             archived = await asyncio.to_thread(
@@ -547,8 +558,9 @@ async def hub_fdc_restore_case(chunk_id: str) -> dict[str, Any]:
                 },
             )
             if resp.status_code not in (200, 201):
+                err_status = resp.status_code if 400 <= resp.status_code < 600 else 502
                 raise HTTPException(
-                    status_code=resp.status_code,
+                    status_code=err_status,
                     detail=f"FDC 案例恢复写入失败：{resp.text[:200]}",
                 )
         await asyncio.to_thread(sdb.mark_fdc_case_restored, chunk_id)
@@ -565,7 +577,11 @@ async def hub_agents() -> dict[str, Any]:
 
 
 @app.get("/api/hub/fdc/diagnostics")
-async def hub_fdc_diagnostics(step_id: str, tool_id: str, chamber_id: str = "") -> dict[str, Any]:
+async def hub_fdc_diagnostics(
+    step_id: str = Query(..., max_length=128),
+    tool_id: str = Query(..., max_length=128),
+    chamber_id: str = Query(default="", max_length=128),
+) -> dict[str, Any]:
     return await query_fdc_equipment_async(step_id=step_id, tool_id=tool_id, chamber_id=chamber_id)
 
 
@@ -759,12 +775,21 @@ async def yms_followup(analysis_id: str, req: FollowupRequest) -> dict[str, Any]
             )
             resp.raise_for_status()
             data = resp.json()
-        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        data_dict = data if isinstance(data, dict) else {}
+        usage = data_dict.get("usage") if isinstance(data_dict.get("usage"), dict) else {}
         raw_tok = usage.get("total_tokens", 0)
-        if isinstance(raw_tok, (int, float)) and not isinstance(raw_tok, bool) and int(raw_tok) > 0:
+        if (
+            isinstance(raw_tok, (int, float))
+            and not isinstance(raw_tok, bool)
+            and math.isfinite(raw_tok)
+            and int(raw_tok) > 0
+        ):
             await asyncio.to_thread(sdb.add_tokens, int(raw_tok))
-        choices = data.get("choices") or []
-        answer = str((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
+        raw_choices = data_dict.get("choices")
+        choices = raw_choices if isinstance(raw_choices, list) else []
+        first_choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+        msg_obj = first_choice.get("message") if isinstance(first_choice.get("message"), dict) else {}
+        answer = str(msg_obj.get("content") or "").strip()
         if not answer:
             return {
                 "analysis_id": analysis_id,
@@ -903,13 +928,15 @@ def _safe_time_sort_key(point: Any) -> float:
 def _validate_fdc_proxy_target(method: str, subpath: str) -> str:
     """Enforce strict method & path allowlist for /fdc-proxy to prevent admin key leakage or traversal."""
     normalized = subpath.strip("/")
+    segments = normalized.split("/") if normalized else []
     if (
         not normalized
         or "\\" in subpath
         or "\x00" in subpath
         or "%" in normalized
         or "//" in subpath
-        or ".." in normalized.split("/")
+        or "." in segments
+        or ".." in segments
     ):
         raise HTTPException(status_code=403, detail="Disallowed /fdc-proxy path.")
     patterns = _FDC_PROXY_ALLOWLIST.get(method.upper())
@@ -966,7 +993,22 @@ async def fdc_reverse_proxy(request: Request, subpath: str = "") -> Response:
         k: v
         for k, v in request.headers.items()
         if k.lower()
-        not in {"host", "content-length", "accept-encoding", "x-api-key", "authorization", "cookie"}
+        not in {
+            "host",
+            "content-length",
+            "accept-encoding",
+            "x-api-key",
+            "authorization",
+            "cookie",
+            "transfer-encoding",
+            "connection",
+            "keep-alive",
+            "proxy-authenticate",
+            "proxy-authorization",
+            "te",
+            "trailers",
+            "upgrade",
+        }
     }
     if cfg.fdc_admin_api_key and (method, subpath) in _FDC_PROXY_ADMIN_KEY_ROUTES:
         req_headers["X-API-Key"] = cfg.fdc_admin_api_key

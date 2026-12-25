@@ -95,6 +95,11 @@ FORBIDDEN_FUNCTION_PREFIXES: tuple[str, ...] = (
     "sniff_",
 )
 
+FORBIDDEN_FUNCTION_SUFFIXES: tuple[str, ...] = (
+    "_scan",
+    "_attach",
+)
+
 FORBIDDEN_FUNC_CLASSES: frozenset[str] = frozenset(
     {
         "explodinggenerateseries",
@@ -108,7 +113,11 @@ FORBIDDEN_FUNC_CLASSES: frozenset[str] = frozenset(
 def _is_forbidden_function_name(fn_name: str) -> bool:
     if not fn_name:
         return False
-    return fn_name in FORBIDDEN_FUNCTIONS or fn_name.startswith(FORBIDDEN_FUNCTION_PREFIXES)
+    return (
+        fn_name in FORBIDDEN_FUNCTIONS
+        or fn_name.startswith(FORBIDDEN_FUNCTION_PREFIXES)
+        or fn_name.endswith(FORBIDDEN_FUNCTION_SUFFIXES)
+    )
 
 DANGEROUS_KEYWORD_RE = re.compile(
     r"\b(ATTACH|DETACH|COPY|EXPORT|IMPORT|PRAGMA|INSTALL|LOAD|CALL|EXECUTE|PREPARE|VACUUM|CHECKPOINT|DROP|DELETE|UPDATE|INSERT|ALTER|CREATE|TRUNCATE|MERGE)\b",
@@ -183,6 +192,8 @@ def validate_and_rewrite_sql(raw_sql: str, max_limit: int = 50) -> ValidatedSql:
     for tbl in tree.find_all(exp.Table):
         if isinstance(tbl.this, (exp.Func, exp.Anonymous)):
             raise SqlGuardError("Table-valued functions are forbidden.")
+        if isinstance(tbl.this, exp.Literal):
+            raise SqlGuardError("File-path or literal table replacement scans are forbidden.")
         if tbl.db or tbl.catalog:
             raise SqlGuardError("Cross-schema or cross-database table references are forbidden.")
         name = (tbl.name or "").lower()
@@ -198,11 +209,22 @@ def validate_and_rewrite_sql(raw_sql: str, max_limit: int = 50) -> ValidatedSql:
     if not referenced:
         raise SqlGuardError(f"Query must reference at least one allowed view: {sorted(ALLOWED_VIEWS)}.")
 
-    # Enforce row limit (only honor plain integer literals within [1, safe_max_limit])
+    # Enforce row limit (only honor plain integer row limits within [1, safe_max_limit]; rewrite PERCENT/% limits)
     existing_limit = tree.args.get("limit")
     enforced_limit = safe_max_limit
+    existing_limit_sql = existing_limit.sql(dialect="duckdb").lower() if existing_limit is not None else ""
+    has_percent_limit = (
+        existing_limit is not None
+        and (
+            bool(existing_limit.args.get("percent"))
+            or bool(existing_limit.args.get("limit_options"))
+            or "percent" in existing_limit_sql
+            or "%" in existing_limit_sql
+        )
+    )
     if (
         existing_limit is not None
+        and not has_percent_limit
         and isinstance(existing_limit.expression, exp.Literal)
         and existing_limit.expression.is_int
     ):

@@ -1380,3 +1380,327 @@ def test_vlm_multimodal_list_llm_malformed_tools_and_review_idempotency(tmp_path
     case_row_2 = next(c for c in after_second if c["case_id"] == r1["case_id"])
     assert case_row_2["hit_count"] == 2
 
+
+def test_perspective_b_concurrent_review_atomicity_and_negative_token_guards(tmp_path, monkeypatch) -> None:
+    db_path = tmp_path / "concurrent_review.db"
+    store = YmsSqliteStore(db_path)
+
+    # 1. Negative/bool/NaN tokens must never decrement daily_usage.total_tokens
+    assert store.check_and_increment_usage("llm", max_limit=True, tokens=10) is False  # type: ignore[arg-type]
+    assert store.check_and_increment_usage("llm", max_limit=5, tokens=25) is True
+    assert store.check_and_increment_usage("llm", max_limit=5, tokens=-100) is True
+    store.add_tokens(-50)
+    store.add_tokens(True)  # type: ignore[arg-type]
+    obs = store.get_observability_summary()
+    assert obs["daily_quota"]["llm_used"] == 2
+    assert obs["daily_quota"]["today_tokens"] == 25
+
+    # 2. Concurrent confirmation of the SAME analysis_id -> exactly 1 active CASE-* with hit_count == 1
+    store.save_analysis(
+        analysis_id="YMS-RACE-SAME",
+        wafer_id="W-RACE-0",
+        lot_id="LOT-RACE",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=77.0,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "并发复核测试",
+            "root_cause_hypotheses": [{"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}],
+            "eight_d_draft": {"d5_corrective_actions": [None, "更换聚焦环", 123]},
+        },
+        trace=[],
+        usage={},
+    )
+
+    def _confirm_same(_idx: int) -> dict:
+        return YmsSqliteStore(db_path).submit_review("YMS-RACE-SAME", decision="confirmed")
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        same_results = list(pool.map(_confirm_same, range(8)))
+
+    same_case_ids = {r["case_id"] for r in same_results}
+    assert len(same_case_ids) == 1
+
+    # 3. Concurrent confirmation of 4 DISTINCT analyses with the SAME signature -> single merged CASE-* with hit_count == 5
+    distinct_ids = [f"YMS-RACE-D{i}" for i in range(4)]
+    for aid in distinct_ids:
+        store.save_analysis(
+            analysis_id=aid,
+            wafer_id=f"W-{aid}",
+            lot_id="LOT-RACE",
+            vision_route="onnx_only",
+            final_pattern="Edge-Ring",
+            yield_pct=79.0,
+            status="pending_review",
+            report={
+                "defect_pattern": "Edge-Ring",
+                "executive_summary": f"summary {aid}",
+                "root_cause_hypotheses": [{"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}],
+                "eight_d_draft": {"d5_corrective_actions": ["更换聚焦环"]},
+            },
+            trace=[],
+            usage={},
+        )
+
+    def _confirm_distinct(aid: str) -> dict:
+        return YmsSqliteStore(db_path).submit_review(aid, decision="confirmed")
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        distinct_results = list(pool.map(_confirm_distinct, distinct_ids))
+
+    assert {r["case_id"] for r in distinct_results} == same_case_ids
+
+    # Write -> Read-back via FastAPI /api/yms/cases
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: store)
+    client = TestClient(app)
+    cases_resp = client.get("/api/yms/cases?status=active")
+    assert cases_resp.status_code == 200
+    body = cases_resp.json()
+    assert body["active_count"] == 1
+    assert len(body["cases"]) == 1
+    assert body["cases"][0]["hit_count"] == 5
+    assert "更换聚焦环" in body["cases"][0]["corrective_action"]
+
+
+def test_perspective_b_proxy_dot_segment_hop_headers_fdc_client_and_followup_nan(tmp_path, monkeypatch) -> None:
+    from app.hub import fdc_client
+
+    # 1. Proxy dot-segment blocking & hop-by-hop header stripping + whitespace wafer_id 400 + payload max_length 422
+    forwarded: list[tuple[str, str, dict]] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int = 200, payload=None, text: str = "") -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text
+            self.headers = {"content-type": "application/json"}
+            self.content = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else b""
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self):
+            return self._payload
+
+    proxy_mode = "ok"
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def request(self, method: str, url: str, headers=None, content=None):
+            forwarded.append((method, url, dict(headers or {})))
+            return _FakeResp(200, {"ok": True})
+
+        async def get(self, url: str, **kwargs):
+            forwarded.append(("GET", url, {}))
+            if proxy_mode == "bad_chunks_shape":
+                return _FakeResp(200, {"error": "not-a-list"})
+            if proxy_mode == "delete_302":
+                return _FakeResp(200, [{"chunk_id": "case-redir-1", "title": "T", "text": "B"}])
+            if "api/alarms" in url:
+                return _FakeResp(200, [{"wafer_id": "../settings?admin=1#frag", "experiment": "l29"}])
+            if "api/wafers/" in url:
+                # Malformed nested types in FDC wafer detail must not crash _build_fdc_anomaly_result
+                return _FakeResp(
+                    200,
+                    {
+                        "top_contributors": ["not-a-dict", {"variable": "Pressure", "subsystem": "vacuum"}],
+                        "causal_analysis": {"likely_upstream_roots": [{"unhashable": 1}, "vacuum"]},
+                        "multivariate": ["not-a-dict"],
+                        "plot_series": "not-a-dict",
+                        "detection": "not-a-dict",
+                        "top_subsystems": "vacuum_pressure",
+                    },
+                )
+            return _FakeResp(200, [])
+
+        async def delete(self, url: str, **kwargs):
+            return _FakeResp(302, text="redirect")
+
+        async def post(self, url: str, **kwargs):
+            return _FakeResp(
+                200,
+                {
+                    "choices": [{"message": {"content": "基于 STAT-01 确认聚焦环漂移。"}}],
+                    "usage": {"total_tokens": float("nan")},
+                },
+            )
+
+    db_path = tmp_path / "proxy_fdc_b.db"
+    sdb = YmsSqliteStore(db_path)
+    sdb.save_analysis(
+        analysis_id="YMS-FU-NAN",
+        wafer_id="LOT-202612-01-W01",
+        lot_id="LOT-202612-01",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=78.0,
+        status="pending_review",
+        report={"defect_pattern": "Edge-Ring", "executive_summary": "summary"},
+        trace=[],
+        usage={},
+    )
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    cfg = SimpleNamespace(
+        deepseek_api_key="test-key",
+        deepseek_base_url="https://example.invalid/v1",
+        deepseek_model="deepseek-chat",
+        fdc_base_url="http://fdc.invalid:8001",
+        fdc_admin_api_key="secret-key",
+        max_daily_llm_calls=50,
+        duckdb_path=BASE_DIR / "data" / "yms_analytics.duckdb",
+        sqlite_path=db_path,
+        registry_path=BASE_DIR / "config" / "agent_registry.json",
+    )
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+
+    client = TestClient(app)
+
+    # Dot-segment traversal in /fdc-proxy must be blocked with 403 without hitting upstream
+    with pytest.raises(main_mod.HTTPException) as exc_dot:
+        main_mod._validate_fdc_proxy_target("GET", "api/wafers/.")
+    assert exc_dot.value.status_code == 403
+    with pytest.raises(main_mod.HTTPException) as exc_dot_ch:
+        main_mod._validate_fdc_proxy_target("GET", "api/wafers/./channel")
+    assert exc_dot_ch.value.status_code == 403
+    assert client.get("/fdc-proxy/api/wafers/.").status_code == 403
+    assert client.get("/fdc-proxy/api/wafers/%2e/channel").status_code == 403
+    assert forwarded == []
+
+    # Hop-by-hop headers like Transfer-Encoding and Connection must be stripped before forwarding
+    ok_proxy = client.get(
+        "/fdc-proxy/api/alarms",
+        headers={"Transfer-Encoding": "chunked", "Connection": "keep-alive", "X-Custom": "yes"},
+    )
+    assert ok_proxy.status_code == 200
+    fwd_hdrs_lower = {k.lower() for k in forwarded[-1][2]}
+    assert "transfer-encoding" not in fwd_hdrs_lower
+    assert "connection" not in fwd_hdrs_lower
+    assert "x-custom" in fwd_hdrs_lower
+
+    # Whitespace-only wafer_id without csv_text returns 400; oversized fields return 422
+    assert client.post("/api/yms/analyses/stream", json={"wafer_id": "   "}).status_code == 400
+    assert client.post("/api/yms/analyses/stream", json={"wafer_id": "W" * 130}).status_code == 422
+    assert client.post(
+        "/api/yms/analyses/YMS-FU-NAN/review",
+        json={"decision": "rejected", "rejection_reason": "R" * 205},
+    ).status_code == 422
+
+    # hub_fdc_revoke_case handles non-list JSON -> 502 and non-4xx/5xx delete status -> 502
+    proxy_mode = "bad_chunks_shape"
+    assert client.post("/api/hub/fdc/cases/case-bad-1/revoke", json={"reason": "test"}).status_code == 502
+    proxy_mode = "delete_302"
+    assert client.post("/api/hub/fdc/cases/case-redir-1/revoke", json={"reason": "test"}).status_code == 502
+
+    # yms_followup tolerates NaN total_tokens without OverflowError/ValueError
+    fu_resp = client.post("/api/yms/analyses/YMS-FU-NAN/followup", json={"question": "核心结论？"})
+    assert fu_resp.status_code == 200
+    assert fu_resp.json()["fallback"] is False
+    assert "STAT-01" in fu_resp.json()["answer"]
+
+    # fdc_client URL-encodes dirty wafer_id and survives malformed nested FDC wafer detail
+    proxy_mode = "ok"
+    forwarded.clear()
+    fdc_res = asyncio.run(
+        fdc_client.query_fdc_equipment_async("ETCH_MAIN", "ETCH-03", "CH-B", settings=cfg)
+    )
+    assert fdc_res["connected"] is True
+    assert fdc_res["status"] == "anomaly_detected"
+    assert fdc_res["primary_subsystem"] == "vacuum_pressure"
+    assert fdc_res["causal_summary"]["likely_upstream_roots"] == ["vacuum"]
+    assert any("%2Fsettings%3Fadmin%3D1%23frag" in url for _, url, _ in forwarded)
+
+
+def test_perspective_b_sql_guard_percent_scan_duckdb_null_yield_csv_bom_and_onnx_probs(tmp_path) -> None:
+    import duckdb
+    from app.vision.features import parse_wafer_csv, render_wafer_png_base64
+    from app.vision.onnx_infer import WaferOnnxClassifier
+
+    # 1. SQL guard blocks *_scan/*_attach, literal file replacement scans, and rewrites LIMIT PERCENT
+    for bad_sql in (
+        "SELECT * FROM json_scan('x.json')",
+        "SELECT * FROM v_wafer_summary, excel_scan('x.xlsx')",
+        "SELECT * FROM '/etc/passwd'",
+        "SELECT * FROM ''",
+    ):
+        with pytest.raises(SqlGuardError):
+            validate_and_rewrite_sql(bad_sql)
+
+    pct_rewritten = validate_and_rewrite_sql(
+        "SELECT wafer_id FROM v_wafer_summary LIMIT 50 PERCENT",
+        max_limit=15,
+    )
+    assert pct_rewritten.enforced_limit == 15
+    assert "percent" not in pct_rewritten.sql.lower()
+    assert "LIMIT 15" in pct_rewritten.sql
+
+    # 2. DuckDB execute_readonly_sql validates bool max_limit via SqlGuardError & tolerates NULL/NaN yield_pct in feature cache
+    ddb_path = tmp_path / "null_yield_feature_cache.duckdb"
+    conn = duckdb.connect(str(ddb_path))
+    conn.execute(
+        """
+        CREATE TABLE wafers (
+            wafer_id VARCHAR PRIMARY KEY, lot_id VARCHAR, slot_no INTEGER,
+            product_code VARCHAR, yield_pct DOUBLE, total_dies INTEGER,
+            fail_dies INTEGER, is_abnormal BOOLEAN, true_pattern VARCHAR,
+            is_composite BOOLEAN, created_date VARCHAR,
+            wafer_map_json VARCHAR, feature_vec_json VARCHAR
+        );
+        CREATE VIEW v_wafer_summary AS
+        SELECT wafer_id, lot_id, slot_no, product_code, yield_pct, total_dies, fail_dies,
+               is_abnormal, true_pattern, is_composite, created_date FROM wafers;
+        """
+    )
+    conn.execute(
+        "INSERT INTO wafers VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("W-NULL-Y", "LOT-N", 1, "P1", None, 100, 10, True, "Edge-Ring", False, "2026-12-25", "[[1,2]]", "[1.0, 0.0, 0.0]"),
+    )
+    conn.execute(
+        "INSERT INTO wafers VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("W-OK-Y", "LOT-N", 2, "P1", 92.5, 100, 7, False, "none", False, "2026-12-25", "[[1,1]]", "[0.8, 0.6, 0.0]"),
+    )
+    conn.close()
+
+    ddb = YmsDuckDBStore(ddb_path)
+    with pytest.raises(SqlGuardError):
+        ddb.execute_readonly_sql("SELECT wafer_id FROM v_wafer_summary", max_limit=True)  # type: ignore[arg-type]
+    matches = ddb.find_similar_wafers([1.0, 0.0, 0.0], top_k=2)
+    assert len(matches) == 2
+    by_wid = {m["wafer_id"]: m for m in matches}
+    assert by_wid["W-NULL-Y"]["yield_pct"] == 0.0
+    assert by_wid["W-OK-Y"]["yield_pct"] == 92.5
+
+    # 3. Excel UTF-8 BOM + quoted CSV parsing & render_wafer_png_base64 boundary validation
+    bom_matrix = parse_wafer_csv('\ufeff"0","1","2"\n"1","2","1"\n')
+    assert bom_matrix.tolist() == [[0, 1, 2], [1, 2, 1]]
+    bom_coord = parse_wafer_csv('\ufeff"x","y","status"\n"0","0","pass"\n"1","0","fail"\n')
+    assert bom_coord.tolist() == [[1, 2]]
+    with pytest.raises(ValueError, match="CSV"):
+        parse_wafer_csv("\ufeffTime,Pressure,RF Pwr\n1,10,300\n")
+    with pytest.raises(ValueError):
+        parse_wafer_csv(None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        render_wafer_png_base64(np.array([1, 2]), size=64)
+    with pytest.raises(ValueError):
+        render_wafer_png_base64(np.ones((4, 4), dtype=np.uint8), size=0)
+
+    # 4. ONNX _parse_probabilities sanitizes NaN/Inf/negative values and empty dicts safely
+    dummy_clf = object.__new__(WaferOnnxClassifier)
+    dummy_clf.classes = ["Center", "Edge-Ring", "none"]
+    probs_nan = dummy_clf._parse_probabilities([np.array(["Edge-Ring"]), [{"Center": float("nan"), "Edge-Ring": 1.5, "none": -0.2}]])
+    assert probs_nan == {"Center": 0.0, "Edge-Ring": 1.0, "none": 0.0}
+    probs_empty = dummy_clf._parse_probabilities([np.array(["Edge-Ring"]), [{}]])
+    assert probs_empty == {"Center": 0.0, "Edge-Ring": 1.0, "none": 0.0}
+
+

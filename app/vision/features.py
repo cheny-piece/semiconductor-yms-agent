@@ -53,23 +53,36 @@ FEATURE_NAMES: list[str] = [
 ]
 
 
+def _clean_csv_cell(cell: str) -> str:
+    """Trim whitespace and matching outer quotes from a CSV cell."""
+    val = cell.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
+        val = val[1:-1].strip()
+    return val
+
+
 def parse_wafer_csv(
     csv_text: str,
     max_dim: int = 128,
     max_coord_rows: int | None = None,
 ) -> np.ndarray:
     """Parse either a 2D matrix CSV or (x, y, status) coordinate CSV into a 2D uint8 wafer map (0=blank, 1=pass, 2=fail)."""
-    if max_dim < 1:
+    if not isinstance(csv_text, str):
+        raise ValueError("CSV input must be a string.")
+    if isinstance(max_dim, bool) or max_dim < 1:
         raise ValueError("max_dim must be >= 1.")
+    if isinstance(max_coord_rows, bool):
+        raise ValueError("max_coord_rows must be >= 1.")
     coord_limit = max_coord_rows if max_coord_rows is not None else max(max_dim * max_dim, 1)
     if coord_limit < 1:
         raise ValueError("max_coord_rows must be >= 1.")
 
-    lines = [ln.strip() for ln in csv_text.strip().splitlines() if ln.strip()]
+    normalized_text = csv_text.lstrip("\ufeff").strip()
+    lines = [ln.strip() for ln in normalized_text.splitlines() if ln.strip()]
     if not lines:
         raise ValueError("Empty wafer CSV input.")
 
-    first_parts = [p.strip().lower() for p in lines[0].split(",")]
+    first_parts = [_clean_csv_cell(p).lower() for p in lines[0].split(",")]
     # Reject non-wafer-map CSV headers cleanly
     if any(h in first_parts for h in ("time", "pressure", "rf pwr", "vat valve", "bcl3 flow")):
         raise ValueError("CSV 文件格式不符合要求，请上传晶圆图 CSV（0/1/2 矩阵或 x,y,status 坐标表）。")
@@ -81,7 +94,7 @@ def parse_wafer_csv(
         coords: list[tuple[int, int, int]] = []
         min_x = max_x = min_y = max_y = 0
         for ln in lines[1:]:
-            parts = [p.strip() for p in ln.split(",")]
+            parts = [_clean_csv_cell(p) for p in ln.split(",")]
             if len(parts) < 3:
                 continue
             try:
@@ -134,7 +147,7 @@ def parse_wafer_csv(
     rows: list[list[int]] = []
     max_w = 0
     for ln in lines:
-        parts = [p.strip() for p in ln.split(",") if p.strip() != ""]
+        parts = [_clean_csv_cell(p) for p in ln.split(",") if _clean_csv_cell(p) != ""]
         if not parts:
             continue
         if len(rows) >= max_dim:
@@ -371,7 +384,11 @@ def extract_wafer_features(wafer_map: np.ndarray) -> tuple[np.ndarray, dict[str,
 
 def render_wafer_png_base64(wafer_map: np.ndarray, size: int = 256) -> str:
     """Render a 2D wafer map into a high-contrast PNG base64 string for VLM inspection."""
+    if isinstance(size, bool) or size < 1:
+        raise ValueError("size must be a positive integer.")
     arr = np.asarray(wafer_map, dtype=np.uint8)
+    if arr.ndim != 2 or arr.size == 0:
+        raise ValueError("wafer_map must be a non-empty 2D array.")
     h, w = arr.shape
     rgb = np.zeros((h, w, 3), dtype=np.uint8)
     # 0 = dark slate background, 1 = pass (teal/green), 2 = fail (vivid red)
