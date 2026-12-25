@@ -334,21 +334,34 @@ async def stream_yms_analysis(
     # --- Node 3: Deterministic MES Commonality Analysis ---
     yield {"event": "stage", "data": {"analysis_id": analysis_id, "node": "commonality_engine", "message": f"正在对批次 {lot_id} 执行 Fisher 精确检验共性归因..."}}
     if lot_id and lot_id != "CUSTOM_UPLOAD":
-        if (
-            run_lot_commonality_analysis is _DEFAULT_RUN_LOT_COMMONALITY
-            and type(ddb).get_wafer_routing is YmsDuckDBStore.get_wafer_routing
-            and "get_wafer_routing" not in getattr(ddb, "__dict__", {})
-        ):
-            commonality, wafer_routing = await asyncio.to_thread(
-                run_lot_commonality_with_wafer_routing,
-                ddb,
-                lot_id=lot_id,
-                wafer_id=wafer_id,
-                top_k=6,
-            )
-        else:
-            commonality = await asyncio.to_thread(run_lot_commonality_analysis, ddb, lot_id=lot_id, top_k=6)
-            wafer_routing = await asyncio.to_thread(ddb.get_wafer_routing, wafer_id)
+        try:
+            if (
+                run_lot_commonality_analysis is _DEFAULT_RUN_LOT_COMMONALITY
+                and type(ddb).get_wafer_routing is YmsDuckDBStore.get_wafer_routing
+                and "get_wafer_routing" not in getattr(ddb, "__dict__", {})
+            ):
+                commonality, wafer_routing = await asyncio.to_thread(
+                    run_lot_commonality_with_wafer_routing,
+                    ddb,
+                    lot_id=lot_id,
+                    wafer_id=wafer_id,
+                    top_k=6,
+                )
+            else:
+                commonality = await asyncio.to_thread(run_lot_commonality_analysis, ddb, lot_id=lot_id, top_k=6)
+                wafer_routing = await asyncio.to_thread(ddb.get_wafer_routing, wafer_id)
+        except FileNotFoundError:
+            if not include_wafer_snapshot:
+                raise
+            commonality = {
+                "lot_id": lot_id,
+                "total_wafers": 1,
+                "abnormal_wafers": 1,
+                "normal_wafers": 0,
+                "suspects": [],
+                "duckdb_unavailable": True,
+            }
+            wafer_routing = []
     else:
         commonality = {
             "lot_id": lot_id,

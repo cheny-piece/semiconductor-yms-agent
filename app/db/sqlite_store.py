@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from app.config import Settings, get_settings
-from app.utils import safe_nonneg_int as _safe_nonneg_int
+from app.utils import safe_nonneg_int as _safe_nonneg_int, sanitize_json_value
 
 
 def _utc_now() -> str:
@@ -277,9 +277,9 @@ class YmsSqliteStore:
                     final_pattern,
                     safe_yield,
                     status,
-                    json.dumps(report, ensure_ascii=False),
-                    json.dumps(trace, ensure_ascii=False),
-                    json.dumps(usage, ensure_ascii=False),
+                    json.dumps(sanitize_json_value(report), ensure_ascii=False, allow_nan=False),
+                    json.dumps(sanitize_json_value(trace), ensure_ascii=False, allow_nan=False),
+                    json.dumps(sanitize_json_value(usage), ensure_ascii=False, allow_nan=False),
                     now,
                     now,
                 ),
@@ -826,10 +826,64 @@ class YmsSqliteStore:
             return dict(updated)
 
     def restore_verified_case(self, case_id: str) -> dict[str, Any]:
-        with self._session() as conn:
-            row = conn.execute("SELECT case_id FROM verified_cases WHERE case_id = ?", (case_id,)).fetchone()
+        conn = self._connect_autocommit()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """
+                SELECT case_id, analysis_id, defect_pattern,
+                       COALESCE(root_step, '') AS root_step,
+                       COALESCE(root_tool, '') AS root_tool,
+                       COALESCE(root_chamber, '') AS root_chamber,
+                       COALESCE(NULLIF(TRIM(status), ''), 'active') AS status
+                FROM verified_cases
+                WHERE case_id = ?
+                """,
+                (case_id,),
+            ).fetchone()
             if row is None:
+                conn.execute("ROLLBACK")
                 raise KeyError(f"Case '{case_id}' not found.")
+
+            backing_aid = str(row["analysis_id"] or "").strip()
+            if backing_aid:
+                ana_row = conn.execute(
+                    "SELECT status FROM analyses WHERE analysis_id = ?",
+                    (backing_aid,),
+                ).fetchone()
+                if ana_row is not None and str(ana_row["status"] or "") == "rejected":
+                    conn.execute("ROLLBACK")
+                    raise ReviewStateError(
+                        f"案例 {case_id} 关联的分析 {backing_aid} 已被人工驳回（已写入避坑记忆 PITFALL-*），"
+                        "不允许直接恢复以防记忆污染；请先在审阅队列重新确认该分析。"
+                    )
+
+            dup = conn.execute(
+                """
+                SELECT case_id FROM verified_cases
+                WHERE COALESCE(NULLIF(TRIM(status), ''), 'active') = 'active'
+                  AND case_id != ?
+                  AND defect_pattern = ?
+                  AND COALESCE(root_step, '') = ?
+                  AND COALESCE(root_tool, '') = ?
+                  AND COALESCE(root_chamber, '') = ?
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (
+                    case_id,
+                    str(row["defect_pattern"] or ""),
+                    str(row["root_step"] or ""),
+                    str(row["root_tool"] or ""),
+                    str(row["root_chamber"] or ""),
+                ),
+            ).fetchone()
+            if dup is not None:
+                conn.execute("ROLLBACK")
+                raise ReviewStateError(
+                    f"同缺陷模式与根因机台签名已存在生效案例 {dup['case_id']}，"
+                    f"不允许重复恢复 {case_id} 以防案例库冲突。"
+                )
+
             conn.execute(
                 """
                 UPDATE verified_cases
@@ -839,7 +893,16 @@ class YmsSqliteStore:
                 (case_id,),
             )
             updated = conn.execute("SELECT * FROM verified_cases WHERE case_id = ?", (case_id,)).fetchone()
+            conn.execute("COMMIT")
             return dict(updated)
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
 
     def archive_fdc_case(
         self,

@@ -2096,5 +2096,341 @@ def test_p1_20_multiturn_llm_quota_cors_hardening_and_fdc_case_resilience(tmp_pa
     assert any(c["chunk_id"] == "case-safe-1" for c in after_revoke["revoked"])
 
 
+def test_round59_perspective_b_case_restore_guards_strict_json_fdc_proxy_and_duckdb_503(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from dataclasses import replace
+    from app.agent.knowledge import search_knowledge_and_cases
+    from app.config import get_settings
+    from app.db.sqlite_store import ReviewStateError
+    from app.hub import fdc_client
+
+    # 1. Case restore state-machine guards (rejected backing analysis & duplicate active signature -> 409)
+    db_path = tmp_path / "round59_restore.db"
+    sdb = YmsSqliteStore(db_path)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    client = TestClient(app)
+
+    def _seed(aid: str, summary: str) -> None:
+        sdb.save_analysis(
+            analysis_id=aid,
+            wafer_id="LOT-202612-01-W01",
+            lot_id="LOT-202612-01",
+            vision_route="onnx_only",
+            final_pattern="Edge-Ring",
+            yield_pct=79.5,
+            status="pending_review",
+            report={
+                "defect_pattern": "Edge-Ring",
+                "executive_summary": summary,
+                "root_cause_hypotheses": [
+                    {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}
+                ],
+                "eight_d_draft": {"d5_corrective_actions": ["更换聚焦环"]},
+            },
+            trace=[],
+            usage={},
+        )
+
+    _seed("ANA-R59-1", "ETCH-03/CH-B 边缘环异常")
+    cid_1 = sdb.submit_review("ANA-R59-1", decision="confirmed")["case_id"]
+    assert cid_1 is not None
+
+    # Happy path: manually revoke confirmed case -> restore succeeds -> repeat restore is idempotent
+    assert client.post(f"/api/yms/cases/{cid_1}/revoke", json={"reason": "人工测试撤销"}).status_code == 200
+    r_restore_ok = client.post(f"/api/yms/cases/{cid_1}/restore")
+    assert r_restore_ok.status_code == 200
+    assert r_restore_ok.json()["case"]["status"] == "active"
+    r_restore_idem = client.post(f"/api/yms/cases/{cid_1}/restore")
+    assert r_restore_idem.status_code == 200
+    assert r_restore_idem.json()["case"]["status"] == "active"
+
+    # Negative: rejecting backing analysis auto-revokes CASE-* -> restoring it MUST be blocked with 409 (zero memory poisoning)
+    r_rej = client.post(
+        "/api/yms/analyses/ANA-R59-1/review",
+        json={"decision": "rejected", "rejection_reason": "归因机台错误"},
+    )
+    assert r_rej.status_code == 200
+    assert r_rej.json()["revoked_case_ids"] == [cid_1]
+
+    with pytest.raises(ReviewStateError):
+        sdb.restore_verified_case(cid_1)
+    r_restore_rej = client.post(f"/api/yms/cases/{cid_1}/restore")
+    assert r_restore_rej.status_code == 409
+    assert "PITFALL" in r_restore_rej.json()["detail"]
+
+    # Write -> Read-Back: case stays revoked and RAG only yields PITFALL-* without conflicting CASE-*
+    cases_after_block = client.get("/api/yms/cases?status=all").json()
+    assert cases_after_block["active_count"] == 0
+    assert cases_after_block["revoked_count"] == 1
+    rag_hits = search_knowledge_and_cases(
+        "Edge-Ring ETCH-03 聚焦环",
+        defect_type="Edge-Ring",
+        sqlite_store=sdb,
+        top_k=8,
+        include_pitfalls=True,
+    )
+    assert all(h["evidence_id"] != cid_1 for h in rag_hits)
+    assert any(h["evidence_id"] == "PITFALL-ANA-R59-1" for h in rag_hits)
+
+    # Boundary: duplicate active signature conflict -> revoke old confirmed case, confirm new one, restoring old MUST return 409
+    _seed("ANA-R59-2", "ETCH-03/CH-B 案例 A")
+    cid_a = sdb.submit_review("ANA-R59-2", decision="confirmed")["case_id"]
+    assert cid_a is not None
+    sdb.revoke_verified_case(cid_a, reason="暂缓")
+    _seed("ANA-R59-3", "ETCH-03/CH-B 案例 B")
+    cid_b = sdb.submit_review("ANA-R59-3", decision="confirmed")["case_id"]
+    assert cid_b is not None and cid_b != cid_a
+
+    r_dup_conflict = client.post(f"/api/yms/cases/{cid_a}/restore")
+    assert r_dup_conflict.status_code == 409
+    assert cid_b in r_dup_conflict.json()["detail"]
+    assert sdb.get_verified_case_counts() == {"active_count": 1, "revoked_count": 2}
+
+    # 2. FDC case restore blocks duplicate restore when archive row is already active (409 without upstream POST)
+    sdb.archive_fdc_case(
+        chunk_id="case-r59-fdc",
+        title="FDC 归档案例",
+        subsystem="tcp_rf",
+        body="RF 异常",
+        reason="误沉淀",
+    )
+    fdc_post_calls: list[str] = []
+
+    class _FakeFdcRestoreResp:
+        status_code = 201
+        text = '{"ok": true}'
+
+    class _FakeFdcRestoreClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url: str, **kwargs):
+            fdc_post_calls.append(url)
+            return _FakeFdcRestoreResp()
+
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", _FakeFdcRestoreClient)
+    monkeypatch.setattr(
+        main_mod,
+        "get_settings",
+        lambda: SimpleNamespace(
+            fdc_base_url="http://fdc.invalid:8001",
+            fdc_admin_api_key="adm-key",
+            sqlite_path=db_path,
+        ),
+    )
+
+    first_restore = client.post("/api/hub/fdc/cases/case-r59-fdc/restore")
+    assert first_restore.status_code == 200
+    assert len(fdc_post_calls) == 1
+    assert sdb.list_revoked_fdc_cases() == []
+
+    second_restore = client.post("/api/hub/fdc/cases/case-r59-fdc/restore")
+    assert second_restore.status_code == 409
+    assert len(fdc_post_calls) == 1
+
+    # 3. Strict RFC 8259 JSON across SQLite persistence, SSE streaming, FDC client 0.0/None/NaN handling & config bounds
+    sdb.save_analysis(
+        analysis_id="YMS-R59-NAN",
+        wafer_id="LOT-202612-01-W01",
+        lot_id="LOT-202612-01",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=float("nan"),
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "含非有限数值测试",
+            "score": float("inf"),
+        },
+        trace=[{"node": "tool_call", "data": {"t2": float("nan"), "spe": float("-inf")}}],
+        usage={"total_latency_ms": float("nan"), "llm_calls": 1},
+    )
+    readback_nan = client.get("/api/yms/analyses/YMS-R59-NAN")
+    assert readback_nan.status_code == 200
+    rb_body = readback_nan.json()
+    assert rb_body["yield_pct"] == 0.0
+    assert rb_body["report"]["score"] is None
+    assert rb_body["trace"][0]["data"]["t2"] is None
+    assert rb_body["trace"][0]["data"]["spe"] is None
+    assert rb_body["usage"]["total_latency_ms"] is None
+
+    # FDC anomaly builder preserves legitimate 0.0 z_score, falls back on None health_index, and sanitizes NaN/Inf PCA
+    fdc_res = fdc_client._build_fdc_anomaly_result(
+        step_id="ETCH_MAIN",
+        tool_id="ETCH-03",
+        chamber_id="CH-B",
+        exp_name="l29",
+        match_mode="chamber_exact",
+        fdc_wid="l2910",
+        top_alarm={"experiment": "l29", "health_index": None, "top_variable": "Pressure"},
+        detail={
+            "detection": {"health_index": 61.5},
+            "multivariate": {
+                "t2": float("nan"),
+                "spe": 0.0,
+                "t2_threshold": float("inf"),
+                "spe_threshold": 12.4,
+                "is_mv_anomaly": True,
+            },
+            "top_contributors": [
+                {"variable": "Pressure", "subsystem": "vacuum_pressure", "z_score": 0.0, "max_abs_z": 9.9},
+                {"variable": "RF_Fwd", "subsystem": "bottom_rf", "z_score": float("nan"), "max_abs_z": 4.2},
+            ],
+        },
+        cases=[],
+        mapping={"machine_model": "LAM 9600"},
+        started_at=0.0,
+    )
+    assert fdc_res["health_index"] == 61.5
+    assert fdc_res["pca"]["t2"] is None
+    assert fdc_res["pca"]["spe"] == 0.0
+    assert fdc_res["pca"]["t2_threshold"] is None
+    assert fdc_res["pca"]["spe_threshold"] == 12.4
+    assert fdc_res["root_cause_sensors"][0]["max_z"] == 0.0
+    assert fdc_res["root_cause_sensors"][1]["max_z"] == 4.2
+
+    # Config non-finite & out-of-range env vars safely fall back to defaults (never poison /api/yms/settings)
+    for key, val in (
+        ("VISION_VLM_CONFIDENCE_THRESHOLD", "nan"),
+        ("VISION_VLM_MARGIN_THRESHOLD", "1.5"),
+        ("APP_PORT", "70000"),
+        ("MAX_DAILY_LLM_CALLS", "-10"),
+        ("MAX_DAILY_VLM_CALLS", "0"),
+    ):
+        monkeypatch.setenv(key, val)
+    get_settings.cache_clear()
+    try:
+        sanitized_cfg = get_settings()
+        assert sanitized_cfg.vision_vlm_confidence_threshold == 0.78
+        assert sanitized_cfg.vision_vlm_margin_threshold == 0.18
+        assert sanitized_cfg.app_port == 8002
+        assert sanitized_cfg.max_daily_llm_calls == 500
+        assert sanitized_cfg.max_daily_vlm_calls == 0
+        monkeypatch.setattr(main_mod, "get_settings", lambda: sanitized_cfg)
+        settings_resp = client.get("/api/yms/settings")
+        assert settings_resp.status_code == 200
+        assert settings_resp.json()["vision_vlm_confidence_threshold"] == 0.78
+    finally:
+        get_settings.cache_clear()
+
+    # 4. /fdc-proxy rejects Accept: text/event-stream hijacking on non-stream routes and sanitizes NaN in BFF JSON
+    stream_branch_called = False
+
+    class _FakeProxyResp:
+        def __init__(self, body: bytes) -> None:
+            self.status_code = 200
+            self.headers = {"content-type": "application/json"}
+            self.content = body
+
+    class _FakeProxyClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def stream(self, *args, **kwargs):
+            nonlocal stream_branch_called
+            stream_branch_called = True
+            raise AssertionError("Non-stream /fdc-proxy route must not enter SSE stream branch")
+
+        async def request(self, method: str, url: str, headers=None, content=None):
+            if "api/alarms" in url:
+                return _FakeProxyResp(
+                    b'[{"wafer_id":"w1","z_score":NaN},{"wafer_id":"w1","z_score":5.0},{"wafer_id":"w2","z_score":Infinity}]'
+                )
+            return _FakeProxyResp(b'{"ok":true}')
+
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", _FakeProxyClient)
+    monkeypatch.setattr(
+        main_mod,
+        "get_settings",
+        lambda: SimpleNamespace(fdc_base_url="http://fdc.invalid:8001", fdc_admin_api_key=""),
+    )
+    proxy_alarms = client.get("/fdc-proxy/api/alarms", headers={"Accept": "text/event-stream"})
+    assert proxy_alarms.status_code == 200
+    assert stream_branch_called is False
+    assert "application/json" in proxy_alarms.headers["content-type"]
+
+    def _reject_nan_const(token: str) -> None:
+        raise ValueError(f"Non-RFC8259 token: {token}")
+
+    parsed_alarms = json.loads(proxy_alarms.text, parse_constant=_reject_nan_const)
+    assert [a["wafer_id"] for a in parsed_alarms] == ["w1", "w2"]
+    assert parsed_alarms[0]["z_score"] is None
+    assert parsed_alarms[1]["z_score"] is None
+
+    # 5. Missing DuckDB returns structured 503 on catalog/detail/wafer stream, while standalone CSV upload degrades cleanly
+    missing_ddb_path = tmp_path / "missing_yms.duckdb"
+    missing_cfg = replace(
+        get_settings(),
+        duckdb_path=missing_ddb_path,
+        sqlite_path=db_path,
+        deepseek_api_key="",
+        vlm_api_key="",
+        vision_vlm_enabled=False,
+    )
+    monkeypatch.setattr(main_mod, "get_settings", lambda: missing_cfg)
+    monkeypatch.setattr(main_mod.YmsDuckDBStore, "from_settings", lambda _cfg=None: YmsDuckDBStore(missing_ddb_path))
+
+    for endpoint in (
+        "/api/yms/lots",
+        "/api/yms/lots/LOT-202612-01/wafers",
+        "/api/yms/wafers/LOT-202612-01-W01",
+    ):
+        resp_503 = client.get(endpoint)
+        assert resp_503.status_code == 503, f"Expected 503 for {endpoint}, got {resp_503.status_code}"
+        assert "DuckDB" in resp_503.json()["detail"]
+
+    stream_503 = client.post("/api/yms/analyses/stream", json={"wafer_id": "LOT-202612-01-W01"})
+    assert stream_503.status_code == 503
+    assert "DuckDB" in stream_503.json()["detail"]
+
+    # Standalone CSV upload with custom lot_id still streams to 'done' cleanly even when DuckDB is missing
+    csv_map = "\n".join(
+        ",".join("2" if (r in (0, 7) or c in (0, 7)) else "1" for c in range(8))
+        for r in range(8)
+    )
+    with client.stream(
+        "POST",
+        "/api/yms/analyses/stream",
+        json={"csv_text": csv_map, "lot_id": "LOT-OFFLINE-TEST", "wafer_id": "CSV-W1", "force_deep": True},
+    ) as csv_resp:
+        assert csv_resp.status_code == 200
+        sse_text = "".join(csv_resp.iter_text())
+    assert "event: done" in sse_text
+    assert "event: error" not in sse_text
+    for line in sse_text.splitlines():
+        if line.startswith("data: "):
+            json.loads(line[6:], parse_constant=_reject_nan_const)
+
+    # SSE serializer also strictly rejects/sanitizes NaN emitted by stream generator
+    async def _nan_stream(**_kwargs):
+        yield {"event": "classify", "data": {"top1_prob": float("nan"), "margin": float("inf")}}
+        yield {"event": "done", "data": {"analysis_id": "YMS-NAN-SSE", "status": "fast_pass"}}
+
+    monkeypatch.setattr(main_mod, "stream_yms_analysis", _nan_stream)
+    with client.stream("POST", "/api/yms/analyses/stream", json={"csv_text": "1,2\n1,1\n"}) as nan_sse_resp:
+        assert nan_sse_resp.status_code == 200
+        nan_sse_text = "".join(nan_sse_resp.iter_text())
+    data_lines = [ln[6:] for ln in nan_sse_text.splitlines() if ln.startswith("data: ")]
+    assert len(data_lines) == 2
+    first_evt = json.loads(data_lines[0], parse_constant=_reject_nan_const)
+    assert first_evt["top1_prob"] is None
+    assert first_evt["margin"] is None
+
+
+
 
 

@@ -10,6 +10,7 @@ import threading
 from typing import Any, Literal, Optional
 from urllib.parse import parse_qsl
 
+import duckdb
 import numpy as np
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -203,17 +204,27 @@ async def get_yms_settings() -> dict[str, Any]:
     }
 
 
+def _duckdb_unavailable_http_error(exc: Exception) -> HTTPException:
+    return HTTPException(status_code=503, detail=f"YMS 分析库（DuckDB）暂不可用：{exc}")
+
+
 @app.get("/api/yms/lots")
 async def list_lots() -> dict[str, Any]:
     ddb = YmsDuckDBStore.from_settings()
-    lots = await asyncio.to_thread(ddb.list_lots)
+    try:
+        lots = await asyncio.to_thread(ddb.list_lots)
+    except (FileNotFoundError, duckdb.Error) as exc:
+        raise _duckdb_unavailable_http_error(exc) from exc
     return {"lots": lots}
 
 
 @app.get("/api/yms/lots/{lot_id}/wafers")
 async def list_lot_wafers(lot_id: str) -> dict[str, Any]:
     ddb = YmsDuckDBStore.from_settings()
-    wafers = await asyncio.to_thread(ddb.list_wafers, lot_id)
+    try:
+        wafers = await asyncio.to_thread(ddb.list_wafers, lot_id)
+    except (FileNotFoundError, duckdb.Error) as exc:
+        raise _duckdb_unavailable_http_error(exc) from exc
     if not wafers:
         raise HTTPException(status_code=404, detail=f"Lot '{lot_id}' not found.")
     return {"lot_id": lot_id, "wafers": wafers}
@@ -222,7 +233,10 @@ async def list_lot_wafers(lot_id: str) -> dict[str, Any]:
 @app.get("/api/yms/wafers/{wafer_id}")
 async def get_wafer_detail(wafer_id: str) -> dict[str, Any]:
     ddb = YmsDuckDBStore.from_settings()
-    rec = await asyncio.to_thread(ddb.get_wafer_detail_with_routing, wafer_id)
+    try:
+        rec = await asyncio.to_thread(ddb.get_wafer_detail_with_routing, wafer_id)
+    except (FileNotFoundError, duckdb.Error) as exc:
+        raise _duckdb_unavailable_http_error(exc) from exc
     if rec is None:
         raise HTTPException(status_code=404, detail=f"Wafer '{wafer_id}' not found.")
     return rec
@@ -246,7 +260,10 @@ async def analyze_wafer_stream(req: AnalyzeRequest) -> StreamingResponse:
         wafer_id = wafer_id_clean or "CUSTOM-WAFER"
         lot_id = (req.lot_id or "").strip() or "CUSTOM_UPLOAD"
     elif wafer_id_clean:
-        rec = await asyncio.to_thread(ddb.get_wafer_record, wafer_id_clean)
+        try:
+            rec = await asyncio.to_thread(ddb.get_wafer_record, wafer_id_clean)
+        except (FileNotFoundError, duckdb.Error) as exc:
+            raise _duckdb_unavailable_http_error(exc) from exc
         if rec is None:
             raise HTTPException(status_code=404, detail=f"Wafer '{wafer_id_clean}' not found.")
         try:
@@ -277,10 +294,14 @@ async def analyze_wafer_stream(req: AnalyzeRequest) -> StreamingResponse:
                 sqlite_store=sdb,
             ):
                 event_name = evt["event"]
-                payload = json.dumps(evt["data"], ensure_ascii=False)
+                payload = json.dumps(
+                    sanitize_json_value(evt["data"]),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                )
                 yield f"event: {event_name}\ndata: {payload}\n\n"
         except Exception as exc:
-            err_payload = json.dumps({"error": str(exc)}, ensure_ascii=False)
+            err_payload = json.dumps({"error": str(exc)}, ensure_ascii=False, allow_nan=False)
             yield f"event: error\ndata: {err_payload}\n\n"
 
     return StreamingResponse(
@@ -402,6 +423,8 @@ async def restore_yms_case(case_id: str) -> dict[str, Any]:
         return {"case": updated}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ReviewStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.get("/api/yms/knowledge/search")
@@ -570,6 +593,8 @@ async def hub_fdc_restore_case(chunk_id: str) -> dict[str, Any]:
     archived = await asyncio.to_thread(sdb.get_archived_fdc_case, chunk_id)
     if archived is None:
         raise HTTPException(status_code=404, detail=f"归档库中未找到 FDC 案例 {chunk_id}。")
+    if str(archived.get("status") or "").strip() != "revoked":
+        raise HTTPException(status_code=409, detail=f"FDC 案例 {chunk_id} 当前已处于生效状态，无需重复恢复。")
     base = cfg.fdc_base_url.rstrip("/")
     try:
         async with borrow_async_client(timeout=httpx.Timeout(30.0, connect=3.0)) as client:
@@ -1067,8 +1092,8 @@ async def fdc_reverse_proxy(request: Request, subpath: str = "") -> Response:
     )
     body = await _read_bounded_body(request, max_body)
 
-    # Stream SSE endpoints with bounded connect/read timeout so upstream hang never stalls Hub
-    if subpath.endswith("/stream") or "text/event-stream" in request.headers.get("accept", ""):
+    # Stream SSE endpoints only on allowlisted streaming paths so Accept header spoofing cannot bypass BFF hygiene
+    if subpath.endswith("/stream"):
         async def _stream_proxy():
             try:
                 async with borrow_async_client(
@@ -1172,7 +1197,11 @@ async def fdc_reverse_proxy(request: Request, subpath: str = "") -> Response:
                     data["series"] = sorted(data["series"], key=_safe_time_sort_key)
                     modified = True
             if modified:
-                content = json.dumps(data, ensure_ascii=False).encode("utf-8")
+                content = json.dumps(
+                    sanitize_json_value(data),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                ).encode("utf-8")
         except Exception:
             pass
 

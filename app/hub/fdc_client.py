@@ -258,6 +258,20 @@ def _extract_cases_from_payload(raw_cases: Any) -> list[dict[str, Any]]:
     return []
 
 
+def _pick_finite_float(*values: Any) -> float | None:
+    """Return the first finite non-boolean float value, preserving legitimate 0.0."""
+    for raw in values:
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            val = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(val):
+            return val
+    return None
+
+
 def _build_fdc_anomaly_result(
     *,
     step_id: str,
@@ -303,7 +317,7 @@ def _build_fdc_anomaly_result(
             "variable": var_name,
             "subsystem": sub,
             "step": a.get("step"),
-            "max_z": a.get("z_score") or a.get("max_abs_z") or a.get("score"),
+            "max_z": _pick_finite_float(a.get("z_score"), a.get("max_abs_z"), a.get("score")),
             "shape": a.get("shape") or a.get("pattern") or "",
             "shape_label": a.get("shape_label") or "",
             "role": "root" if is_root else "symptom",
@@ -355,14 +369,14 @@ def _build_fdc_anomaly_result(
         "alarm_match_mode": match_mode,
         "fdc_wafer_id": fdc_wid,
         "experiment": top_alarm.get("experiment", exp_name),
-        "health_index": top_alarm.get("health_index", detection.get("health_index")),
+        "health_index": _pick_finite_float(top_alarm.get("health_index"), detection.get("health_index")),
         "top_variable": top_alarm.get("top_variable"),
         "primary_subsystem": top_alarm.get("subsystem") or fallback_sub,
         "pca": {
-            "t2": pca.get("t2"),
-            "spe": pca.get("spe"),
-            "t2_threshold": pca.get("t2_threshold"),
-            "spe_threshold": pca.get("spe_threshold"),
+            "t2": _pick_finite_float(pca.get("t2")),
+            "spe": _pick_finite_float(pca.get("spe")),
+            "t2_threshold": _pick_finite_float(pca.get("t2_threshold")),
+            "spe_threshold": _pick_finite_float(pca.get("spe_threshold")),
             "is_mv_anomaly": pca.get("is_mv_anomaly"),
         },
         "root_cause_sensors": root_sensors[:4],
