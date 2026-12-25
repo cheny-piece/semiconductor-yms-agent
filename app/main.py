@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 import json
+import math
 import re
 from typing import Any, Literal, Optional
+from urllib.parse import parse_qsl
 
 import numpy as np
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -184,11 +186,20 @@ async def analyze_wafer_stream(req: AnalyzeRequest) -> StreamingResponse:
         rec = await asyncio.to_thread(ddb.get_wafer_record, req.wafer_id)
         if rec is None:
             raise HTTPException(status_code=404, detail=f"Wafer '{req.wafer_id}' not found.")
-        wafer_map = np.asarray(rec["wafer_map"], dtype=np.uint8)
+        try:
+            wafer_map = np.asarray(rec["wafer_map"], dtype=np.uint8)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="Wafer map data is corrupted or invalid.") from exc
         wafer_id = rec["wafer_id"]
         lot_id = rec["lot_id"]
     else:
         raise HTTPException(status_code=400, detail="Either 'wafer_id' or 'csv_text' must be provided.")
+
+    if wafer_map.ndim != 2 or wafer_map.size == 0 or not bool(np.any(wafer_map > 0)):
+        raise HTTPException(
+            status_code=422,
+            detail="晶圆图不含有效 Die（全为 0 或矩阵为空），请检查上传的 CSV 数据。",
+        )
 
     async def event_generator():
         try:
@@ -773,6 +784,21 @@ _FDC_PROXY_ALLOWLIST: dict[str, tuple[re.Pattern[str], ...]] = {
     ),
 }
 _FDC_PROXY_ADMIN_KEY_ROUTES = {("PUT", "api/settings")}
+_MAX_FDC_PROXY_UPLOAD_BYTES = 10 * 1024 * 1024
+_MAX_FDC_PROXY_BODY_BYTES = 2 * 1024 * 1024
+
+
+def _safe_time_sort_key(point: Any) -> float:
+    if not isinstance(point, dict):
+        return float("inf")
+    raw = point.get("time")
+    if isinstance(raw, bool) or raw is None:
+        return 0.0
+    try:
+        val = float(raw)
+        return val if math.isfinite(val) else float("inf")
+    except (TypeError, ValueError):
+        return float("inf")
 
 
 def _validate_fdc_proxy_target(method: str, subpath: str) -> str:
@@ -803,8 +829,10 @@ async def fdc_reverse_proxy(request: Request, subpath: str = "") -> Response:
     base = cfg.fdc_base_url.rstrip("/")
     query_str = request.url.query
     # Fix P0 #3: /api/knowledge/cases requires query param `q` on :8001; inject default q= if missing
-    if subpath == "api/knowledge/cases" and "q=" not in query_str:
-        query_str = f"{query_str}&q=" if query_str else "q="
+    if subpath == "api/knowledge/cases":
+        existing_keys = {k for k, _ in parse_qsl(query_str, keep_blank_values=True)}
+        if "q" not in existing_keys:
+            query_str = f"{query_str}&q=" if query_str else "q="
     target_url = f"{base}/{subpath}"
     if query_str:
         target_url = f"{target_url}?{query_str}"
@@ -817,7 +845,28 @@ async def fdc_reverse_proxy(request: Request, subpath: str = "") -> Response:
     }
     if cfg.fdc_admin_api_key and (method, subpath) in _FDC_PROXY_ADMIN_KEY_ROUTES:
         req_headers["X-API-Key"] = cfg.fdc_admin_api_key
+
+    max_body = (
+        _MAX_FDC_PROXY_UPLOAD_BYTES
+        if subpath == "api/uploads/analyze/stream"
+        else _MAX_FDC_PROXY_BODY_BYTES
+    )
+    raw_content_length = request.headers.get("content-length")
+    if raw_content_length:
+        try:
+            if int(raw_content_length) > max_body:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"请求体超过 /fdc-proxy 上限 ({max_body // (1024 * 1024)}MB)。",
+                )
+        except ValueError:
+            pass
     body = await request.body()
+    if len(body) > max_body:
+        raise HTTPException(
+            status_code=413,
+            detail=f"请求体超过 /fdc-proxy 上限 ({max_body // (1024 * 1024)}MB)。",
+        )
 
     # Stream SSE endpoints with bounded connect/read timeout so upstream hang never stalls Hub
     if subpath.endswith("/stream") or "text/event-stream" in request.headers.get("accept", ""):
@@ -906,6 +955,8 @@ async def fdc_reverse_proxy(request: Request, subpath: str = "") -> Response:
                 seen: set[str] = set()
                 deduped = []
                 for item in data:
+                    if not isinstance(item, dict):
+                        continue
                     wid = str(item.get("wafer_id") or "")
                     if wid and wid not in seen:
                         seen.add(wid)
@@ -916,10 +967,10 @@ async def fdc_reverse_proxy(request: Request, subpath: str = "") -> Response:
                 if isinstance(data.get("plot_series"), dict):
                     for k, pts in data["plot_series"].items():
                         if isinstance(pts, list):
-                            data["plot_series"][k] = sorted(pts, key=lambda p: float(p.get("time") or 0.0))
+                            data["plot_series"][k] = sorted(pts, key=_safe_time_sort_key)
                     modified = True
                 if isinstance(data.get("series"), list):
-                    data["series"] = sorted(data["series"], key=lambda p: float(p.get("time") or 0.0))
+                    data["series"] = sorted(data["series"], key=_safe_time_sort_key)
                     modified = True
             if modified:
                 content = json.dumps(data, ensure_ascii=False).encode("utf-8")

@@ -71,7 +71,28 @@ FORBIDDEN_FUNCTIONS: frozenset[str] = frozenset(
         "generate_subscripts",
         "range",
         "repeat",
+        "string_repeat",
+        "csv_scan",
+        "list_files",
+        "version",
+        "current_database",
+        "current_schema",
+        "current_schemas",
     }
+)
+
+FORBIDDEN_FUNCTION_PREFIXES: tuple[str, ...] = (
+    "read_",
+    "duckdb_",
+    "pragma_",
+    "sqlite_",
+    "postgres_",
+    "mysql_",
+    "http_",
+    "parquet_",
+    "iceberg_",
+    "delta_",
+    "sniff_",
 )
 
 FORBIDDEN_FUNC_CLASSES: frozenset[str] = frozenset(
@@ -82,6 +103,12 @@ FORBIDDEN_FUNC_CLASSES: frozenset[str] = frozenset(
         "repeat",
     }
 )
+
+
+def _is_forbidden_function_name(fn_name: str) -> bool:
+    if not fn_name:
+        return False
+    return fn_name in FORBIDDEN_FUNCTIONS or fn_name.startswith(FORBIDDEN_FUNCTION_PREFIXES)
 
 DANGEROUS_KEYWORD_RE = re.compile(
     r"\b(ATTACH|DETACH|COPY|EXPORT|IMPORT|PRAGMA|INSTALL|LOAD|CALL|EXECUTE|PREPARE|VACUUM|CHECKPOINT|DROP|DELETE|UPDATE|INSERT|ALTER|CREATE|TRUNCATE|MERGE)\b",
@@ -105,7 +132,12 @@ def validate_and_rewrite_sql(raw_sql: str, max_limit: int = 50) -> ValidatedSql:
     if not isinstance(raw_sql, str) or not raw_sql.strip():
         raise SqlGuardError("SQL query is empty.")
 
-    safe_max_limit = max(1, min(int(max_limit), 200))
+    if isinstance(max_limit, bool):
+        raise SqlGuardError("Invalid max_limit value.")
+    try:
+        safe_max_limit = max(1, min(int(max_limit), 200))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise SqlGuardError("Invalid max_limit value.") from exc
     cleaned = raw_sql.strip().rstrip(";").strip()
     if len(cleaned) > 4000:
         raise SqlGuardError("SQL query exceeds maximum length (4000 chars).")
@@ -129,14 +161,16 @@ def validate_and_rewrite_sql(raw_sql: str, max_limit: int = 50) -> ValidatedSql:
     for node in tree.walk():
         if isinstance(node, FORBIDDEN_NODES):
             raise SqlGuardError(f"Forbidden SQL AST node: {type(node).__name__}.")
+        if isinstance(node, exp.With) and node.args.get("recursive"):
+            raise SqlGuardError("Recursive CTEs (WITH RECURSIVE) are forbidden.")
         if isinstance(node, exp.Anonymous):
             fn_name = (node.name or "").lower()
-            if fn_name in FORBIDDEN_FUNCTIONS:
+            if _is_forbidden_function_name(fn_name):
                 raise SqlGuardError(f"Forbidden DuckDB function: {fn_name}.")
         if isinstance(node, exp.Func):
             fn_name = node.sql_name().lower()
             cls_name = type(node).__name__.lower()
-            if fn_name in FORBIDDEN_FUNCTIONS or cls_name in FORBIDDEN_FUNC_CLASSES:
+            if _is_forbidden_function_name(fn_name) or cls_name in FORBIDDEN_FUNC_CLASSES:
                 raise SqlGuardError(f"Forbidden SQL function: {fn_name or cls_name}.")
 
     cte_names = {
@@ -164,10 +198,14 @@ def validate_and_rewrite_sql(raw_sql: str, max_limit: int = 50) -> ValidatedSql:
     if not referenced:
         raise SqlGuardError(f"Query must reference at least one allowed view: {sorted(ALLOWED_VIEWS)}.")
 
-    # Enforce row limit
+    # Enforce row limit (only honor plain integer literals within [1, safe_max_limit])
     existing_limit = tree.args.get("limit")
     enforced_limit = safe_max_limit
-    if existing_limit is not None and isinstance(existing_limit.expression, exp.Literal):
+    if (
+        existing_limit is not None
+        and isinstance(existing_limit.expression, exp.Literal)
+        and existing_limit.expression.is_int
+    ):
         try:
             lim_val = int(existing_limit.expression.this)
             if 1 <= lim_val <= safe_max_limit:

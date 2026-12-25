@@ -972,3 +972,404 @@ def test_duckdb_corrupt_wafer_json_and_fdc_case_revoke_atomicity(tmp_path, monke
     cases_after_restore = client.get("/api/hub/fdc/cases").json()
     assert cases_after_restore["active_count"] == 1
     assert cases_after_restore["revoked_count"] == 0
+
+
+@pytest.mark.parametrize(
+    "bad_sql",
+    [
+        "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 1000) SELECT v.wafer_id FROM v_wafer_summary v, t",
+        "SELECT read_ndjson_auto('/etc/passwd') FROM v_wafer_summary",
+        "SELECT duckdb_secrets() FROM v_wafer_summary",
+        "SELECT pragma_version() FROM v_wafer_summary",
+        "SELECT parquet_metadata('x.parquet') FROM v_wafer_summary",
+        "SELECT sniff_csv('x.csv') FROM v_wafer_summary",
+        "SELECT version() FROM v_wafer_summary",
+        "SELECT current_database() FROM v_wafer_summary",
+        "SELECT string_repeat('A', 1000000) FROM v_wafer_summary",
+    ],
+)
+def test_sql_guard_blocks_recursive_cte_and_system_prefix_functions(bad_sql: str) -> None:
+    with pytest.raises(SqlGuardError):
+        validate_and_rewrite_sql(bad_sql)
+
+    # Non-recursive CTE and string-literal LIMIT rewrite + bad max_limit checks
+    ok_cte = validate_and_rewrite_sql(
+        "WITH abnormal AS (SELECT wafer_id, yield_pct FROM v_wafer_summary WHERE is_abnormal) SELECT * FROM abnormal LIMIT '5'",
+        max_limit=20,
+    )
+    assert ok_cte.enforced_limit == 20
+    assert "LIMIT 20" in ok_cte.sql
+    with pytest.raises(SqlGuardError):
+        validate_and_rewrite_sql("SELECT wafer_id FROM v_wafer_summary", max_limit=True)  # type: ignore[arg-type]
+    with pytest.raises(SqlGuardError):
+        validate_and_rewrite_sql("SELECT wafer_id FROM v_wafer_summary", max_limit="bad")  # type: ignore[arg-type]
+
+
+def test_stream_zero_die_precheck_fdc_proxy_limits_and_registry_resilience(tmp_path, monkeypatch) -> None:
+    from app.hub import registry as registry_mod
+
+    client = TestClient(app)
+
+    # 1. All-zero wafer CSV rejected with 422 BEFORE opening SSE stream
+    zero_csv_resp = client.post("/api/yms/analyses/stream", json={"csv_text": "0,0\n0,0\n"})
+    assert zero_csv_resp.status_code == 422
+    assert "有效 Die" in zero_csv_resp.json()["detail"]
+
+    # 2. /fdc-proxy exact query param `q` injection (seq=1 must NOT suppress q=), body size limit 413, & BFF hygiene tolerance
+    seen_urls: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, payload) -> None:
+            self.status_code = 200
+            self.headers = {"content-type": "application/json"}
+            self.content = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def request(self, method: str, url: str, headers=None, content=None):
+            seen_urls.append(url)
+            if "api/alarms" in url:
+                return _FakeResp(["not-a-dict", {"wafer_id": "w1"}, {"wafer_id": "w1"}, {"wafer_id": "w2"}])
+            if "api/wafers/" in url:
+                return _FakeResp(
+                    {
+                        "plot_series": {"P": [{"time": "bad"}, {"time": 2.0}, {"time": 1.0}]},
+                        "series": [{"time": 4.0}, {"time": None}, {"time": 1.5}],
+                    }
+                )
+            return _FakeResp([])
+
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr(
+        main_mod,
+        "get_settings",
+        lambda: SimpleNamespace(
+            fdc_base_url="http://fdc.invalid:8001",
+            fdc_admin_api_key="",
+        ),
+    )
+
+    # Query param containing 'q=' as substring (`seq=1`) must still inject `&q=`
+    r_seq = client.get("/fdc-proxy/api/knowledge/cases?seq=1")
+    assert r_seq.status_code == 200
+    assert seen_urls[-1].endswith("/api/knowledge/cases?seq=1&q=")
+
+    # Oversized proxy body rejected with 413 without hitting upstream
+    calls_before = len(seen_urls)
+    r_big = client.post(
+        "/fdc-proxy/api/analyses/stream",
+        content=b"x" * (main_mod._MAX_FDC_PROXY_BODY_BYTES + 16),
+        headers={"content-type": "application/json"},
+    )
+    assert r_big.status_code == 413
+    assert len(seen_urls) == calls_before
+
+    # Malformed alarm / series points don't break BFF dedup or time sorting
+    alarms = client.get("/fdc-proxy/api/alarms").json()
+    assert [a["wafer_id"] for a in alarms] == ["w1", "w2"]
+    wafer_wf = client.get("/fdc-proxy/api/wafers/l3120").json()
+    assert [p["time"] for p in wafer_wf["plot_series"]["P"][:2]] == [1.0, 2.0]
+    assert [p["time"] for p in wafer_wf["series"]] == [None, 1.5, 4.0]
+
+    # 3. Registry resilience: corrupt JSON, non-dict agent entry, missing base_url, and broken 200 health JSON
+    corrupt_reg = tmp_path / "corrupt_registry.json"
+    corrupt_reg.write_text("{broken-json", encoding="utf-8")
+    assert registry_mod.load_registry_config(corrupt_reg) == {}
+
+    reg_file = tmp_path / "edge_registry.json"
+    reg_file.write_text(
+        json.dumps(
+            {
+                "platform_name": "Edge Hub",
+                "agents": [
+                    "ignore-non-dict",
+                    {"id": "builtin-1", "kind": "builtin"},
+                    {"id": "missing-url", "kind": "external_service", "default_base_url": ""},
+                    {"id": "fdc-agent", "kind": "external_service", "endpoints": {"health": "health"}},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _BadJsonHealthResp:
+        status_code = 200
+        headers = {"content-type": "application/json"}
+
+        def json(self):
+            raise json.JSONDecodeError("bad", "x", 0)
+
+    class _HealthClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url: str, **kwargs):
+            return _BadJsonHealthResp()
+
+    monkeypatch.setattr(registry_mod.httpx, "AsyncClient", _HealthClient)
+    hub_cfg = SimpleNamespace(registry_path=reg_file, fdc_base_url="http://fdc.invalid:8001")
+    status = asyncio.run(registry_mod.get_hub_agents_status(settings=hub_cfg))
+    assert status["total_registered"] == 3
+    by_id = {a["id"]: a for a in status["agents"]}
+    assert by_id["builtin-1"]["live_status"] == "online"
+    assert by_id["missing-url"]["live_status"] == "offline"
+    assert by_id["missing-url"]["error"] == "MissingBaseUrl"
+    assert by_id["fdc-agent"]["live_status"] == "online"
+    assert by_id["fdc-agent"]["health_detail"] == {}
+
+
+def test_vlm_multimodal_list_llm_malformed_tools_and_review_idempotency(tmp_path, monkeypatch) -> None:
+    # 1. VLM multimodal list content + bool confidence + short radial_ring_fail_rates fallback
+    pred = VisionPrediction(
+        top1_label="Edge-Ring",
+        top1_prob=0.74,
+        top2_label="Scratch",
+        top2_prob=0.20,
+        margin=0.54,
+        probabilities={"Edge-Ring": 0.74, "Scratch": 0.20},
+        needs_vlm_review=True,
+        vlm_trigger_reasons=["low_confidence"],
+        inference_ms=1.2,
+        feature_summary={"radial_ring_fail_rates": [0.1], "composite_score": 0.2},
+        feature_vector=[0.0] * 28,
+    )
+    fallback_short = vlm_reviewer._text_feature_fallback(pred, reason="short_rings")
+    assert fallback_short["route"] == "text_fallback"
+    assert "边缘环0.0%" in fallback_short["visual_observation"]
+
+    class _ListContentResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": [
+                                {"type": "text", "text": '{"final_label":"Scratch","is_composite":false,"confidence":true,"visual_observation":"斜向划痕"}'}
+                            ]
+                        }
+                    }
+                ],
+                "usage": "not-a-dict",
+            }
+
+    class _VlmClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, *args, **kwargs):
+            return _ListContentResp()
+
+    monkeypatch.setattr(vlm_reviewer.httpx, "AsyncClient", _VlmClient)
+    vlm_cfg = SimpleNamespace(
+        vision_vlm_enabled=True,
+        vlm_api_key="test-key",
+        vlm_base_url="https://example.invalid/v1",
+        vlm_model="glm-4v-flash",
+    )
+    res_list = asyncio.run(vlm_reviewer.review_wafer_with_vlm(np.ones((20, 20), dtype=np.uint8), pred, settings=vlm_cfg))
+    assert res_list["route"] == "vlm_reviewed"
+    assert res_list["final_label"] == "Scratch"
+    assert abs(res_list["confidence"] - 0.80) < 1e-6  # bool rejected -> default_conf
+    assert res_list["usage"] == {}
+
+    # 2. LLM malformed usage & pre-parsed dict tool arguments + single-step tool cap
+    db_path = tmp_path / "llm_malformed_tools.db"
+    sdb = YmsSqliteStore(db_path)
+    ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    rec = ddb.get_wafer_record("LOT-202612-01-W01")
+    assert rec is not None
+
+    cfg = SimpleNamespace(
+        deepseek_api_key="test-key",
+        deepseek_base_url="https://example.invalid/v1",
+        deepseek_model="deepseek-chat",
+        vlm_api_key="",
+        vlm_base_url="",
+        vlm_model="glm-4v-flash",
+        vision_vlm_enabled=False,
+        vision_vlm_confidence_threshold=0.78,
+        vision_vlm_margin_threshold=0.18,
+        onnx_model_path=BASE_DIR / "models" / "wafer_classifier.onnx",
+        duckdb_path=BASE_DIR / "data" / "yms_analytics.duckdb",
+        sqlite_path=db_path,
+        registry_path=BASE_DIR / "config" / "agent_registry.json",
+        fdc_base_url="http://127.0.0.1:8001",
+        fdc_admin_api_key="",
+        max_daily_llm_calls=50,
+        max_daily_vlm_calls=50,
+        normal_yield_fast_pass_threshold=96.0,
+        max_agent_steps=2,
+    )
+
+    step_calls = 0
+
+    class _LlmResp:
+        def __init__(self, payload: dict) -> None:
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _LlmClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, *args, **kwargs):
+            nonlocal step_calls
+            step_calls += 1
+            if step_calls == 1:
+                # 7 tool calls (> _MAX_TOOL_CALLS_PER_STEP=6), dict args, malformed entry, bad usage
+                tcs = [
+                    {"id": "tc-dict", "type": "function", "function": {"name": "find_similar_wafers", "arguments": {"top_k": 2}}},
+                    {"id": "tc-missing-fn", "type": "function"},
+                ] + [
+                    {"id": f"tc-extra-{i}", "type": "function", "function": {"name": "find_similar_wafers", "arguments": '{"top_k": 1}'}}
+                    for i in range(5)
+                ]
+                return _LlmResp(
+                    {
+                        "choices": [{"message": {"role": "assistant", "content": "", "tool_calls": tcs}}],
+                        "usage": {"prompt_tokens": "bad", "completion_tokens": True, "total_tokens": "120"},
+                    }
+                )
+            report = {
+                "defect_pattern": "Edge-Ring",
+                "is_composite": False,
+                "severity": "high",
+                "executive_summary": "ETCH-03 CH-B 边缘环异常，SIM-01 交叉验证通过。",
+                "root_cause_hypotheses": [
+                    {
+                        "step_id": "ETCH_MAIN",
+                        "tool_id": "ETCH-03",
+                        "chamber_id": "CH-B",
+                        "confidence": 0.93,
+                        "rationale": "STAT-01 + SIM-01",
+                        "evidence_ids": ["STAT-01", "SIM-01"],
+                    }
+                ],
+                "cited_evidence_ids": ["ONNX-01", "STAT-01", "SIM-01"],
+                "eight_d_draft": {
+                    "d2_problem": "Edge-Ring",
+                    "d3_containment": ["暂停 CH-B"],
+                    "d4_root_cause": "Focus Ring 老化",
+                    "d5_corrective_actions": ["更换 CH-B 聚焦环"],
+                    "d6_verification": ["控片验证"],
+                },
+            }
+            return _LlmResp({"choices": [{"message": {"role": "assistant", "content": json.dumps(report, ensure_ascii=False)}}], "usage": None})
+
+    monkeypatch.setattr(graph_mod.httpx, "AsyncClient", _LlmClient)
+
+    async def _run_stream() -> list[dict]:
+        evts = []
+        async for evt in graph_mod.stream_yms_analysis(
+            wafer_map=np.asarray(rec["wafer_map"], dtype=np.uint8),
+            wafer_id=rec["wafer_id"],
+            lot_id=rec["lot_id"],
+            force_deep=True,
+            settings=cfg,
+            duckdb_store=ddb,
+            sqlite_store=sdb,
+        ):
+            evts.append(evt)
+        return evts
+
+    evts = asyncio.run(_run_stream())
+    tool_evts = [e["data"] for e in evts if e["event"] == "tool_call"]
+    assert len(tool_evts) == 7
+    assert tool_evts[0]["result"]["ok"] is True
+    assert tool_evts[1]["result"]["error_type"] == "invalid_tool_call"
+    assert tool_evts[6]["result"]["error_type"] == "tool_call_budget_exceeded"
+    done_evt = next(e["data"] for e in evts if e["event"] == "done")
+    assert done_evt["usage"]["total_tokens"] == 120
+    assert done_evt["report"]["generation_mode"].startswith("deepseek_verified:")
+
+    # 3. Write -> Read-back: submit_review idempotency on duplicate confirm of SAME analysis_id,
+    #    while confirming a SECOND distinct analysis_id still increments hit_count, and NaN yield_pct is clamped
+    sdb.save_analysis(
+        analysis_id="YMS-IDEM-1",
+        wafer_id="W-1",
+        lot_id="LOT-1",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=float("nan"),
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "summary 1",
+            "root_cause_hypotheses": [{"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}],
+            "eight_d_draft": {"d5_corrective_actions": ["更换聚焦环"]},
+        },
+        trace=[],
+        usage={},
+    )
+    saved_1 = sdb.get_analysis("YMS-IDEM-1")
+    assert saved_1 is not None and saved_1["yield_pct"] == 0.0
+
+    r1 = sdb.submit_review("YMS-IDEM-1", decision="confirmed", rejection_reason="should_be_cleared")
+    assert r1["merged"] is False
+    r1_dup = sdb.submit_review("YMS-IDEM-1", decision="confirmed")
+    assert r1_dup["case_id"] == r1["case_id"]
+    assert r1_dup["merged"] is True
+    after_dup = sdb.list_verified_cases(limit=10, status="active")
+    case_row = next(c for c in after_dup if c["case_id"] == r1["case_id"])
+    assert case_row["hit_count"] == 1
+    assert sdb.get_analysis("YMS-IDEM-1")["rejection_reason"] is None
+
+    # Confirming a second distinct analysis with the same signature DOES increment hit_count to 2
+    sdb.save_analysis(
+        analysis_id="YMS-IDEM-2",
+        wafer_id="W-2",
+        lot_id="LOT-1",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=80.5,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "summary 2",
+            "root_cause_hypotheses": [{"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}],
+            "eight_d_draft": {"d5_corrective_actions": ["更换聚焦环"]},
+        },
+        trace=[],
+        usage={},
+    )
+    r2 = sdb.submit_review("YMS-IDEM-2", decision="confirmed")
+    assert r2["case_id"] == r1["case_id"]
+    assert r2["merged"] is True
+    after_second = sdb.list_verified_cases(limit=10, status="active")
+    case_row_2 = next(c for c in after_second if c["case_id"] == r1["case_id"])
+    assert case_row_2["hit_count"] == 2
+

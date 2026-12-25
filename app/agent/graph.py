@@ -24,6 +24,23 @@ from app.vision.onnx_infer import VisionPrediction, WaferOnnxClassifier
 from app.vision.vlm_reviewer import _text_feature_fallback, review_wafer_with_vlm
 
 
+def _safe_nonneg_int(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    if isinstance(val, (int, float)):
+        return int(val) if math.isfinite(val) and val >= 0 else 0
+    if isinstance(val, str):
+        try:
+            parsed = float(val.strip())
+            return int(parsed) if math.isfinite(parsed) and parsed >= 0 else 0
+        except ValueError:
+            return 0
+    return 0
+
+
+_MAX_TOOL_CALLS_PER_STEP = 6
+
+
 def _extract_json_obj(text: str) -> dict[str, Any] | None:
     text = text.strip()
     # Strip markdown code fences if present
@@ -318,8 +335,8 @@ async def stream_yms_analysis(
             vlm_result = await review_wafer_with_vlm(wafer_map, pred, settings=cfg)
             if vlm_result.get("route") == "vlm_reviewed":
                 usage_totals["vlm_calls"] += 1
-                v_usage = vlm_result.get("usage") or {}
-                t_tok = int(v_usage.get("total_tokens") or 0)
+                v_usage = vlm_result.get("usage") if isinstance(vlm_result.get("usage"), dict) else {}
+                t_tok = _safe_nonneg_int(v_usage.get("total_tokens"))
                 usage_totals["total_tokens"] += t_tok
                 await asyncio.to_thread(sdb.add_tokens, t_tok)
 
@@ -457,31 +474,59 @@ async def stream_yms_analysis(
                     json_mode=not allow_tools,
                 )
                 usage_totals["llm_calls"] += 1
-                u = resp.get("usage") or {}
-                usage_totals["prompt_tokens"] += int(u.get("prompt_tokens") or 0)
-                usage_totals["completion_tokens"] += int(u.get("completion_tokens") or 0)
-                t_tok = int(u.get("total_tokens") or 0)
+                u = resp.get("usage") if isinstance(resp, dict) and isinstance(resp.get("usage"), dict) else {}
+                usage_totals["prompt_tokens"] += _safe_nonneg_int(u.get("prompt_tokens"))
+                usage_totals["completion_tokens"] += _safe_nonneg_int(u.get("completion_tokens"))
+                t_tok = _safe_nonneg_int(u.get("total_tokens"))
                 usage_totals["total_tokens"] += t_tok
                 await asyncio.to_thread(sdb.add_tokens, t_tok)
 
-                choices = resp.get("choices") or []
-                msg = (choices[0].get("message") or {}) if choices else {}
-                tool_calls = msg.get("tool_calls") or []
+                raw_choices = resp.get("choices") if isinstance(resp, dict) else []
+                choices = raw_choices if isinstance(raw_choices, list) else []
+                first_choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+                msg = first_choice.get("message") if isinstance(first_choice.get("message"), dict) else {}
+                raw_tool_calls = msg.get("tool_calls")
+                tool_calls = raw_tool_calls if isinstance(raw_tool_calls, list) else []
                 if tool_calls and allow_tools:
                     messages.append(msg)
-                    for tc in tool_calls:
-                        fn_name = tc["function"]["name"]
-                        try:
-                            fn_args = json.loads(tc["function"].get("arguments") or "{}")
-                        except json.JSONDecodeError:
+                    for tc_idx, tc in enumerate(tool_calls):
+                        tc_dict = tc if isinstance(tc, dict) else {}
+                        tc_id = str(tc_dict.get("id") or f"tc-fallback-{step + 1}-{tc_idx + 1}")
+                        fn_block = tc_dict.get("function") if isinstance(tc_dict.get("function"), dict) else {}
+                        fn_name = str(fn_block.get("name") or "").strip()
+                        raw_args = fn_block.get("arguments")
+                        if isinstance(raw_args, dict):
+                            fn_args: Any = raw_args
+                        elif isinstance(raw_args, str):
+                            try:
+                                fn_args = json.loads(raw_args or "{}")
+                            except json.JSONDecodeError:
+                                fn_args = {}
+                        elif raw_args is None:
                             fn_args = {}
+                        else:
+                            fn_args = {}
+
                         t_tool = time.perf_counter()
-                        tool_res = await asyncio.to_thread(executor.execute, fn_name, fn_args)
+                        if tc_idx >= _MAX_TOOL_CALLS_PER_STEP:
+                            tool_res = {
+                                "ok": False,
+                                "error_type": "tool_call_budget_exceeded",
+                                "error": f"Single-step tool call limit ({_MAX_TOOL_CALLS_PER_STEP}) exceeded.",
+                            }
+                        elif not fn_name:
+                            tool_res = {
+                                "ok": False,
+                                "error_type": "invalid_tool_call",
+                                "error": "Tool call missing function name.",
+                            }
+                        else:
+                            tool_res = await asyncio.to_thread(executor.execute, fn_name, fn_args)
                         tool_ms = round((time.perf_counter() - t_tool) * 1000.0, 1)
                         call_record = {
                             "step": step + 1,
-                            "tool": fn_name,
-                            "arguments": fn_args,
+                            "tool": fn_name or "unknown",
+                            "arguments": fn_args if isinstance(fn_args, dict) else {},
                             "result": tool_res,
                             "elapsed_ms": tool_ms,
                         }
@@ -490,7 +535,7 @@ async def stream_yms_analysis(
                         messages.append(
                             {
                                 "role": "tool",
-                                "tool_call_id": tc["id"],
+                                "tool_call_id": tc_id,
                                 "content": _format_tool_result_for_llm(tool_res),
                             }
                         )
@@ -533,14 +578,16 @@ async def stream_yms_analysis(
                     messages, settings=cfg, with_tools=False, json_mode=True
                 )
                 usage_totals["llm_calls"] += 1
-                u = retry_resp.get("usage") or {}
-                usage_totals["prompt_tokens"] += int(u.get("prompt_tokens") or 0)
-                usage_totals["completion_tokens"] += int(u.get("completion_tokens") or 0)
-                t_tok = int(u.get("total_tokens") or 0)
+                u = retry_resp.get("usage") if isinstance(retry_resp, dict) and isinstance(retry_resp.get("usage"), dict) else {}
+                usage_totals["prompt_tokens"] += _safe_nonneg_int(u.get("prompt_tokens"))
+                usage_totals["completion_tokens"] += _safe_nonneg_int(u.get("completion_tokens"))
+                t_tok = _safe_nonneg_int(u.get("total_tokens"))
                 usage_totals["total_tokens"] += t_tok
                 await asyncio.to_thread(sdb.add_tokens, t_tok)
-                retry_choices = retry_resp.get("choices") or []
-                retry_msg = (retry_choices[0].get("message") or {}) if retry_choices else {}
+                raw_retry_choices = retry_resp.get("choices") if isinstance(retry_resp, dict) else []
+                retry_choices = raw_retry_choices if isinstance(raw_retry_choices, list) else []
+                first_retry = retry_choices[0] if retry_choices and isinstance(retry_choices[0], dict) else {}
+                retry_msg = first_retry.get("message") if isinstance(first_retry.get("message"), dict) else {}
                 retry_obj = _extract_json_obj(str(retry_msg.get("content") or ""))
                 parsed, errors = verify_report(
                     retry_obj,

@@ -227,6 +227,13 @@ class YmsSqliteStore:
         usage: dict[str, Any],
     ) -> None:
         now = _utc_now()
+        try:
+            safe_yield = float(yield_pct)
+            if not math.isfinite(safe_yield):
+                safe_yield = 0.0
+        except (TypeError, ValueError):
+            safe_yield = 0.0
+        safe_yield = max(0.0, min(100.0, safe_yield))
         with self._session() as conn:
             conn.execute(
                 """
@@ -242,7 +249,7 @@ class YmsSqliteStore:
                     lot_id,
                     vision_route,
                     final_pattern,
-                    float(yield_pct),
+                    safe_yield,
                     status,
                     json.dumps(report, ensure_ascii=False),
                     json.dumps(trace, ensure_ascii=False),
@@ -410,6 +417,13 @@ class YmsSqliteStore:
             raise ValueError("decision must be 'confirmed' or 'rejected'.")
 
         now = _utc_now()
+        was_confirmed = str(rec.get("status") or "") == "confirmed"
+        effective_rejection = (
+            None
+            if decision == "confirmed"
+            else (rejection_reason.strip() if isinstance(rejection_reason, str) and rejection_reason.strip() else None)
+        )
+        effective_note = reviewer_note.strip() if isinstance(reviewer_note, str) and reviewer_note.strip() else None
         case_id: str | None = None
         merged = False
         with self._session() as conn:
@@ -419,7 +433,7 @@ class YmsSqliteStore:
                 SET status = ?, rejection_reason = ?, reviewer_note = ?, updated_at = ?
                 WHERE analysis_id = ?
                 """,
-                (decision, rejection_reason, reviewer_note, now, analysis_id),
+                (decision, effective_rejection, effective_note, now, analysis_id),
             )
             if decision == "confirmed":
                 report = rec["report"] if isinstance(rec.get("report"), dict) else {}
@@ -439,7 +453,7 @@ class YmsSqliteStore:
 
                 existing = conn.execute(
                     """
-                    SELECT case_id, hit_count FROM verified_cases
+                    SELECT case_id, hit_count, analysis_id FROM verified_cases
                     WHERE status = 'active'
                       AND defect_pattern = ?
                       AND COALESCE(root_step, '') = ?
@@ -453,17 +467,29 @@ class YmsSqliteStore:
                 if existing is not None:
                     case_id = str(existing["case_id"])
                     merged = True
-                    conn.execute(
-                        """
-                        UPDATE verified_cases
-                        SET hit_count = COALESCE(hit_count, 1) + 1,
-                            summary = ?,
-                            corrective_action = ?,
-                            analysis_id = ?
-                        WHERE case_id = ?
-                        """,
-                        (summary_txt, corr_txt, analysis_id, case_id),
-                    )
+                    already_counted = was_confirmed and str(existing["analysis_id"] or "") == analysis_id
+                    if already_counted:
+                        conn.execute(
+                            """
+                            UPDATE verified_cases
+                            SET summary = ?,
+                                corrective_action = ?
+                            WHERE case_id = ?
+                            """,
+                            (summary_txt, corr_txt, case_id),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            UPDATE verified_cases
+                            SET hit_count = COALESCE(hit_count, 1) + 1,
+                                summary = ?,
+                                corrective_action = ?,
+                                analysis_id = ?
+                            WHERE case_id = ?
+                            """,
+                            (summary_txt, corr_txt, analysis_id, case_id),
+                        )
                 else:
                     case_id = f"CASE-{uuid.uuid4().hex[:6].upper()}"
                     conn.execute(

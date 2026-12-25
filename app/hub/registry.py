@@ -16,12 +16,28 @@ DEFAULT_REGISTRY_PATH = BASE_DIR / "config" / "agent_registry.json"
 
 def load_registry_config(registry_path: Path | None = None) -> dict[str, Any]:
     path = registry_path or DEFAULT_REGISTRY_PATH
-    return json.loads(path.read_text(encoding="utf-8"))
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return {}
 
 
 async def _probe_external_agent(agent: dict[str, Any], settings: Settings) -> dict[str, Any]:
-    base_url = settings.fdc_base_url if agent["id"] == "fdc-agent" else str(agent.get("default_base_url", ""))
-    health_ep = str((agent.get("endpoints") or {}).get("health", "/health"))
+    agent_id = str(agent.get("id") or "")
+    base_url = settings.fdc_base_url if agent_id == "fdc-agent" else str(agent.get("default_base_url", ""))
+    base_url = base_url.strip()
+    if not base_url:
+        return {
+            **agent,
+            "live_status": "offline",
+            "latency_ms": 0.0,
+            "error": "MissingBaseUrl",
+        }
+    endpoints = agent.get("endpoints") if isinstance(agent.get("endpoints"), dict) else {}
+    health_ep = str(endpoints.get("health", "/health") or "/health")
+    if not health_ep.startswith("/"):
+        health_ep = f"/{health_ep}"
     url = f"{base_url.rstrip('/')}{health_ep}"
 
     t0 = time.perf_counter()
@@ -30,11 +46,19 @@ async def _probe_external_agent(agent: dict[str, Any], settings: Settings) -> di
             resp = await client.get(url)
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             if resp.status_code == 200:
+                health_detail: dict[str, Any] = {}
+                if "application/json" in resp.headers.get("content-type", ""):
+                    try:
+                        parsed_detail = resp.json()
+                        if isinstance(parsed_detail, dict):
+                            health_detail = parsed_detail
+                    except (json.JSONDecodeError, ValueError, TypeError):
+                        health_detail = {}
                 return {
                     **agent,
                     "live_status": "online",
                     "latency_ms": latency_ms,
-                    "health_detail": resp.json() if "application/json" in resp.headers.get("content-type", "") else {},
+                    "health_detail": health_detail,
                 }
             return {
                 **agent,
@@ -53,8 +77,9 @@ async def _probe_external_agent(agent: dict[str, Any], settings: Settings) -> di
 
 async def get_hub_agents_status(settings: Settings | None = None) -> dict[str, Any]:
     cfg = settings or get_settings()
-    raw = load_registry_config(cfg.registry_path)
-    agents = raw.get("agents") or []
+    raw = await asyncio.to_thread(load_registry_config, cfg.registry_path)
+    raw_agents = raw.get("agents")
+    agents = [ag for ag in raw_agents if isinstance(ag, dict)] if isinstance(raw_agents, list) else []
 
     results: list[dict[str, Any]] = []
     ext_tasks: list[tuple[int, Any]] = []

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import time
 from typing import Any
@@ -13,6 +14,25 @@ from app.config import Settings, get_settings
 from app.http_pool import borrow_async_client
 from app.vision.features import DEFECT_CLASSES, render_wafer_png_base64
 from app.vision.onnx_infer import VisionPrediction
+
+
+def _normalize_message_content(content: Any) -> str:
+    """Normalize OpenAI-compatible string or multimodal content-part lists into plain text."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                txt = item.get("text")
+                if isinstance(txt, str):
+                    parts.append(txt)
+        return "\n".join(parts)
+    if content is None:
+        return ""
+    return str(content)
 
 
 def _extract_json_object(text: str) -> dict[str, Any] | None:
@@ -84,7 +104,7 @@ async def review_wafer_with_vlm(
             resp = await client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
-        raw_content = data["choices"][0]["message"]["content"]
+        raw_content = _normalize_message_content(data["choices"][0]["message"]["content"])
         parsed = _extract_json_object(raw_content) or {}
         final_label = str(parsed.get("final_label", onnx_pred.top1_label))
         if final_label not in DEFECT_CLASSES:
@@ -109,14 +129,19 @@ async def review_wafer_with_vlm(
             is_composite = bool(raw_comp)
 
         default_conf = max(onnx_pred.top1_prob, 0.80)
-        try:
-            confidence = float(parsed.get("confidence", default_conf))
-            if not (0.0 <= confidence <= 1.0):
-                confidence = default_conf
-        except (TypeError, ValueError):
+        raw_conf = parsed.get("confidence", default_conf)
+        if isinstance(raw_conf, bool):
             confidence = default_conf
+        else:
+            try:
+                confidence = float(raw_conf)
+                if not math.isfinite(confidence) or not (0.0 <= confidence <= 1.0):
+                    confidence = default_conf
+            except (TypeError, ValueError):
+                confidence = default_conf
 
-        usage = data.get("usage") or {}
+        raw_usage = data.get("usage")
+        usage = raw_usage if isinstance(raw_usage, dict) else {}
         return {
             "evidence_id": "VLM-01",
             "route": "vlm_reviewed",
@@ -134,8 +159,16 @@ async def review_wafer_with_vlm(
 
 
 def _text_feature_fallback(onnx_pred: VisionPrediction, reason: str) -> dict[str, Any]:
-    s = onnx_pred.feature_summary
-    rings = s.get("radial_ring_fail_rates", [0, 0, 0, 0, 0])
+    s = onnx_pred.feature_summary if isinstance(onnx_pred.feature_summary, dict) else {}
+    raw_rings = s.get("radial_ring_fail_rates")
+    rings = [0.0, 0.0, 0.0, 0.0, 0.0]
+    if isinstance(raw_rings, (list, tuple)):
+        for idx in range(min(5, len(raw_rings))):
+            try:
+                val = float(raw_rings[idx])
+                rings[idx] = val if math.isfinite(val) else 0.0
+            except (TypeError, ValueError):
+                rings[idx] = 0.0
     obs = (
         f"空间统计复核（降级:{reason}）：中心环失效{rings[0]*100:.1f}%、中环{rings[2]*100:.1f}%、"
         f"边缘环{rings[4]*100:.1f}%，边缘覆盖率{s.get('edge_coverage_ratio', 0)*100:.1f}%，"
