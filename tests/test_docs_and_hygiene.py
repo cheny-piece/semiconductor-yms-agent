@@ -107,10 +107,18 @@ def test_vlm_defaults_dockerfile_and_placeholder_graph_hygiene(monkeypatch) -> N
     assert "ENABLE_OFFLINE_FALLBACK" not in env_kv
     assert "enable_offline_fallback" not in Settings.__dataclass_fields__
 
-    # 2. Dockerfile copies config/ (agent_registry.json) and removes nonexistent docs/ copy
+    # 2. Dockerfile copies config/ & reports/, removes nonexistent docs/, seeds DuckDB on empty mount, and honors APP_HOST/APP_PORT
     dockerfile = (PROJECT_ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert "COPY docs/ ./docs/" not in dockerfile
     assert "COPY config/ ./config/" in dockerfile
+    assert "COPY reports/ ./reports/" in dockerfile
+    assert "scripts.seed_yms_db" in dockerfile
+    assert "DUCKDB_PATH" in dockerfile
+    assert "APP_HOST" in dockerfile and "APP_PORT" in dockerfile
+    assert "exec uvicorn app.main:app" in dockerfile
+    compose = (PROJECT_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "./data:/app/data" in compose
+    assert "./reports:/app/reports" in compose
 
     # 3. graph.py placeholder no-op StateGraph removed while stream_yms_analysis remains callable
     for removed_symbol in ("build_yms_state_graph", "COMPILED_YMS_GRAPH", "YmsAgentState", "StateGraph"):

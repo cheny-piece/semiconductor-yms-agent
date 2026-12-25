@@ -1704,3 +1704,91 @@ def test_perspective_b_sql_guard_percent_scan_duckdb_null_yield_csv_bom_and_onnx
     assert probs_empty == {"Center": 0.0, "Edge-Ring": 1.0, "none": 0.0}
 
 
+def test_sql_guard_lexical_cte_scoping_blocks_base_table_bypass(tmp_path) -> None:
+    import duckdb
+
+    # 1. Adversarial CTE scope-leak / shadowing attacks MUST all be blocked
+    bypass_queries = [
+        # Sibling UNION branch defining a CTE named after a forbidden base table
+        "SELECT wafer_id, wafer_map_json FROM wafers UNION ALL (WITH wafers AS (SELECT wafer_id, '' FROM v_wafer_summary) SELECT * FROM wafers)",
+        "(WITH wafers AS (SELECT wafer_id FROM v_wafer_summary) SELECT * FROM wafers) UNION ALL SELECT wafer_id FROM wafers",
+        # Forward reference from an earlier sibling CTE to a later sibling CTE named after base table
+        "WITH a AS (SELECT wafer_id FROM wafers), wafers AS (SELECT wafer_id FROM v_wafer_summary) SELECT * FROM a",
+        # Self-referencing non-recursive CTE attempting to read base table `wafers`
+        "WITH wafers AS (SELECT wafer_id FROM wafers) SELECT * FROM wafers",
+        # Subquery CTE inside WHERE IN leaking out to outer FROM wafers
+        "SELECT wafer_id FROM wafers WHERE wafer_id IN (WITH wafers AS (SELECT wafer_id FROM v_wafer_summary) SELECT wafer_id FROM wafers)",
+        # Subquery CTE inside FROM leaking out to outer JOIN wafers
+        "SELECT s.wafer_id FROM (WITH wafers AS (SELECT wafer_id FROM v_wafer_summary) SELECT wafer_id FROM wafers) s JOIN wafers w ON s.wafer_id = w.wafer_id",
+        # Schema-qualified base table even when CTE shares the unqualified name
+        "WITH wafers AS (SELECT wafer_id FROM v_wafer_summary) SELECT wafer_id FROM main.wafers",
+        # CTE shadowing an allowed view while never actually querying any allowed view
+        "WITH v_wafer_summary AS (SELECT 1 AS x) SELECT * FROM v_wafer_summary",
+    ]
+    for bad_sql in bypass_queries:
+        with pytest.raises(SqlGuardError):
+            validate_and_rewrite_sql(bad_sql)
+
+    # 2. Legitimate lexically-scoped CTE queries MUST pass AND execute on real DuckDB
+    ddb_path = tmp_path / "cte_scope.duckdb"
+    conn = duckdb.connect(str(ddb_path))
+    conn.execute(
+        """
+        CREATE TABLE wafers (
+            wafer_id VARCHAR PRIMARY KEY, lot_id VARCHAR, yield_pct DOUBLE,
+            secret_col VARCHAR
+        );
+        CREATE TABLE lot_routing (
+            lot_id VARCHAR, step_id VARCHAR, tool_id VARCHAR, chamber_id VARCHAR
+        );
+        CREATE VIEW v_wafer_summary AS SELECT wafer_id, lot_id, yield_pct FROM wafers;
+        CREATE VIEW v_lot_routing AS SELECT lot_id, step_id, tool_id, chamber_id FROM lot_routing;
+        INSERT INTO wafers VALUES ('W1', 'L1', 82.0, 'TOP_SECRET'), ('W2', 'L1', 96.5, 'TOP_SECRET');
+        INSERT INTO lot_routing VALUES ('L1', 'ETCH_MAIN', 'ETCH-03', 'CH-B');
+        """
+    )
+    conn.close()
+
+    ddb = YmsDuckDBStore(ddb_path)
+
+    # Chained CTEs (b references earlier sibling a + allowed view)
+    res_chain = ddb.execute_readonly_sql(
+        """
+        WITH a AS (SELECT wafer_id, lot_id, yield_pct FROM v_wafer_summary WHERE yield_pct < 90),
+             b AS (SELECT a.wafer_id, r.tool_id FROM a JOIN v_lot_routing r ON a.lot_id = r.lot_id)
+        SELECT wafer_id, tool_id FROM b LIMIT 10
+        """
+    )
+    assert res_chain["rows"] == [{"wafer_id": "W1", "tool_id": "ETCH-03"}]
+
+    # Top-level WITH shared across UNION ALL branches
+    res_union = ddb.execute_readonly_sql(
+        """
+        WITH base AS (SELECT wafer_id, yield_pct FROM v_wafer_summary)
+        SELECT wafer_id FROM base WHERE yield_pct < 90
+        UNION ALL
+        SELECT wafer_id FROM base WHERE yield_pct >= 90
+        """
+    )
+    assert sorted(r["wafer_id"] for r in res_union["rows"]) == ["W1", "W2"]
+
+    # Nested subquery with its own local CTE
+    res_sub = ddb.execute_readonly_sql(
+        """
+        SELECT sub.wafer_id FROM (
+            WITH inner_cte AS (SELECT wafer_id FROM v_wafer_summary WHERE yield_pct > 90)
+            SELECT wafer_id FROM inner_cte
+        ) sub
+        """
+    )
+    assert res_sub["rows"] == [{"wafer_id": "W2"}]
+
+    # End-to-end guard check: execute_readonly_sql blocks the UNION CTE bypass before touching DuckDB
+    with pytest.raises(SqlGuardError):
+        ddb.execute_readonly_sql(
+            "SELECT wafer_id, secret_col FROM wafers UNION ALL "
+            "(WITH wafers AS (SELECT wafer_id, '' FROM v_wafer_summary) SELECT * FROM wafers)"
+        )
+
+
+

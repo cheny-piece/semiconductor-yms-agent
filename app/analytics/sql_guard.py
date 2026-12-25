@@ -136,6 +136,65 @@ class ValidatedSql:
     enforced_limit: int
 
 
+def _validate_table_scopes(
+    node: exp.Expression,
+    visible_ctes: frozenset[str],
+    referenced: list[str],
+) -> None:
+    """Walk AST with lexical CTE visibility so out-of-scope CTEs cannot mask base tables."""
+    if isinstance(node, exp.Table):
+        if isinstance(node.this, (exp.Func, exp.Anonymous)):
+            raise SqlGuardError("Table-valued functions are forbidden.")
+        if isinstance(node.this, exp.Literal):
+            raise SqlGuardError("File-path or literal table replacement scans are forbidden.")
+        if node.db or node.catalog:
+            raise SqlGuardError("Cross-schema or cross-database table references are forbidden.")
+        name = (node.name or "").lower()
+        if not name or name in visible_ctes:
+            return
+        if name not in ALLOWED_VIEWS:
+            raise SqlGuardError(
+                f"Table/view '{name}' is not in allowlist. Allowed views: {sorted(ALLOWED_VIEWS)}."
+            )
+        if name not in referenced:
+            referenced.append(name)
+        return
+
+    child_visible = visible_ctes
+    with_clause = node.args.get("with") or node.args.get("with_")
+    if isinstance(with_clause, exp.With):
+        scoped = set(visible_ctes)
+        for cte in with_clause.expressions:
+            if isinstance(cte, exp.CTE):
+                # Non-recursive CTEs may only see ancestor CTEs and earlier siblings — never
+                # themselves or later sibling CTEs.
+                for k, v in cte.args.items():
+                    if k == "alias":
+                        continue
+                    if isinstance(v, exp.Expression):
+                        _validate_table_scopes(v, frozenset(scoped), referenced)
+                    elif isinstance(v, (list, tuple)):
+                        for item in v:
+                            if isinstance(item, exp.Expression):
+                                _validate_table_scopes(item, frozenset(scoped), referenced)
+                cte_name = (cte.alias_or_name or "").lower()
+                if cte_name:
+                    scoped.add(cte_name)
+            elif isinstance(cte, exp.Expression):
+                _validate_table_scopes(cte, frozenset(scoped), referenced)
+        child_visible = frozenset(scoped)
+
+    for key, value in node.args.items():
+        if key in ("with", "with_"):
+            continue
+        if isinstance(value, exp.Expression):
+            _validate_table_scopes(value, child_visible, referenced)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                if isinstance(item, exp.Expression):
+                    _validate_table_scopes(item, child_visible, referenced)
+
+
 def validate_and_rewrite_sql(raw_sql: str, max_limit: int = 50) -> ValidatedSql:
     """Strictly validate a DuckDB SQL string via sqlglot AST and enforce view allowlist + LIMIT."""
     if not isinstance(raw_sql, str) or not raw_sql.strip():
@@ -182,29 +241,8 @@ def validate_and_rewrite_sql(raw_sql: str, max_limit: int = 50) -> ValidatedSql:
             if _is_forbidden_function_name(fn_name) or cls_name in FORBIDDEN_FUNC_CLASSES:
                 raise SqlGuardError(f"Forbidden SQL function: {fn_name or cls_name}.")
 
-    cte_names = {
-        cte.alias_or_name.lower()
-        for cte in tree.find_all(exp.CTE)
-        if cte.alias_or_name
-    }
-
     referenced: list[str] = []
-    for tbl in tree.find_all(exp.Table):
-        if isinstance(tbl.this, (exp.Func, exp.Anonymous)):
-            raise SqlGuardError("Table-valued functions are forbidden.")
-        if isinstance(tbl.this, exp.Literal):
-            raise SqlGuardError("File-path or literal table replacement scans are forbidden.")
-        if tbl.db or tbl.catalog:
-            raise SqlGuardError("Cross-schema or cross-database table references are forbidden.")
-        name = (tbl.name or "").lower()
-        if not name or name in cte_names:
-            continue
-        if name not in ALLOWED_VIEWS:
-            raise SqlGuardError(
-                f"Table/view '{name}' is not in allowlist. Allowed views: {sorted(ALLOWED_VIEWS)}."
-            )
-        if name not in referenced:
-            referenced.append(name)
+    _validate_table_scopes(tree, frozenset(), referenced)
 
     if not referenced:
         raise SqlGuardError(f"Query must reference at least one allowed view: {sorted(ALLOWED_VIEWS)}.")

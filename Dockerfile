@@ -22,6 +22,7 @@ COPY app/ ./app/
 COPY config/ ./config/
 COPY scripts/ ./scripts/
 COPY models/ ./models/
+COPY reports/ ./reports/
 COPY pytest.ini ./
 COPY --from=frontend-builder /build/frontend/dist ./frontend/dist
 
@@ -32,6 +33,6 @@ RUN if [ ! -f models/wafer_classifier.onnx ]; then python -m scripts.train_wafer
 EXPOSE 8002
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=3)"
+  CMD python -c "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"APP_PORT\", \"8002\")}/health', timeout=3)"
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8002"]
+CMD ["sh", "-c", "if [ ! -f \"${DUCKDB_PATH:-data/yms_analytics.duckdb}\" ]; then python -m scripts.seed_yms_db; fi && exec uvicorn app.main:app --host \"${APP_HOST:-0.0.0.0}\" --port \"${APP_PORT:-8002}\""]
