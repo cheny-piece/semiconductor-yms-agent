@@ -214,6 +214,9 @@ export default function App() {
   const [health, setHealth] = useState(null);
   const [hubSummary, setHubSummary] = useState(null);
   const [hubLoading, setHubLoading] = useState(false);
+  const [hubError, setHubError] = useState("");
+  const [catalogError, setCatalogError] = useState("");
+  const [catalogReloadTick, setCatalogReloadTick] = useState(0);
   const [lots, setLots] = useState([]);
   const [selectedLot, setSelectedLot] = useState("");
   const [wafers, setWafers] = useState([]);
@@ -246,6 +249,8 @@ export default function App() {
 
   const fileInputRef = useRef(null);
   const pendingWaferRef = useRef(null);
+  const rejectTriggerRef = useRef(null);
+  const rejectSelectRef = useRef(null);
   const abortRef = useRef(null);
   const replayAbortRef = useRef(null);
   const followupAbortRef = useRef(null);
@@ -289,6 +294,41 @@ export default function App() {
     return () => mq.removeListener(onChange);
   }, []);
 
+  useEffect(() => {
+    if (!showRejectBox) return undefined;
+    const focusTimer = window.setTimeout(() => {
+      rejectSelectRef.current?.focus({ preventScroll: true });
+    }, 0);
+    const onKeyDown = (e) => {
+      if (e.key !== "Escape" || e.isComposing) return;
+      e.preventDefault();
+      setShowRejectBox(false);
+      window.setTimeout(() => {
+        const btn = rejectTriggerRef.current;
+        if (btn && btn.isConnected && btn.getClientRects().length > 0) {
+          btn.focus({ preventScroll: true });
+        }
+      }, 0);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [showRejectBox]);
+
+  const closeWorkbenchRejectBox = (restoreFocus = false) => {
+    setShowRejectBox(false);
+    if (restoreFocus) {
+      window.setTimeout(() => {
+        const btn = rejectTriggerRef.current;
+        if (btn && btn.isConnected && btn.getClientRects().length > 0) {
+          btn.focus({ preventScroll: true });
+        }
+      }, 0);
+    }
+  };
+
   const refreshHub = () => {
     if (hubAbortRef.current) {
       hubAbortRef.current.abort();
@@ -296,15 +336,23 @@ export default function App() {
     const controller = new AbortController();
     hubAbortRef.current = controller;
     setHubLoading(true);
+    setHubError("");
     fetch("/api/hub/agents", { signal: controller.signal })
-      .then((r) => {
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      .then(async (r) => {
+        if (!r.ok) throw new Error(await readHttpError(r));
         return r.json();
       })
       .then((d) => {
-        if (hubAbortRef.current === controller) setHubSummary(d);
+        if (hubAbortRef.current === controller) {
+          setHubSummary(d);
+          setHubError("");
+        }
       })
-      .catch(() => {})
+      .catch((e) => {
+        if (e.name !== "AbortError" && hubAbortRef.current === controller) {
+          setHubError(`Agent 注册中心状态加载失败：${e.message}`);
+        }
+      })
       .finally(() => {
         if (hubAbortRef.current === controller) {
           hubAbortRef.current = null;
@@ -331,7 +379,8 @@ export default function App() {
   };
 
   useEffect(() => {
-    fetch("/health")
+    const controller = new AbortController();
+    fetch("/health", { signal: controller.signal })
       .then((r) => {
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         return r.json();
@@ -339,30 +388,39 @@ export default function App() {
       .then(setHealth)
       .catch(() => {});
     refreshHub();
-    fetch("/api/yms/lots")
-      .then((r) => {
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    fetch("/api/yms/lots", { signal: controller.signal })
+      .then(async (r) => {
+        if (!r.ok) throw new Error(await readHttpError(r));
         return r.json();
       })
       .then((d) => {
+        if (controller.signal.aborted) return;
         const list = d.lots || [];
+        setCatalogError("");
         setLots(list);
-        if (list.length) setSelectedLot(list[0].lot_id);
+        if (list.length) setSelectedLot((prev) => prev || list[0].lot_id);
       })
-      .catch(() => {});
+      .catch((e) => {
+        if (e.name !== "AbortError") {
+          setCatalogError(`批次列表加载失败：${e.message}`);
+        }
+      });
     refreshCases();
-  }, []);
+    return () => controller.abort();
+  }, [catalogReloadTick]);
 
   useEffect(() => {
     if (!selectedLot) return;
     const controller = new AbortController();
     fetch(`/api/yms/lots/${encodeURIComponent(selectedLot)}/wafers`, { signal: controller.signal })
-      .then((r) => {
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      .then(async (r) => {
+        if (!r.ok) throw new Error(await readHttpError(r));
         return r.json();
       })
       .then((d) => {
+        if (controller.signal.aborted) return;
         const list = d.wafers || [];
+        setCatalogError("");
         setWafers(list);
         if (pendingWaferRef.current && list.some((w) => w.wafer_id === pendingWaferRef.current)) {
           setSelectedWaferId(pendingWaferRef.current);
@@ -372,22 +430,35 @@ export default function App() {
           setSelectedWaferId(firstAbn.wafer_id);
         }
       })
-      .catch(() => {});
+      .catch((e) => {
+        if (e.name !== "AbortError") {
+          setCatalogError(`批次 ${selectedLot} 晶圆列表加载失败：${e.message}`);
+        }
+      });
     return () => controller.abort();
-  }, [selectedLot]);
+  }, [selectedLot, catalogReloadTick]);
 
   useEffect(() => {
     if (!selectedWaferId) return;
     const controller = new AbortController();
     fetch(`/api/yms/wafers/${encodeURIComponent(selectedWaferId)}`, { signal: controller.signal })
-      .then((r) => {
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      .then(async (r) => {
+        if (!r.ok) throw new Error(await readHttpError(r));
         return r.json();
       })
-      .then((d) => setWaferDetail(d))
-      .catch(() => {});
+      .then((d) => {
+        if (!controller.signal.aborted) {
+          setCatalogError("");
+          setWaferDetail(d);
+        }
+      })
+      .catch((e) => {
+        if (e.name !== "AbortError") {
+          setCatalogError(`晶圆 ${selectedWaferId} 详情加载失败：${e.message}`);
+        }
+      });
     return () => controller.abort();
-  }, [selectedWaferId, waferReloadTick]);
+  }, [selectedWaferId, waferReloadTick, catalogReloadTick]);
 
   const resetAnalysis = () => {
     if (followupAbortRef.current) {
@@ -887,6 +958,7 @@ export default function App() {
           <AgentRegistryView
             hub={hubSummary}
             loading={hubLoading}
+            error={hubError}
             onRefresh={refreshHub}
             onSelectAgent={(v) => setActiveView(v)}
             active={activeView === "registry"}
@@ -1076,6 +1148,22 @@ export default function App() {
           </div>
 
           <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5 p-3 sm:p-5 max-w-[1600px] w-full mx-auto">
+            {catalogError && (
+              <div
+                role="alert"
+                aria-live="assertive"
+                className="lg:col-span-12 bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-500/40 rounded-xl p-3 text-xs text-amber-800 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2"
+              >
+                <span>{catalogError}</span>
+                <button
+                  type="button"
+                  onClick={() => setCatalogReloadTick((t) => t + 1)}
+                  className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 text-[11px] font-medium hover:bg-amber-100 dark:hover:bg-amber-900/40"
+                >
+                  重新加载
+                </button>
+              </div>
+            )}
             <section className="lg:col-span-5 flex flex-col gap-4">
               <WaferMapCanvas
                 waferMap={waferDetail?.wafer_map}
@@ -1276,11 +1364,11 @@ export default function App() {
               {report ? (
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col gap-4 shadow-sm">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
                       <span className={`text-xs px-2.5 py-0.5 rounded-full border font-semibold ${SEVERITY_BADGE[report.severity] || SEVERITY_BADGE.medium}`}>
                         {SEVERITY_ZH[report.severity] || report.severity?.toUpperCase()}
                       </span>
-                      <span className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                      <span className="text-sm font-bold text-slate-900 dark:text-slate-100 break-words">
                         {report.defect_pattern}
                         {report.is_composite ? "（复合缺陷）" : ""}
                       </span>
@@ -1317,7 +1405,7 @@ export default function App() {
                               <span className="text-xs font-bold text-amber-700 dark:text-amber-300">
                                 #{i + 1} {h.step_id} / {h.tool_id} / {h.chamber_id}
                               </span>
-                              <div className="flex items-center gap-1.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
                                 {(h.evidence_ids || []).map((eid) => (
                                   <span
                                     key={eid}
@@ -1446,8 +1534,10 @@ export default function App() {
                           {reviewBusy ? "提交中..." : "确认归因并沉淀案例"}
                         </button>
                         <button
+                          ref={rejectTriggerRef}
                           type="button"
                           aria-expanded={showRejectBox}
+                          aria-controls="yms-workbench-reject-panel"
                           onClick={() => setShowRejectBox((v) => !v)}
                           disabled={reviewBusy || reviewStatus === "rejected"}
                           className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-800 hover:bg-red-50 dark:hover:bg-red-900/60 disabled:opacity-50 disabled:cursor-not-allowed border border-slate-300 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1"
@@ -1457,14 +1547,20 @@ export default function App() {
                         </button>
                       </div>
                       {showRejectBox && (
-                        <div className="w-full mt-2 flex items-center gap-2">
+                        <div
+                          id="yms-workbench-reject-panel"
+                          role="region"
+                          aria-label="提交驳回标注确认"
+                          className="w-full mt-2 pt-2 border-t border-red-200 dark:border-red-900/50 flex flex-wrap items-center gap-2"
+                        >
                           <select
+                            ref={rejectSelectRef}
                             id="yms-reject-reason"
                             name="yms-reject-reason"
                             aria-label="选择驳回原因"
                             value={rejectReason}
                             onChange={(e) => setRejectReason(e.target.value)}
-                            className="bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+                            className="w-full sm:w-auto max-w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
                           >
                             <option value="视觉误判">视觉误判</option>
                             <option value="共性归因偏差">共性归因偏差</option>
@@ -1478,6 +1574,13 @@ export default function App() {
                             className="px-3 py-1 rounded bg-red-600 hover:bg-red-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold"
                           >
                             提交驳回标注
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => closeWorkbenchRejectBox(true)}
+                            className="px-2 py-1 rounded text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800"
+                          >
+                            取消
                           </button>
                         </div>
                       )}

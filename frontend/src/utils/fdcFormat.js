@@ -56,3 +56,75 @@ export function computeZBarPercent(value, scaleMax = 6, minPct = 6) {
   const pct = Math.min(100, Math.round((absVal / scaleMax) * 100));
   return Math.max(pct, minPct);
 }
+
+export function clampPercent(value, fallback = 0) {
+  const num = toFiniteNumber(value, null);
+  if (num === null) return fallback;
+  return Math.max(0, Math.min(100, num));
+}
+
+export function resolveFdcPresetMode(settings) {
+  const z = toFiniteNumber(settings?.z_threshold, null);
+  if (z === null) return "unknown";
+  if (z >= 6.2) return "conservative";
+  if (z <= 5.8) return "balanced";
+  return "custom";
+}
+
+function readCleanString(val) {
+  if (typeof val !== "string") return "";
+  return val.trim();
+}
+
+export function formatDiagnosisItem(item, fallback = "（无详细说明）") {
+  if (typeof item === "string") {
+    const trimmed = item.trim();
+    return trimmed || fallback;
+  }
+  if (!item || typeof item !== "object" || Array.isArray(item)) {
+    return fallback;
+  }
+  const primaryKeys = [
+    "text",
+    "action",
+    "step",
+    "description",
+    "summary",
+    "detail",
+    "recommendation",
+    "message",
+    "reason",
+  ];
+  const title = readCleanString(item.title || item.name || item.variable || item.subsystem);
+  let body = "";
+  for (const key of primaryKeys) {
+    const candidate = readCleanString(item[key]);
+    if (candidate) {
+      body = candidate;
+      break;
+    }
+  }
+  if (title && body && title !== body) {
+    return `${title}：${body}`;
+  }
+  return body || title || fallback;
+}
+
+export function formatDiagnosisFallbackSummary(diag) {
+  const fallback = "已完成 FDC 诊断分析，暂无结构化摘要文本，请展开下方工具轨迹查看详情。";
+  if (typeof diag === "string") {
+    const trimmed = diag.trim();
+    if (!trimmed || (trimmed.startsWith("{") && trimmed.endsWith("}"))) {
+      return fallback;
+    }
+    return trimmed;
+  }
+  if (!diag || typeof diag !== "object" || Array.isArray(diag)) {
+    return fallback;
+  }
+  for (const key of ["summary", "root_cause_summary", "conclusion", "executive_summary", "message", "detail"]) {
+    const candidate = readCleanString(diag[key]);
+    if (candidate) return candidate;
+  }
+  return fallback;
+}

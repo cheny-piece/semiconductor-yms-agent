@@ -14,6 +14,7 @@ import {
   Zap,
 } from "lucide-react";
 import { resolveAgentAction } from "../utils/agentRegistry.js";
+import { clampPercent } from "../utils/fdcFormat.js";
 import { readHttpError } from "../utils/httpError.js";
 
 const STATUS_STYLE = {
@@ -52,7 +53,7 @@ function formatShortId(id) {
   return s.length > 8 ? s.slice(-6) : s;
 }
 
-export default function AgentRegistryView({ hub, loading, onRefresh, onSelectAgent, active }) {
+export default function AgentRegistryView({ hub, loading, error, onRefresh, onSelectAgent, active }) {
   const [bench, setBench] = useState(null);
   const [benchLoading, setBenchLoading] = useState(false);
   const [benchError, setBenchError] = useState("");
@@ -154,6 +155,13 @@ export default function AgentRegistryView({ hub, loading, onRefresh, onSelectAge
   const dailyHistory = obs?.daily_history || [];
   const maxLatencyMs = Math.max(100, ...recentTrend.map((t) => Number(t.latency_ms) || 0));
   const maxTokens = Math.max(100, ...recentTrend.map((t) => Number(t.total_tokens) || 0));
+  const llmUtilPct = clampPercent(quota?.llm_utilization_pct, 0);
+  const vlmUtilPct = clampPercent(quota?.vlm_utilization_pct, 0);
+  const llmBarCls =
+    llmUtilPct >= 95 ? "bg-red-500" : llmUtilPct >= 80 ? "bg-amber-500" : "bg-indigo-500";
+  const vlmBarCls =
+    vlmUtilPct >= 95 ? "bg-red-500" : vlmUtilPct >= 80 ? "bg-amber-500" : "bg-purple-500";
+  const agentsList = hub?.agents || [];
 
   return (
     <div className="p-4 sm:p-6 max-w-[1400px] mx-auto space-y-6">
@@ -178,8 +186,38 @@ export default function AgentRegistryView({ hub, loading, onRefresh, onSelectAge
         </button>
       </div>
 
+      {error && (
+        <div
+          role="alert"
+          aria-live="assertive"
+          className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-500/40 text-xs text-red-700 dark:text-red-200 flex flex-wrap items-center justify-between gap-2"
+        >
+          <span className="flex items-center gap-1.5">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            {error}
+          </span>
+          <button
+            type="button"
+            onClick={() => onRefresh?.()}
+            disabled={loading}
+            className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 text-[11px] font-medium hover:bg-red-100 dark:hover:bg-red-900/40 disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            重试
+          </button>
+        </div>
+      )}
+
+      {agentsList.length === 0 ? (
+        <div
+          role="status"
+          aria-live="polite"
+          className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-dashed border-slate-300 dark:border-slate-700 text-center text-xs text-slate-500 dark:text-slate-400"
+        >
+          {loading ? "正在探测已注册 Agent 实时在线状态..." : "暂未加载到已注册的 Agent 卡片，请点击右上角「刷新实时探活」重试。"}
+        </div>
+      ) : (
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {(hub?.agents || []).map((ag) => {
+        {agentsList.map((ag) => {
           const isOnline = ag.live_status === "online";
           const isPluggable = ag.live_status === "pluggable";
           const action = resolveAgentAction(ag);
@@ -198,13 +236,13 @@ export default function AgentRegistryView({ hub, loading, onRefresh, onSelectAge
             >
               <div>
                 <div className="flex items-start justify-between gap-2">
-                  <div>
+                  <div className="min-w-0">
                     <div className="text-sm font-bold text-slate-900 dark:text-slate-100">{ag.name}</div>
                     <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
                       面向角色：{ag.role} · 环节：{ag.stage}
                     </div>
                   </div>
-                  <span className={`text-[11px] px-2 py-0.5 rounded-full border font-semibold flex items-center gap-1 ${STATUS_STYLE[ag.live_status] || STATUS_STYLE.pluggable}`}>
+                  <span className={`shrink-0 whitespace-nowrap text-[11px] px-2 py-0.5 rounded-full border font-semibold flex items-center gap-1 ${STATUS_STYLE[ag.live_status] || STATUS_STYLE.pluggable}`}>
                     {isOnline ? <CheckCircle2 className="w-3 h-3" /> : <Plug className="w-3 h-3" />}
                     {statusLabel}
                   </span>
@@ -227,7 +265,7 @@ export default function AgentRegistryView({ hub, loading, onRefresh, onSelectAge
               </div>
 
               <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="font-mono text-[11px] text-slate-500 flex items-center gap-1">
+                <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1">
                   <Server className="w-3 h-3" />
                   id: {ag.id}
                 </span>
@@ -263,6 +301,7 @@ export default function AgentRegistryView({ hub, loading, onRefresh, onSelectAge
           );
         })}
       </div>
+      )}
 
       {obsError && (
         <div
@@ -317,10 +356,17 @@ export default function AgentRegistryView({ hub, loading, onRefresh, onSelectAge
                     <span>LLM 余量 {quota.llm_remaining}/{quota.llm_limit}</span>
                     <span>已用 {quota.llm_used}</span>
                   </div>
-                  <div className="mt-1 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                  <div
+                    role="progressbar"
+                    aria-label="当日 LLM 调用使用率"
+                    aria-valuenow={Math.round(llmUtilPct)}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    className="mt-1 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden"
+                  >
                     <div
-                      className="h-full rounded-full bg-indigo-500 transition-all"
-                      style={{ width: `${Math.min(100, Number(quota.llm_utilization_pct || 0))}%` }}
+                      className={`h-full rounded-full ${llmBarCls} transition-all`}
+                      style={{ width: `${llmUtilPct}%` }}
                     />
                   </div>
                 </div>
@@ -329,10 +375,17 @@ export default function AgentRegistryView({ hub, loading, onRefresh, onSelectAge
                     <span>VLM 余量 {quota.vlm_remaining}/{quota.vlm_limit}</span>
                     <span>已用 {quota.vlm_used}</span>
                   </div>
-                  <div className="mt-1 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                  <div
+                    role="progressbar"
+                    aria-label="当日 VLM 调用使用率"
+                    aria-valuenow={Math.round(vlmUtilPct)}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    className="mt-1 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden"
+                  >
                     <div
-                      className="h-full rounded-full bg-purple-500 transition-all"
-                      style={{ width: `${Math.min(100, Number(quota.vlm_utilization_pct || 0))}%` }}
+                      className={`h-full rounded-full ${vlmBarCls} transition-all`}
+                      style={{ width: `${vlmUtilPct}%` }}
                     />
                   </div>
                 </div>
@@ -403,7 +456,11 @@ export default function AgentRegistryView({ hub, loading, onRefresh, onSelectAge
                     <span className="inline-flex items-center gap-1"><span className="w-2 h-2 rounded-sm bg-amber-500" />降级</span>
                   </div>
                 </div>
-                <div className="h-24 flex items-end gap-1.5 pt-2">
+                <div
+                  role="img"
+                  aria-label={`最近 ${recentTrend.length} 次分析延迟趋势柱状图，最大耗时 ${maxLatencyMs} 毫秒`}
+                  className="h-24 flex items-end gap-1.5 pt-2"
+                >
                   {recentTrend.map((item) => {
                     const pct = Math.max(6, Math.round(((Number(item.latency_ms) || 0) / maxLatencyMs) * 100));
                     const barCls = ROUTE_BAR_COLOR[item.vision_route] || ROUTE_BAR_COLOR.unknown;
@@ -434,7 +491,11 @@ export default function AgentRegistryView({ hub, loading, onRefresh, onSelectAge
                       单次均值 {perf?.avg_tokens != null ? `${perf.avg_tokens} tok` : "--"}
                     </span>
                   </div>
-                  <div className="h-20 flex items-end gap-1.5 pt-1">
+                  <div
+                    role="img"
+                    aria-label={`最近 ${recentTrend.length} 次 Token 消耗趋势柱状图，最高 ${maxTokens} tokens`}
+                    className="h-20 flex items-end gap-1.5 pt-1"
+                  >
                     {recentTrend.map((item) => {
                       const tok = Number(item.total_tokens) || 0;
                       const pct = tok === 0 ? 4 : Math.max(8, Math.round((tok / maxTokens) * 100));

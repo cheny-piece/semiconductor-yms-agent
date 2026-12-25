@@ -849,7 +849,7 @@ export default function YmsCaseKnowledgeView({
                               }
                             }}
                             disabled={actionBusy}
-                            className="px-2 py-0.5 rounded border border-red-300 dark:border-red-500/40 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 text-[11px] font-medium flex items-center gap-1 hover:bg-red-100 dark:hover:bg-red-900/40"
+                            className="px-2 py-0.5 rounded border border-red-300 dark:border-red-500/40 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 text-[11px] font-medium flex items-center gap-1 hover:bg-red-100 dark:hover:bg-red-900/40 disabled:opacity-50 disabled:cursor-not-allowed"
                           >
                             <Ban className="w-3 h-3" />
                             作废下线
@@ -868,7 +868,7 @@ export default function YmsCaseKnowledgeView({
                       </div>
                     </div>
 
-                    <p className={`mt-1.5 leading-relaxed ${isRevoked ? "line-through text-slate-500" : "text-slate-700 dark:text-slate-300"} ${isExpanded ? "" : "line-clamp-3"}`}>
+                    <p className={`mt-1.5 leading-relaxed ${isRevoked ? "line-through text-slate-500 dark:text-slate-400" : "text-slate-700 dark:text-slate-300"} ${isExpanded ? "" : "line-clamp-3"}`}>
                       {c.summary}
                     </p>
 
@@ -937,14 +937,14 @@ export default function YmsCaseKnowledgeView({
                           type="button"
                           onClick={() => handleRevoke(c.case_id)}
                           disabled={actionBusy}
-                          className="px-3 py-1 rounded bg-red-600 hover:bg-red-500 text-white text-xs font-semibold disabled:opacity-50"
+                          className="px-3 py-1 rounded bg-red-600 hover:bg-red-500 text-white text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                           确认作废
                         </button>
                         <button
                           type="button"
                           onClick={() => closeRevokePopover(c.case_id, true)}
-                          className="px-2 py-1 rounded text-xs text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800"
+                          className="px-2 py-1 rounded text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800"
                         >
                           取消
                         </button>
@@ -1093,7 +1093,7 @@ export default function YmsCaseKnowledgeView({
             <div className="space-y-2">
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-center">
                 <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                  <div className="text-[10px] text-slate-500">累计归因</div>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400">累计归因</div>
                   <div className="text-sm font-bold text-slate-800 dark:text-slate-100 font-mono">
                     {auditSummary.total_analyses}
                   </div>
@@ -1406,8 +1406,8 @@ export default function YmsCaseKnowledgeView({
                         )}
                         <div className="truncate">
                           <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">{a.wafer_id}</span>
-                          <span className="ml-1.5 text-slate-500">{a.final_pattern}</span>
-                          <span className="ml-2 font-mono text-[10px] text-slate-400">
+                          <span className="ml-1.5 text-slate-500 dark:text-slate-400">{a.final_pattern}</span>
+                          <span className="ml-2 font-mono text-[10px] text-slate-400 dark:text-slate-500">
                             {formatLocalTime(a.created_at)}
                           </span>
                         </div>
@@ -1491,8 +1491,8 @@ export default function YmsCaseKnowledgeView({
                             <button
                               type="button"
                               onClick={() => handleInlineReview(a.analysis_id, "confirmed")}
-                              disabled={isBusy}
-                              className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold flex items-center gap-1"
+                              disabled={Boolean(auditBusyId)}
+                              className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold flex items-center gap-1"
                             >
                               <CheckCircle2 className="w-3 h-3" />
                               {isBusy ? "处理中..." : "确认并沉淀案例"}
@@ -1515,8 +1515,8 @@ export default function YmsCaseKnowledgeView({
                                   setRejectReason(REJECT_REASONS[0]);
                                 }
                               }}
-                              disabled={isBusy}
-                              className="px-2 py-1 rounded-md bg-white dark:bg-slate-800 hover:bg-red-50 dark:hover:bg-red-900/40 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 flex items-center gap-1"
+                              disabled={Boolean(auditBusyId)}
+                              className="px-2 py-1 rounded-md bg-white dark:bg-slate-800 hover:bg-red-50 dark:hover:bg-red-900/40 disabled:opacity-50 disabled:cursor-not-allowed border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 flex items-center gap-1"
                             >
                               <XCircle className="w-3 h-3" />
                               驳回
@@ -1575,15 +1575,15 @@ export default function YmsCaseKnowledgeView({
                             <button
                               type="button"
                               onClick={() => handleInlineReview(a.analysis_id, "rejected")}
-                              disabled={isBusy}
-                              className="px-2.5 py-1 rounded bg-red-600 hover:bg-red-500 text-white font-semibold disabled:opacity-50"
+                              disabled={Boolean(auditBusyId)}
+                              className="px-2.5 py-1 rounded bg-red-600 hover:bg-red-500 text-white font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                               提交驳回
                             </button>
                             <button
                               type="button"
                               onClick={() => closeRejectPopover(a.analysis_id, true)}
-                              className="px-2 py-1 rounded text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800"
+                              className="px-2 py-1 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800"
                             >
                               取消
                             </button>

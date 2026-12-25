@@ -1852,6 +1852,153 @@ def test_p2_14_cases_revoked_pagination_fdc_subsystems_and_zscore_sanitization(t
         assert unsafe_expr not in fdc_view
 
 
+def test_round57_perspective_e_ui_ux_dark_mode_a11y_and_safe_diagnosis_rendering(
+    tmp_path, monkeypatch
+) -> None:
+    # 1. Happy path: Node verification of fdcFormat helpers (safe diagnosis text, percent clamp, preset mode)
+    assert _run_fdc_format_helper("formatDiagnosisItem", ["压力闭环异常"]) == "压力闭环异常"
+    assert _run_fdc_format_helper("formatDiagnosisItem", [{"text": "节流阀响应滞后"}]) == "节流阀响应滞后"
+    assert (
+        _run_fdc_format_helper(
+            "formatDiagnosisItem",
+            [{"title": "RF Match", "description": "电容调谐位置偏移"}],
+        )
+        == "RF Match：电容调谐位置偏移"
+    )
+    assert (
+        _run_fdc_format_helper("formatDiagnosisItem", [{"action": "更换节流阀密封圈"}])
+        == "更换节流阀密封圈"
+    )
+    assert (
+        _run_fdc_format_helper(
+            "formatDiagnosisFallbackSummary",
+            [{"root_cause_summary": "主腔室节流阀卡滞导致压力超调"}],
+        )
+        == "主腔室节流阀卡滞导致压力超调"
+    )
+    assert _run_fdc_format_helper("resolveFdcPresetMode", [{"z_threshold": 6.5}]) == "conservative"
+    assert _run_fdc_format_helper("resolveFdcPresetMode", [{"z_threshold": 5.5}]) == "balanced"
+    assert _run_fdc_format_helper("resolveFdcPresetMode", [{"z_threshold": 6.0}]) == "custom"
+
+    # 2. Boundary & empty states
+    assert _run_fdc_format_helper("clampPercent", [-15]) == 0
+    assert _run_fdc_format_helper("clampPercent", [0]) == 0
+    assert _run_fdc_format_helper("clampPercent", [42.5]) == 42.5
+    assert _run_fdc_format_helper("clampPercent", [145]) == 100
+    for bad_pct in (None, "", "NaN", "Infinity", True, False, {}):
+        assert _run_fdc_format_helper("clampPercent", [bad_pct]) == 0
+    for empty_item in ("", "   ", None, [], {}):
+        rendered = _run_fdc_format_helper("formatDiagnosisItem", [empty_item])
+        assert rendered == "（无详细说明）"
+        assert "{" not in rendered and "}" not in rendered
+
+    # 3. Negative / malformed inputs: MUST NOT leak raw JSON braces into diagnosis cards
+    opaque_item = _run_fdc_format_helper("formatDiagnosisItem", [{"raw_code": 500, "nested": {"x": 1}}])
+    assert "{" not in opaque_item and "}" not in opaque_item
+    for bad_diag in ({"unexpected_payload": 123}, '{"raw": true}', None, []):
+        fallback_txt = _run_fdc_format_helper("formatDiagnosisFallbackSummary", [bad_diag])
+        assert "已完成 FDC 诊断分析" in fallback_txt
+        assert "{" not in fallback_txt and "}" not in fallback_txt
+    for bad_settings in (None, {}, {"z_threshold": "NaN"}, {"z_threshold": True}):
+        assert _run_fdc_format_helper("resolveFdcPresetMode", [bad_settings]) == "unknown"
+
+    # 4. Frontend UI/UX, dark-mode contrast, responsive wrapping & A11y contracts across all 4 core views
+    app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
+    fdc_view = (FRONTEND_SRC / "components" / "FdcWorkbenchView.jsx").read_text(encoding="utf-8")
+    registry_view = (FRONTEND_SRC / "components" / "AgentRegistryView.jsx").read_text(encoding="utf-8")
+    kb_view = (FRONTEND_SRC / "components" / "YmsCaseKnowledgeView.jsx").read_text(encoding="utf-8")
+
+    # FdcWorkbenchView: zero raw JSON.stringify in diagnosis cards, active preset/sensor buttons, empty states
+    for forbidden in (
+        "JSON.stringify(obs)",
+        "JSON.stringify(diag, null, 2)",
+        "JSON.stringify(a)",
+    ):
+        assert forbidden not in fdc_view
+    for token in (
+        "formatDiagnosisItem",
+        "formatDiagnosisFallbackSummary",
+        "clampPercent",
+        "resolveFdcPresetMode",
+        'aria-pressed={activePresetMode === "conservative"}',
+        'aria-pressed={activePresetMode === "balanced"}',
+        "aria-pressed={isSelected}",
+        "当前晶圆无显著上游异常子系统",
+        "暂无可渲染的 SVID 传感器波形",
+        'role="img"',
+    ):
+        assert token in fdc_view
+
+    # App.jsx: responsive flex-wrap, reject box A11y parity, and surfaced catalog/hub fetch errors
+    for token in (
+        "rejectTriggerRef",
+        "rejectSelectRef",
+        'aria-controls="yms-workbench-reject-panel"',
+        'id="yms-workbench-reject-panel"',
+        "closeWorkbenchRejectBox",
+        "catalogError",
+        "hubError",
+        "error={hubError}",
+        "flex-wrap items-center gap-2 min-w-0",
+    ):
+        assert token in app_jsx
+
+    # AgentRegistryView: hub error & empty state, non-wrapping status pill, accessible quota progressbars & charts
+    for token in (
+        "clampPercent",
+        "llmBarCls",
+        "vlmBarCls",
+        'role="progressbar"',
+        'aria-label="当日 LLM 调用使用率"',
+        'aria-label="当日 VLM 调用使用率"',
+        "shrink-0 whitespace-nowrap",
+        "暂未加载到已注册的 Agent 卡片",
+        "分析延迟趋势柱状图",
+        "Token 消耗趋势柱状图",
+    ):
+        assert token in registry_view
+
+    # YmsCaseKnowledgeView: sibling lock parity & consistent disabled cursor feedback
+    assert kb_view.count("disabled={Boolean(auditBusyId)}") >= 3
+    assert kb_view.count("disabled:cursor-not-allowed") >= 10
+
+    # 5. Write -> Read-Back closed loop: persisted analysis -> /api/hub/observability -> Node clampPercent contract
+    db_path = tmp_path / "round57_obs_loop.db"
+    sdb = YmsSqliteStore(db_path)
+    sdb.save_analysis(
+        analysis_id="YMS-R57-001",
+        wafer_id="LOT-202612-01-W01",
+        lot_id="LOT-202612-01",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=79.5,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "Round 57 写后读可观测性验证",
+            "root_cause_hypotheses": [
+                {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}
+            ],
+            "eight_d_draft": {"d5_corrective_actions": ["核查聚焦环"]},
+        },
+        trace=[],
+        usage={"llm_calls": 1, "vlm_calls": 0, "total_tokens": 180, "total_latency_ms": 210},
+    )
+    sdb.check_and_increment_usage("llm", max_limit=50)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    client = TestClient(app)
+
+    obs_resp = client.get("/api/hub/observability")
+    assert obs_resp.status_code == 200
+    obs = obs_resp.json()
+    llm_pct = _run_fdc_format_helper("clampPercent", [obs["daily_quota"]["llm_utilization_pct"]])
+    vlm_pct = _run_fdc_format_helper("clampPercent", [obs["daily_quota"]["vlm_utilization_pct"]])
+    assert 0 <= llm_pct <= 100
+    assert 0 <= vlm_pct <= 100
+    assert obs["routing_and_hitl"]["total_analyses"] == 1
+
+
+
 
 
 
