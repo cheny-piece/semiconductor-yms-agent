@@ -25,6 +25,7 @@ import {
   Zap,
 } from "lucide-react";
 import { InlineBoldText } from "../utils/formatText.jsx";
+import { encodeUtf8ToBase64 } from "../utils/base64.js";
 import { readHttpError } from "../utils/httpError.js";
 
 const SUBSYSTEM_ZH = {
@@ -180,7 +181,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
   const [followupBusy, setFollowupBusy] = useState(false);
   const [followups, setFollowups] = useState([]);
   const [reviewNote, setReviewNote] = useState("已核对波形与因果链，结论准确。");
-  const [reviewMsg, setReviewMsg] = useState("");
+  const [reviewMsg, setReviewMsg] = useState({ text: "", isError: false });
   const [reviewBusy, setReviewBusy] = useState(false);
   const [promoteBusy, setPromoteBusy] = useState(false);
 
@@ -189,10 +190,13 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
   const [kbLoading, setKbLoading] = useState(false);
   const [kbError, setKbError] = useState("");
   const [kbSearched, setKbSearched] = useState(false);
+  const [kbSettingsLoading, setKbSettingsLoading] = useState(false);
+  const [kbSettingsError, setKbSettingsError] = useState("");
   const [fdcCases, setFdcCases] = useState([]);
   const [fdcRevokedCases, setFdcRevokedCases] = useState([]);
   const [fdcCaseTab, setFdcCaseTab] = useState("active");
   const [fdcCaseFilter, setFdcCaseFilter] = useState("");
+  const [showAllFdcCases, setShowAllFdcCases] = useState(false);
   const [expandedFdcCase, setExpandedFdcCase] = useState(null);
   const [fdcRevokeTarget, setFdcRevokeTarget] = useState(null);
   const [fdcRevokeReason, setFdcRevokeReason] = useState("误操作沉淀或结论已过时");
@@ -207,8 +211,18 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
   const abortRef = useRef(null);
   const channelAbortRef = useRef(null);
   const uploadDetailAbortRef = useRef(null);
+  const kbSettingsAbortRef = useRef(null);
   const fdcRevokeTriggerRefs = useRef({});
   const fdcRevokeInputRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      channelAbortRef.current?.abort();
+      uploadDetailAbortRef.current?.abort();
+      kbSettingsAbortRef.current?.abort();
+    };
+  }, []);
 
   const closeFdcRevokePopover = (chunkId, restoreFocus = false) => {
     setFdcRevokeTarget(null);
@@ -245,8 +259,8 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
     setLoading(true);
     setErr("");
     fetch("/fdc-proxy/api/alarms")
-      .then((r) => {
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      .then(async (r) => {
+        if (!r.ok) throw new Error(await readHttpError(r));
         return r.json();
       })
       .then((list) => {
@@ -259,22 +273,59 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
       .finally(() => setLoading(false));
   };
 
-  const loadKbAndSettings = () => {
-    fetch("/api/hub/fdc/cases")
-      .then((r) => (r.ok ? r.json() : { active: [], revoked: [] }))
-      .then((d) => {
+  const loadKbAndSettings = async () => {
+    if (kbSettingsAbortRef.current) {
+      kbSettingsAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    kbSettingsAbortRef.current = controller;
+    setKbSettingsLoading(true);
+    setKbSettingsError("");
+    try {
+      const fetchJson = async (url, label) => {
+        const r = await fetch(url, { signal: controller.signal });
+        if (!r.ok) {
+          throw new Error(`${label}（${await readHttpError(r)}）`);
+        }
+        return r.json();
+      };
+      const [casesRes, settingsRes, auditRes] = await Promise.allSettled([
+        fetchJson("/api/hub/fdc/cases", "案例列表"),
+        fetchJson("/fdc-proxy/api/settings", "阈值配置"),
+        fetchJson("/fdc-proxy/api/audit/summary", "审计指标"),
+      ]);
+      if (kbSettingsAbortRef.current !== controller) return;
+      const errors = [];
+      if (casesRes.status === "fulfilled") {
+        const d = casesRes.value || {};
         setFdcCases((d.active || []).slice().reverse());
         setFdcRevokedCases(d.revoked || []);
-      })
-      .catch(() => {});
-    fetch("/fdc-proxy/api/settings")
-      .then((r) => (r.ok ? r.json() : null))
-      .then(setFdcSettings)
-      .catch(() => {});
-    fetch("/fdc-proxy/api/audit/summary")
-      .then((r) => (r.ok ? r.json() : null))
-      .then(setAuditSummary)
-      .catch(() => {});
+      } else if (casesRes.reason?.name !== "AbortError") {
+        errors.push(casesRes.reason?.message || "案例列表加载失败");
+      }
+      if (settingsRes.status === "fulfilled") {
+        setFdcSettings(settingsRes.value);
+      } else if (settingsRes.reason?.name !== "AbortError") {
+        errors.push(settingsRes.reason?.message || "阈值配置加载失败");
+      }
+      if (auditRes.status === "fulfilled") {
+        setAuditSummary(auditRes.value);
+      } else if (auditRes.reason?.name !== "AbortError") {
+        errors.push(auditRes.reason?.message || "审计指标加载失败");
+      }
+      if (errors.length > 0) {
+        setKbSettingsError(`FDC 知识库/配置加载异常：${errors.join("；")}`);
+      }
+    } catch (e) {
+      if (e.name !== "AbortError" && kbSettingsAbortRef.current === controller) {
+        setKbSettingsError(`FDC 知识库/配置加载异常：${e.message}`);
+      }
+    } finally {
+      if (kbSettingsAbortRef.current === controller) {
+        kbSettingsAbortRef.current = null;
+        setKbSettingsLoading(false);
+      }
+    }
   };
 
   const handleFdcRevoke = async (chunkId) => {
@@ -295,8 +346,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
         loadKbAndSettings();
         if (kbSearched) handleKbSearch(kbQuery);
       } else {
-        const d = await r.json().catch(() => ({}));
-        setFdcCaseMsg({ text: `作废失败：${d.detail || `HTTP ${r.status}`}`, isError: true });
+        setFdcCaseMsg({ text: `作废失败：${await readHttpError(r)}`, isError: true });
       }
     } catch (e) {
       setFdcCaseMsg({ text: `作废请求异常：${e.message}`, isError: true });
@@ -320,8 +370,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
         loadKbAndSettings();
         if (kbSearched) handleKbSearch(kbQuery);
       } else {
-        const d = await r.json().catch(() => ({}));
-        setFdcCaseMsg({ text: `恢复失败：${d.detail || `HTTP ${r.status}`}`, isError: true });
+        setFdcCaseMsg({ text: `恢复失败：${await readHttpError(r)}`, isError: true });
       }
     } catch (e) {
       setFdcCaseMsg({ text: `恢复请求异常：${e.message}`, isError: true });
@@ -363,7 +412,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
     setAnalysisResult(null);
     setToolTrace([]);
     setFollowups([]);
-    setReviewMsg("");
+    setReviewMsg({ text: "", isError: false });
     fetch(`/fdc-proxy/api/wafers/${encodeURIComponent(selectedWafer)}`, { signal: controller.signal })
       .then(async (r) => {
         if (!r.ok) {
@@ -447,7 +496,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
     setToolTrace([]);
     setAnalysisResult(null);
     setFollowups([]);
-    setReviewMsg("");
+    setReviewMsg({ text: "", isError: false });
     setStageMsg("正在连接 FDC SSE 推理流...");
 
     try {
@@ -527,7 +576,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
     const reader = new FileReader();
     reader.onload = async () => {
       const text = String(reader.result || "");
-      const b64 = btoa(unescape(encodeURIComponent(text)));
+      const b64 = encodeUtf8ToBase64(text);
 
       // 1. Instant local CSV preview (<5ms) so waveforms render IMMEDIATELY before LLM finishes
       try {
@@ -587,7 +636,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
       setToolTrace([]);
       setAnalysisResult(null);
       setFollowups([]);
-      setReviewMsg("");
+      setReviewMsg({ text: "", isError: false });
       setStageMsg(`已实时渲染 ${file.name} 曲线，正在流式执行 FDC 检测与排障...`);
       setErr("");
       try {
@@ -683,16 +732,15 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
     if (followupBusy || !aid || !q) return;
     setFollowupBusy(true);
     try {
-      const resp = await fetch(`/fdc-proxy/api/analyses/${aid}/followup`, {
+      const resp = await fetch(`/fdc-proxy/api/analyses/${encodeURIComponent(aid)}/followup`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ question: q }),
       });
-      const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        const msg = typeof data?.detail === "string" ? data.detail : data?.detail?.message || data?.error || `HTTP ${resp.status}`;
-        throw new Error(msg);
+        throw new Error(await readHttpError(resp));
       }
+      const data = await resp.json().catch(() => ({}));
       const answer = data.answer || data.reply;
       if (!answer) {
         throw new Error("FDC 服务未返回有效追问内容");
@@ -710,15 +758,23 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
     const aid = analysisResult?.id || analysisResult?.analysis_id;
     if (reviewBusy || !aid) return;
     setReviewBusy(true);
+    setReviewMsg({ text: "", isError: false });
     try {
-      const resp = await fetch(`/fdc-proxy/api/analyses/${aid}/review`, {
+      const resp = await fetch(`/fdc-proxy/api/analyses/${encodeURIComponent(aid)}/review`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ decision, note: reviewNote || "EE 复核确认" }),
       });
-      setReviewMsg(resp.ok ? (decision === "confirmed" ? "已提交 EE 确认复核" : "已提交驳回标注") : `复核失败: HTTP ${resp.status}`);
+      if (resp.ok) {
+        setReviewMsg({
+          text: decision === "confirmed" ? "已提交 EE 确认复核" : "已提交驳回标注",
+          isError: false,
+        });
+      } else {
+        setReviewMsg({ text: `复核失败：${await readHttpError(resp)}`, isError: true });
+      }
     } catch (e) {
-      setReviewMsg(`复核请求异常：${e.message}`);
+      setReviewMsg({ text: `复核请求异常：${e.message}`, isError: true });
     } finally {
       setReviewBusy(false);
     }
@@ -726,23 +782,25 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
 
   const handlePromoteCase = async () => {
     const aid = analysisResult?.id || analysisResult?.analysis_id;
-    if (!aid) return;
+    if (promoteBusy || !aid) return;
     setPromoteBusy(true);
-    setReviewMsg("正在写入 FDC Case Memory 并热更新索引...");
+    setReviewMsg({ text: "正在写入 FDC Case Memory 并热更新索引...", isError: false });
     try {
-      const resp = await fetch(`/fdc-proxy/api/analyses/${aid}/promote-case`, {
+      const resp = await fetch(`/fdc-proxy/api/analyses/${encodeURIComponent(aid)}/promote-case`, {
         method: "POST",
       });
-      const data = await resp.json().catch(() => ({}));
       if (resp.ok) {
-        setReviewMsg(`📌 已成功沉淀至 FDC Case Memory（${data.chunk_id || data.title || "OK"}）！`);
+        const data = await resp.json().catch(() => ({}));
+        setReviewMsg({
+          text: `📌 已成功沉淀至 FDC Case Memory（${data.chunk_id || data.title || "OK"}）！`,
+          isError: false,
+        });
         loadKbAndSettings();
       } else {
-        const msg = data?.detail?.message || data?.detail || `HTTP ${resp.status}`;
-        setReviewMsg(`沉淀未通过：${msg}`);
+        setReviewMsg({ text: `沉淀未通过：${await readHttpError(resp)}`, isError: true });
       }
     } catch (e) {
-      setReviewMsg(`沉淀请求异常：${e.message}`);
+      setReviewMsg({ text: `沉淀请求异常：${e.message}`, isError: true });
     } finally {
       setPromoteBusy(false);
     }
@@ -757,8 +815,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
     try {
       const r = await fetch(`/fdc-proxy/api/knowledge/search?q=${encodeURIComponent(q)}&top_k=5`);
       if (!r.ok) {
-        const d = await r.json().catch(() => ({}));
-        throw new Error(typeof d?.detail === "string" ? d.detail : `HTTP ${r.status}`);
+        throw new Error(await readHttpError(r));
       }
       const d = await r.json();
       setKbHits(Array.isArray(d) ? d : d.results || d.hits || []);
@@ -790,9 +847,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
           isError: false,
         });
       } else {
-        const d = await r.json().catch(() => ({}));
-        const msg = d?.detail?.message || d?.detail || `HTTP ${r.status}`;
-        setSettingsMsg({ text: `阈值保存失败：${msg}`, isError: true });
+        setSettingsMsg({ text: `阈值保存失败：${await readHttpError(r)}`, isError: true });
       }
     } catch (e) {
       setSettingsMsg({ text: `阈值保存异常：${e.message}`, isError: true });
@@ -800,6 +855,18 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
       setSettingsBusy(false);
     }
   };
+
+  const filteredFdcCases = (fdcCaseTab === "active" ? fdcCases : fdcRevokedCases).filter((c) => {
+    if (!fdcCaseFilter.trim()) return true;
+    const kw = fdcCaseFilter.trim().toLowerCase();
+    return (
+      String(c.chunk_id || "").toLowerCase().includes(kw) ||
+      String(c.title || "").toLowerCase().includes(kw) ||
+      String(c.subsystem || "").toLowerCase().includes(kw) ||
+      String(c.text || c.body || "").toLowerCase().includes(kw)
+    );
+  });
+  const displayedFdcCases = showAllFdcCases ? filteredFdcCases : filteredFdcCases.slice(0, 12);
 
   const det = detail?.detection || {};
   const mv = detail?.multivariate || {};
@@ -864,6 +931,26 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
 
       {subTab === "kb_settings" && (
         <div className="p-5 max-w-[1500px] w-full mx-auto grid grid-cols-1 lg:grid-cols-12 gap-5">
+          {kbSettingsError && (
+            <div
+              role="alert"
+              aria-live="assertive"
+              className="lg:col-span-12 p-3 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-300 dark:border-red-500/40 text-xs text-red-700 dark:text-red-200 flex items-center justify-between gap-2"
+            >
+              <span className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                {kbSettingsError}
+              </span>
+              <button
+                type="button"
+                onClick={loadKbAndSettings}
+                disabled={kbSettingsLoading}
+                className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-red-300 dark:border-red-500/40 text-red-700 dark:text-red-200 text-[11px] font-medium hover:bg-red-100 dark:hover:bg-red-900/40 shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                重试
+              </button>
+            </div>
+          )}
           <section className="lg:col-span-7 space-y-4">
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 shadow-sm space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -876,11 +963,12 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                     <button
                       type="button"
                       key={tag}
+                      disabled={kbLoading}
                       onClick={() => {
                         setKbQuery(tag);
                         handleKbSearch(tag);
                       }}
-                      className="px-2 py-0.5 rounded-full bg-slate-100 hover:bg-indigo-100 dark:bg-slate-800 dark:hover:bg-indigo-500/20 text-[10px] text-slate-600 dark:text-slate-300"
+                      className="px-2 py-0.5 rounded-full bg-slate-100 hover:bg-indigo-100 dark:bg-slate-800 dark:hover:bg-indigo-500/20 text-[10px] text-slate-600 dark:text-slate-300 disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       {tag}
                     </button>
@@ -946,7 +1034,10 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => setFdcCaseTab("active")}
+                    onClick={() => {
+                      setFdcCaseTab("active");
+                      setShowAllFdcCases(false);
+                    }}
                     className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold transition ${
                       fdcCaseTab === "active"
                         ? "bg-emerald-600 text-white"
@@ -957,7 +1048,10 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setFdcCaseTab("revoked")}
+                    onClick={() => {
+                      setFdcCaseTab("revoked");
+                      setShowAllFdcCases(false);
+                    }}
                     className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold transition ${
                       fdcCaseTab === "revoked"
                         ? "bg-slate-700 text-white dark:bg-slate-600"
@@ -969,10 +1063,11 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                   <button
                     type="button"
                     onClick={loadKbAndSettings}
-                    className="px-2 py-0.5 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 flex items-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    disabled={kbSettingsLoading}
+                    className="px-2 py-0.5 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 flex items-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed"
                   >
-                    <RefreshCw className="w-3 h-3" />
-                    刷新
+                    <RefreshCw className={`w-3 h-3 ${kbSettingsLoading ? "animate-spin" : ""}`} />
+                    {kbSettingsLoading ? "刷新中..." : "刷新"}
                   </button>
                 </div>
               </div>
@@ -1000,16 +1095,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                 </div>
               )}
 
-              {(fdcCaseTab === "active" ? fdcCases : fdcRevokedCases).filter((c) => {
-                if (!fdcCaseFilter.trim()) return true;
-                const kw = fdcCaseFilter.trim().toLowerCase();
-                return (
-                  String(c.chunk_id || "").toLowerCase().includes(kw) ||
-                  String(c.title || "").toLowerCase().includes(kw) ||
-                  String(c.subsystem || "").toLowerCase().includes(kw) ||
-                  String(c.text || c.body || "").toLowerCase().includes(kw)
-                );
-              }).length === 0 ? (
+              {filteredFdcCases.length === 0 ? (
                 <p className="text-xs text-slate-500 py-2">
                   {fdcCaseFilter.trim()
                     ? `没有匹配「${fdcCaseFilter.trim()}」的案例，请清空筛选词查看全部。`
@@ -1019,19 +1105,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                 </p>
               ) : (
                 <div className="space-y-2.5">
-                  {(fdcCaseTab === "active" ? fdcCases : fdcRevokedCases)
-                    .filter((c) => {
-                      if (!fdcCaseFilter.trim()) return true;
-                      const kw = fdcCaseFilter.trim().toLowerCase();
-                      return (
-                        String(c.chunk_id || "").toLowerCase().includes(kw) ||
-                        String(c.title || "").toLowerCase().includes(kw) ||
-                        String(c.subsystem || "").toLowerCase().includes(kw) ||
-                        String(c.text || c.body || "").toLowerCase().includes(kw)
-                      );
-                    })
-                    .slice(0, 12)
-                    .map((c) => {
+                  {displayedFdcCases.map((c) => {
                     const cid = c.chunk_id;
                     const bodyText = c.text || c.body || c.summary || c.content || c.snippet || "";
                     const isExpanded = expandedFdcCase === cid;
@@ -1162,6 +1236,22 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                       </div>
                     );
                   })}
+                  {filteredFdcCases.length > 12 && (
+                    <div className="pt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                      <span>
+                        {showAllFdcCases
+                          ? `已展示全部 ${filteredFdcCases.length} 条案例`
+                          : `当前展示前 12 条（共 ${filteredFdcCases.length} 条，其余 ${filteredFdcCases.length - 12} 条已折叠）`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowAllFdcCases((prev) => !prev)}
+                        className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-indigo-600 dark:text-indigo-300 font-medium"
+                      >
+                        {showAllFdcCases ? "收起至前 12 条" : `展开全部 (${filteredFdcCases.length})`}
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -1685,7 +1775,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                     </div>
                     {analysisId && (
                       <a
-                        href={`/fdc-proxy/api/analyses/${analysisId}/export?format=md`}
+                        href={`/fdc-proxy/api/analyses/${encodeURIComponent(analysisId)}/export?format=md`}
                         target="_blank"
                         rel="noreferrer"
                         className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-200 flex items-center gap-1 font-medium"
@@ -1846,9 +1936,17 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                           {promoteBusy ? "沉淀中..." : "沉淀案例"}
                         </button>
                       </div>
-                      {reviewMsg && (
-                        <div role="status" aria-live="polite" className="text-xs text-emerald-600 dark:text-emerald-400">
-                          {reviewMsg}
+                      {reviewMsg.text && (
+                        <div
+                          role={reviewMsg.isError ? "alert" : "status"}
+                          aria-live={reviewMsg.isError ? "assertive" : "polite"}
+                          className={`text-xs ${
+                            reviewMsg.isError
+                              ? "text-red-600 dark:text-red-400"
+                              : "text-emerald-600 dark:text-emerald-400"
+                          }`}
+                        >
+                          {reviewMsg.text}
                         </div>
                       )}
                     </div>

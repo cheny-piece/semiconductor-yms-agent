@@ -18,6 +18,8 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import { normalizeAnalysisRecord } from "../utils/analysisLocate.js";
+import { readHttpError } from "../utils/httpError.js";
 
 const KB_QUICK_TAGS = ["Edge-Ring", "Scratch", "Center", "Donut", "聚焦环"];
 
@@ -90,11 +92,29 @@ export default function YmsCaseKnowledgeView({
   const [replayData, setReplayData] = useState(null);
   const [replayLoading, setReplayLoading] = useState(false);
   const [replayError, setReplayError] = useState("");
+  const [pinnedAnalysis, setPinnedAnalysis] = useState(null);
 
   const revokeTriggerRefs = useRef({});
   const revokeInputRef = useRef(null);
   const rejectTriggerRefs = useRef({});
   const rejectSelectRef = useRef(null);
+  const auditAbortRef = useRef(null);
+  const kbAbortRef = useRef(null);
+  const replayAbortRef = useRef(null);
+  const locateAbortRef = useRef(null);
+  const caseCardRefs = useRef({});
+  const analysisCardRefs = useRef({});
+  const pendingScrollCaseRef = useRef(null);
+  const pendingScrollAnalysisRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      auditAbortRef.current?.abort();
+      kbAbortRef.current?.abort();
+      replayAbortRef.current?.abort();
+      locateAbortRef.current?.abort();
+    };
+  }, []);
 
   const closeRevokePopover = (caseId, restoreFocus = false) => {
     setRevokeTarget(null);
@@ -149,60 +169,101 @@ export default function YmsCaseKnowledgeView({
   }, [revokeTarget, rejectTargetId]);
 
   const loadKb = async (q = "") => {
+    if (kbAbortRef.current) {
+      kbAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    kbAbortRef.current = controller;
     setKbLoading(true);
     setKbSearched(true);
     setKbError("");
     try {
-      const r = await fetch(`/api/yms/knowledge/search?q=${encodeURIComponent(q)}&top_k=5`);
+      const r = await fetch(`/api/yms/knowledge/search?q=${encodeURIComponent(q)}&top_k=5`, {
+        signal: controller.signal,
+      });
       if (!r.ok) {
-        const d = await r.json().catch(() => ({}));
-        throw new Error(typeof d?.detail === "string" ? d.detail : `HTTP ${r.status}`);
+        throw new Error(await readHttpError(r));
       }
       const d = await r.json();
-      setKbHits(d.results || []);
+      if (kbAbortRef.current === controller) {
+        setKbHits(d.results || []);
+      }
     } catch (e) {
-      setKbError(`知识库检索失败：${e.message}`);
+      if (e.name !== "AbortError" && kbAbortRef.current === controller) {
+        setKbError(`知识库检索失败：${e.message}`);
+      }
     } finally {
-      setKbLoading(false);
+      if (kbAbortRef.current === controller) {
+        kbAbortRef.current = null;
+        setKbLoading(false);
+      }
     }
   };
 
   const loadRecentAnalyses = async (statusOverride) => {
     const st = statusOverride ?? auditFilter;
+    if (auditAbortRef.current) {
+      auditAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    auditAbortRef.current = controller;
     setAuditLoading(true);
     try {
       const params = new URLSearchParams({ limit: "20" });
       if (st && st !== "all") params.set("status", st);
-      const r = await fetch(`/api/yms/analyses?${params.toString()}`);
+      const r = await fetch(`/api/yms/analyses?${params.toString()}`, {
+        signal: controller.signal,
+      });
       if (!r.ok) {
-        const d = await r.json().catch(() => ({}));
-        throw new Error(typeof d?.detail === "string" ? d.detail : `HTTP ${r.status}`);
+        throw new Error(await readHttpError(r));
       }
       const d = await r.json();
-      setRecentAnalyses(d.analyses || []);
+      if (auditAbortRef.current !== controller) return null;
+      const list = d.analyses || [];
+      setRecentAnalyses(list);
       if (d.summary) setAuditSummary(d.summary);
+      return list;
     } catch (e) {
-      setAuditActionMsg({ text: `审计队列加载失败：${e.message}`, isError: true });
+      if (e.name !== "AbortError" && auditAbortRef.current === controller) {
+        setAuditActionMsg({ text: `审计队列加载失败：${e.message}`, isError: true });
+      }
+      return null;
     } finally {
-      setAuditLoading(false);
+      if (auditAbortRef.current === controller) {
+        auditAbortRef.current = null;
+        setAuditLoading(false);
+      }
     }
   };
 
   const loadBadCaseReplay = async () => {
+    if (replayAbortRef.current) {
+      replayAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    replayAbortRef.current = controller;
     setReplayLoading(true);
     setReplayError("");
     try {
-      const r = await fetch("/api/yms/analyses/bad-cases/replay?limit=20");
+      const r = await fetch("/api/yms/analyses/bad-cases/replay?limit=20", {
+        signal: controller.signal,
+      });
       if (!r.ok) {
-        const d = await r.json().catch(() => ({}));
-        throw new Error(typeof d?.detail === "string" ? d.detail : `HTTP ${r.status}`);
+        throw new Error(await readHttpError(r));
       }
       const d = await r.json();
-      setReplayData(d);
+      if (replayAbortRef.current === controller) {
+        setReplayData(d);
+      }
     } catch (e) {
-      setReplayError(`Bad Case 离线回放加载失败：${e.message}`);
+      if (e.name !== "AbortError" && replayAbortRef.current === controller) {
+        setReplayError(`Bad Case 离线回放加载失败：${e.message}`);
+      }
     } finally {
-      setReplayLoading(false);
+      if (replayAbortRef.current === controller) {
+        replayAbortRef.current = null;
+        setReplayLoading(false);
+      }
     }
   };
 
@@ -218,6 +279,9 @@ export default function YmsCaseKnowledgeView({
     if (active) {
       loadRecentAnalyses(auditFilter);
     }
+    return () => {
+      auditAbortRef.current?.abort();
+    };
   }, [active, auditFilter]);
 
   const allCases = casesData?.cases || [];
@@ -238,7 +302,7 @@ export default function YmsCaseKnowledgeView({
     setActionBusy(true);
     setActionMsg({ text: "", isError: false });
     try {
-      const r = await fetch(`/api/yms/cases/${caseId}/revoke`, {
+      const r = await fetch(`/api/yms/cases/${encodeURIComponent(caseId)}/revoke`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ reason: revokeReason.trim() || "误操作或结论已过时" }),
@@ -252,7 +316,7 @@ export default function YmsCaseKnowledgeView({
         await onRefreshCases();
         if (kbSearched) await loadKb(kbQuery);
       } else {
-        setActionMsg({ text: `作废失败：HTTP ${r.status}`, isError: true });
+        setActionMsg({ text: `作废失败：${await readHttpError(r)}`, isError: true });
       }
     } catch (e) {
       setActionMsg({ text: `作废请求异常：${e.message}`, isError: true });
@@ -265,7 +329,7 @@ export default function YmsCaseKnowledgeView({
     setActionBusy(true);
     setActionMsg({ text: "", isError: false });
     try {
-      const r = await fetch(`/api/yms/cases/${caseId}/restore`, { method: "POST" });
+      const r = await fetch(`/api/yms/cases/${encodeURIComponent(caseId)}/restore`, { method: "POST" });
       if (r.ok) {
         setActionMsg({
           text: `已恢复案例 ${caseId} 为生效状态，可重新参与 YMS Agent 检索召回。`,
@@ -274,7 +338,7 @@ export default function YmsCaseKnowledgeView({
         await onRefreshCases();
         if (kbSearched) await loadKb(kbQuery);
       } else {
-        setActionMsg({ text: `恢复失败：HTTP ${r.status}`, isError: true });
+        setActionMsg({ text: `恢复失败：${await readHttpError(r)}`, isError: true });
       }
     } catch (e) {
       setActionMsg({ text: `恢复请求异常：${e.message}`, isError: true });
@@ -295,8 +359,8 @@ export default function YmsCaseKnowledgeView({
           rejection_reason: decision === "rejected" ? rejectReason : null,
         }),
       });
-      const d = await r.json().catch(() => ({}));
       if (r.ok) {
+        const d = await r.json().catch(() => ({}));
         if (decision === "confirmed") {
           setAuditActionMsg({
             text: d.merged
@@ -309,6 +373,7 @@ export default function YmsCaseKnowledgeView({
             setCaseFilter("");
             setExpandedId(d.case_id);
             setHighlightCaseId(d.case_id);
+            pendingScrollCaseRef.current = d.case_id;
           }
         } else {
           setAuditActionMsg({
@@ -316,13 +381,25 @@ export default function YmsCaseKnowledgeView({
             isError: false,
           });
         }
+        if (pinnedAnalysis?.analysis_id === analysisId) {
+          setPinnedAnalysis((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  status: decision,
+                  rejection_reason: decision === "rejected" ? rejectReason : null,
+                  linked_case_id: decision === "confirmed" ? d.case_id || prev.linked_case_id : prev.linked_case_id,
+                }
+              : prev
+          );
+        }
         setRejectTargetId(null);
         await Promise.all([loadRecentAnalyses(auditFilter), onRefreshCases()]);
         if (kbSearched) await loadKb(kbQuery);
         if (replayOpen) await loadBadCaseReplay();
       } else {
         setAuditActionMsg({
-          text: `复核提交失败：${d.detail || `HTTP ${r.status}`}`,
+          text: `复核提交失败：${await readHttpError(r)}`,
           isError: true,
         });
       }
@@ -336,18 +413,99 @@ export default function YmsCaseKnowledgeView({
   const locateCase = (caseId) => {
     if (!caseId) return;
     const isRevoked = revokedCases.some((c) => c.case_id === caseId);
-    setCaseTab(isRevoked ? "revoked" : "active");
+    const targetTab = isRevoked ? "revoked" : "active";
+    const alreadyVisible = caseTab === targetTab && !caseFilter.trim();
+    setCaseTab(targetTab);
     setCaseFilter("");
     setExpandedId(caseId);
     setHighlightCaseId(caseId);
+    pendingScrollCaseRef.current = caseId;
+    if (alreadyVisible && caseCardRefs.current[caseId]) {
+      pendingScrollCaseRef.current = null;
+      caseCardRefs.current[caseId].scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+    if (!allCases.some((c) => c.case_id === caseId)) {
+      onRefreshCases?.();
+    }
   };
 
-  const locateAnalysis = (analysisId) => {
+  const locateAnalysis = async (analysisId, linkedCaseId = null) => {
     if (!analysisId) return;
-    if (auditFilter !== "all") setAuditFilter("all");
+    if (locateAbortRef.current) {
+      locateAbortRef.current.abort();
+      locateAbortRef.current = null;
+    }
+    setAuditActionMsg({ text: "", isError: false });
     setExpandedAnalysisId(analysisId);
     setHighlightAnalysisId(analysisId);
+    pendingScrollAnalysisRef.current = analysisId;
+
+    const alreadyInRecent = recentAnalyses.some((a) => a.analysis_id === analysisId);
+    if (auditFilter !== "all") {
+      setAuditFilter("all");
+    }
+    if (alreadyInRecent && auditFilter === "all") {
+      const el = analysisCardRefs.current[analysisId];
+      if (el) {
+        pendingScrollAnalysisRef.current = null;
+        el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+      return;
+    }
+
+    const controller = new AbortController();
+    locateAbortRef.current = controller;
+    try {
+      const r = await fetch(`/api/yms/analyses/${encodeURIComponent(analysisId)}`, {
+        signal: controller.signal,
+      });
+      if (!r.ok) {
+        throw new Error(await readHttpError(r));
+      }
+      const rec = await r.json();
+      if (locateAbortRef.current !== controller) return;
+      const normalized = normalizeAnalysisRecord(rec, linkedCaseId);
+      if (normalized) {
+        setPinnedAnalysis(normalized);
+        pendingScrollAnalysisRef.current = analysisId;
+      }
+    } catch (e) {
+      if (e.name !== "AbortError" && locateAbortRef.current === controller) {
+        setAuditActionMsg({ text: `定位审计记录失败：${e.message}`, isError: true });
+      }
+    } finally {
+      if (locateAbortRef.current === controller) {
+        locateAbortRef.current = null;
+      }
+    }
   };
+
+  const isPinnedExtra = Boolean(
+    pinnedAnalysis &&
+      (auditFilter === "all" || pinnedAnalysis.status === auditFilter) &&
+      !recentAnalyses.some((a) => a.analysis_id === pinnedAnalysis.analysis_id)
+  );
+  const displayedAnalyses = isPinnedExtra ? [pinnedAnalysis, ...recentAnalyses] : recentAnalyses;
+
+  useEffect(() => {
+    const targetId = pendingScrollCaseRef.current;
+    if (!targetId) return;
+    const el = caseCardRefs.current[targetId];
+    if (el) {
+      pendingScrollCaseRef.current = null;
+      el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }, [highlightCaseId, caseTab, caseFilter, visibleCases.length]);
+
+  useEffect(() => {
+    const targetId = pendingScrollAnalysisRef.current;
+    if (!targetId) return;
+    const el = analysisCardRefs.current[targetId];
+    if (el) {
+      pendingScrollAnalysisRef.current = null;
+      el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }, [highlightAnalysisId, auditFilter, recentAnalyses, pinnedAnalysis]);
 
   const filterTabs = [
     { id: "all", label: "全部", count: auditSummary?.total_analyses },
@@ -544,6 +702,10 @@ export default function YmsCaseKnowledgeView({
                 return (
                   <div
                     key={c.case_id}
+                    ref={(el) => {
+                      if (el) caseCardRefs.current[c.case_id] = el;
+                      else delete caseCardRefs.current[c.case_id];
+                    }}
                     className={`p-3 rounded-lg border text-xs transition ${
                       isHighlighted
                         ? "ring-2 ring-indigo-500/50 border-indigo-400 dark:border-indigo-500 bg-indigo-50/40 dark:bg-indigo-950/20"
@@ -640,7 +802,7 @@ export default function YmsCaseKnowledgeView({
                           {c.analysis_id && (
                             <button
                               type="button"
-                              onClick={() => locateAnalysis(c.analysis_id)}
+                              onClick={() => locateAnalysis(c.analysis_id, c.case_id)}
                               className="font-sans text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-0.5"
                             >
                               <Link2 className="w-3 h-3" />
@@ -1024,7 +1186,10 @@ export default function YmsCaseKnowledgeView({
               <button
                 type="button"
                 key={tab.id}
-                onClick={() => setAuditFilter(tab.id)}
+                onClick={() => {
+                  setPinnedAnalysis(null);
+                  setAuditFilter(tab.id);
+                }}
                 className={`px-2 py-0.5 rounded-lg text-[11px] font-medium transition ${
                   auditFilter === tab.id
                     ? "bg-indigo-600 text-white"
@@ -1051,20 +1216,25 @@ export default function YmsCaseKnowledgeView({
             </div>
           )}
 
-          {recentAnalyses.length === 0 ? (
+          {displayedAnalyses.length === 0 ? (
             <p className="text-xs text-slate-500 text-center py-4 border border-dashed border-slate-200 dark:border-slate-800 rounded-lg">
               {auditLoading ? "加载中..." : "当前筛选条件下暂无归因审计记录。"}
             </p>
           ) : (
             <div className="space-y-1.5 text-xs max-h-[460px] overflow-y-auto pr-0.5">
-              {recentAnalyses.map((a) => {
+              {displayedAnalyses.map((a) => {
                 const isExpanded = expandedAnalysisId === a.analysis_id;
                 const isHighlighted = highlightAnalysisId === a.analysis_id;
                 const stMeta = AUDIT_STATUS_META[a.status] || AUDIT_STATUS_META.pending_review;
                 const isBusy = auditBusyId === a.analysis_id;
+                const isHistoryPinned = isPinnedExtra && pinnedAnalysis?.analysis_id === a.analysis_id;
                 return (
                   <div
                     key={a.analysis_id}
+                    ref={(el) => {
+                      if (el) analysisCardRefs.current[a.analysis_id] = el;
+                      else delete analysisCardRefs.current[a.analysis_id];
+                    }}
                     className={`rounded-lg border transition ${
                       isHighlighted
                         ? "ring-2 ring-indigo-500/50 border-indigo-400 dark:border-indigo-500 bg-indigo-50/40 dark:bg-indigo-950/20"
@@ -1092,6 +1262,11 @@ export default function YmsCaseKnowledgeView({
                         </div>
                       </div>
                       <div className="flex items-center gap-1 shrink-0">
+                        {isHistoryPinned && (
+                          <span className="px-1.5 py-0.5 rounded bg-purple-100 text-purple-700 dark:bg-purple-500/20 dark:text-purple-300 text-[10px] font-medium">
+                            历史定位
+                          </span>
+                        )}
                         {a.linked_case_id && (
                           <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300 font-mono text-[10px] font-medium">
                             → {a.linked_case_id}
@@ -1197,7 +1372,7 @@ export default function YmsCaseKnowledgeView({
                             </button>
                           )}
                           <a
-                            href={`/api/yms/analyses/${a.analysis_id}/report.md`}
+                            href={`/api/yms/analyses/${encodeURIComponent(a.analysis_id)}/report.md`}
                             target="_blank"
                             rel="noreferrer"
                             className="px-2 py-1 rounded-md bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 flex items-center gap-1"

@@ -766,3 +766,202 @@ def test_http_error_helper_and_workbench_replay_channel_races() -> None:
     assert "/fdc-proxy/api/wafers/${selectedWafer}/channel" not in fdc_view
     assert "/fdc-proxy/api/wafers/${encodeURIComponent(selectedWafer)}/channel" in fdc_view
 
+
+def _run_encode_utf8_base64(raw_text) -> str:
+    node = _find_node()
+    if not node:
+        pytest.skip("Node.js runtime not found")
+    util_url = (FRONTEND_SRC / "utils" / "base64.js").resolve().as_uri()
+    script = (
+        f"import {{ encodeUtf8ToBase64 }} from '{util_url}';"
+        "const input = JSON.parse(process.argv[1]);"
+        "console.log(JSON.stringify(encodeUtf8ToBase64(input)));"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script, json.dumps(raw_text)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def _run_normalize_analysis_record(rec, linked_case_id=None) -> dict | None:
+    node = _find_node()
+    if not node:
+        pytest.skip("Node.js runtime not found")
+    util_url = (FRONTEND_SRC / "utils" / "analysisLocate.js").resolve().as_uri()
+    script = (
+        f"import {{ normalizeAnalysisRecord }} from '{util_url}';"
+        "const rec = JSON.parse(process.argv[1]);"
+        "const cid = JSON.parse(process.argv[2]);"
+        "console.log(JSON.stringify(normalizeAnalysisRecord(rec, cid)));"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script, json.dumps(rec), json.dumps(linked_case_id)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def test_fdc_review_kb_base64_and_yms_audit_locate_contracts(tmp_path, monkeypatch) -> None:
+    import base64
+
+    # 1. Happy path + boundary: encodeUtf8ToBase64 matches Python UTF-8 Base64 across ASCII, Chinese, emoji & >20KB payload
+    for sample in (
+        "",
+        "Time,Pressure,RF Pwr\n1,10.5,300\n",
+        "时间,腔室压力,说明\n1,12.3,聚焦环异常🔍\n",
+        "a,b,c\n" + ("1,2,3\n" * 4000),
+    ):
+        expected = base64.b64encode(sample.encode("utf-8")).decode("ascii")
+        assert _run_encode_utf8_base64(sample) == expected
+    assert _run_encode_utf8_base64(None) == ""
+
+    # 2. Boundary & negative: normalizeAnalysisRecord handles null/empty/partial records cleanly
+    assert _run_normalize_analysis_record(None) is None
+    assert _run_normalize_analysis_record({}) is None
+    partial_norm = _run_normalize_analysis_record(
+        {
+            "analysis_id": "YMS-EDGE-1",
+            "wafer_id": "W-EDGE-1",
+            "report": {
+                "executive_summary": "fallback suspect fields",
+                "suspect_step": "ETCH_MAIN",
+                "suspect_tool": "ETCH-02",
+                "suspect_chamber": "CH-A",
+                "eight_d_draft": {"d5_corrective_actions": "单条字符串纠正措施"},
+                "cited_evidence_ids": ["STAT-01"],
+            },
+        },
+        "CASE-EDGE-1",
+    )
+    assert partial_norm is not None
+    assert partial_norm["root_tool"] == "ETCH-02"
+    assert partial_norm["root_chamber"] == "CH-A"
+    assert partial_norm["d5_actions"] == ["单条字符串纠正措施"]
+    assert partial_norm["linked_case_id"] == "CASE-EDGE-1"
+
+    # 3. Write -> Read-Back: older analysis beyond top-20 limit is fetched by ID and normalized for cross-panel location
+    db_path = tmp_path / "locate_older.db"
+    store = YmsSqliteStore(db_path)
+    for idx in range(22):
+        aid = f"YMS-HIST-{idx:02d}"
+        store.save_analysis(
+            analysis_id=aid,
+            wafer_id=f"LOT-202612-01-W{idx + 1:02d}",
+            lot_id="LOT-202612-01",
+            vision_route="onnx_only",
+            final_pattern="Edge-Ring",
+            yield_pct=78.0 + (idx * 0.1),
+            status="pending_review",
+            report={
+                "defect_pattern": "Edge-Ring",
+                "executive_summary": f"历史归因摘要 #{idx}",
+                "root_cause_hypotheses": [
+                    {
+                        "step_id": "ETCH_MAIN",
+                        "tool_id": "ETCH-03",
+                        "chamber_id": "CH-B",
+                    }
+                ],
+                "eight_d_draft": {"d5_corrective_actions": [f"更换腔室耗材 #{idx}"]},
+                "cited_evidence_ids": ["ONNX-01", "STAT-01"],
+            },
+            trace=[],
+            usage={},
+        )
+        # Ensure deterministic strictly-increasing timestamps so YMS-HIST-00 is the oldest
+        with store._session() as conn:
+            conn.execute(
+                "UPDATE analyses SET created_at = ? WHERE analysis_id = ?",
+                (f"2026-12-01T00:{idx:02d}:00+00:00", aid),
+            )
+
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: store)
+    client = TestClient(app)
+
+    # Confirm the oldest analysis so it links to a verified case
+    rev = client.post("/api/yms/analyses/YMS-HIST-00/review", json={"decision": "confirmed"})
+    assert rev.status_code == 200
+    linked_case_id = rev.json()["case_id"]
+    assert linked_case_id
+
+    # Top-20 audit queue does NOT contain YMS-HIST-00
+    recent = client.get("/api/yms/analyses?limit=20").json()["analyses"]
+    assert len(recent) == 20
+    assert all(item["analysis_id"] != "YMS-HIST-00" for item in recent)
+
+    # Direct fetch + normalizeAnalysisRecord recovers full display contract for cross-panel locate
+    older_resp = client.get("/api/yms/analyses/YMS-HIST-00")
+    assert older_resp.status_code == 200
+    normalized = _run_normalize_analysis_record(older_resp.json(), linked_case_id)
+    assert normalized is not None
+    assert normalized["analysis_id"] == "YMS-HIST-00"
+    assert normalized["status"] == "confirmed"
+    assert normalized["linked_case_id"] == linked_case_id
+    assert normalized["executive_summary"] == "历史归因摘要 #0"
+    assert normalized["root_tool"] == "ETCH-03"
+    assert normalized["d5_actions"] == ["更换腔室耗材 #0"]
+    assert normalized["cited_evidence_ids"] == ["ONNX-01", "STAT-01"]
+
+    # Negative: nonexistent analysis/case endpoints return structured JSON detail for readHttpError
+    assert client.get("/api/yms/analyses/YMS-DOES-NOT-EXIST").status_code == 404
+    assert "detail" in client.post("/api/yms/cases/CASE-MISSING/revoke", json={"reason": "test"}).json()
+    assert "detail" in client.post("/api/yms/cases/CASE-MISSING/restore").json()
+
+    # 4. Frontend contracts: YMS-P1-15 (FdcWorkbenchView.jsx)
+    fdc_view = (FRONTEND_SRC / "components" / "FdcWorkbenchView.jsx").read_text(encoding="utf-8")
+    for token in (
+        "encodeUtf8ToBase64",
+        "reviewMsg.isError",
+        'role={reviewMsg.isError ? "alert" : "status"}',
+        "kbSettingsLoading",
+        "kbSettingsError",
+        "kbSettingsAbortRef",
+        "Promise.allSettled",
+        "disabled={kbSettingsLoading}",
+        "showAllFdcCases",
+        "filteredFdcCases.length > 12",
+        "展开全部",
+        "收起至前 12 条",
+        "/fdc-proxy/api/analyses/${encodeURIComponent(aid)}/review",
+        "/fdc-proxy/api/analyses/${encodeURIComponent(aid)}/promote-case",
+        "/fdc-proxy/api/analyses/${encodeURIComponent(aid)}/followup",
+        "/fdc-proxy/api/analyses/${encodeURIComponent(analysisId)}/export?format=md",
+    ):
+        assert token in fdc_view
+    assert "unescape(" not in fdc_view
+
+    # 5. Frontend contracts: YMS-P1-16 (YmsCaseKnowledgeView.jsx)
+    kb_view = (FRONTEND_SRC / "components" / "YmsCaseKnowledgeView.jsx").read_text(encoding="utf-8")
+    for token in (
+        "readHttpError",
+        "normalizeAnalysisRecord",
+        "auditAbortRef",
+        "kbAbortRef",
+        "replayAbortRef",
+        "locateAbortRef",
+        "caseCardRefs",
+        "analysisCardRefs",
+        "pendingScrollCaseRef",
+        "pendingScrollAnalysisRef",
+        "scrollIntoView(",
+        "pinnedAnalysis",
+        "displayedAnalyses",
+        "历史定位",
+        "/api/yms/cases/${encodeURIComponent(caseId)}/revoke",
+        "/api/yms/cases/${encodeURIComponent(caseId)}/restore",
+        "/api/yms/analyses/${encodeURIComponent(a.analysis_id)}/report.md",
+        "/api/yms/analyses/${encodeURIComponent(analysisId)}",
+    ):
+        assert token in kb_view
+    assert "/api/yms/cases/${caseId}/revoke" not in kb_view
+    assert "/api/yms/cases/${caseId}/restore" not in kb_view
+    assert "/api/yms/analyses/${a.analysis_id}/report.md" not in kb_view
+
+
