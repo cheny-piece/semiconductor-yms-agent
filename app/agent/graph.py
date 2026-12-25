@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-import re
 import time
 import uuid
 from typing import Any, AsyncGenerator
@@ -20,48 +19,12 @@ from app.config import Settings, get_settings
 from app.db.sqlite_store import YmsSqliteStore
 from app.http_pool import borrow_async_client
 from app.hub.fdc_client import list_fdc_bridge_targets, resolve_fdc_bridge_mapping
+from app.utils import extract_json_object as _extract_json_obj, safe_nonneg_int as _safe_nonneg_int
 from app.vision.onnx_infer import VisionPrediction, WaferOnnxClassifier
 from app.vision.vlm_reviewer import _text_feature_fallback, review_wafer_with_vlm
 
 
-def _safe_nonneg_int(val: Any) -> int:
-    if isinstance(val, bool) or val is None:
-        return 0
-    if isinstance(val, (int, float)):
-        return int(val) if math.isfinite(val) and val >= 0 else 0
-    if isinstance(val, str):
-        try:
-            parsed = float(val.strip())
-            return int(parsed) if math.isfinite(parsed) and parsed >= 0 else 0
-        except ValueError:
-            return 0
-    return 0
-
-
 _MAX_TOOL_CALLS_PER_STEP = 6
-
-
-def _extract_json_obj(text: str) -> dict[str, Any] | None:
-    text = text.strip()
-    # Strip markdown code fences if present
-    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE)
-    if fence:
-        text = fence.group(1).strip()
-    try:
-        obj = json.loads(text)
-        if isinstance(obj, dict):
-            return obj
-    except json.JSONDecodeError:
-        pass
-    m = re.search(r"\{[\s\S]*\}", text)
-    if m:
-        try:
-            obj = json.loads(m.group(0))
-            if isinstance(obj, dict):
-                return obj
-        except json.JSONDecodeError:
-            return None
-    return None
 
 
 SYSTEM_PROMPT = f"""你是半导体晶圆厂资深 YMS（良率管理系统）首席归因分析师。

@@ -4,6 +4,8 @@ import asyncio
 from collections import OrderedDict
 from copy import deepcopy
 import json
+import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -53,10 +55,41 @@ def load_registry_config(registry_path: Path | None = None) -> dict[str, Any]:
     return deepcopy(parsed)
 
 
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _resolve_external_base_url(agent: dict[str, Any], settings: Settings) -> str:
+    """Resolve external service base URL via env_base_url_key (with Settings compatibility) then default_base_url."""
+    agent_id = str(agent.get("id") or "").strip()
+    raw_env_key = agent.get("env_base_url_key")
+    env_key = raw_env_key.strip() if isinstance(raw_env_key, str) else ""
+
+    if env_key and _ENV_KEY_RE.fullmatch(env_key):
+        if env_key == "FDC_BASE_URL":
+            env_val = os.getenv(env_key, "").strip()
+            settings_fdc = str(getattr(settings, "fdc_base_url", "") or "").strip()
+            if settings_fdc and settings_fdc != "http://127.0.0.1:8001":
+                return settings_fdc
+            if env_val:
+                return env_val
+            if settings_fdc:
+                return settings_fdc
+        else:
+            env_val = os.getenv(env_key, "").strip()
+            if env_val:
+                return env_val
+
+    if agent_id == "fdc-agent":
+        settings_fdc = str(getattr(settings, "fdc_base_url", "") or "").strip()
+        if settings_fdc:
+            return settings_fdc
+
+    default_url = agent.get("default_base_url")
+    return default_url.strip() if isinstance(default_url, str) else ""
+
+
 async def _probe_external_agent(agent: dict[str, Any], settings: Settings) -> dict[str, Any]:
-    agent_id = str(agent.get("id") or "")
-    base_url = settings.fdc_base_url if agent_id == "fdc-agent" else str(agent.get("default_base_url", ""))
-    base_url = base_url.strip()
+    base_url = _resolve_external_base_url(agent, settings)
     if not base_url:
         return {
             **agent,

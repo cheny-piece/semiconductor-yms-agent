@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from app.config import Settings, get_settings
+from app.utils import safe_nonneg_int as _safe_nonneg_int
 
 
 def _utc_now() -> str:
@@ -33,12 +34,6 @@ def _safe_json_loads(
     if not isinstance(parsed, expected_type):
         return default_factory()
     return parsed
-
-
-def _safe_nonneg_int(val: Any) -> int:
-    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val >= 0:
-        return int(val)
-    return 0
 
 
 class ReviewStateError(ValueError):

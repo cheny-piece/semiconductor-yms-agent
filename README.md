@@ -51,7 +51,7 @@ ONNX 小模型基于 **8,942 片真实 WM-811K 训练晶圆**（`train.pkl`）�
 
 ### L3. SQL 安全护栏与实时 Text-to-SQL 评测（`python -m scripts.eval_sql_trajectory`）
 - 15 条恶意 SQL 注入/越权绕过对抗（`DROP`/`DELETE`/`ATTACH`/`PRAGMA`/`read_csv_auto`/CTE 偷查原表/`COPY TO`）：**`15/15 (100.0%)` 拦截，零泄露**
-- DeepSeek (`deepseek-chat`) 实时自然语言生成 DuckDB SQL：**`6/6 (100.0%)` 合法执行通过**，平均耗时 `644.7 ms`
+- DeepSeek (`deepseek-chat`) 实时自然语言生成 DuckDB SQL：**`6/6 (100.0%)` 合法执行通过**，**`5/6 (83.3%)` 非空结果率**（其中 `Q2` 合法执行返回 0 行），平均耗时 `644.7 ms`
 
 ### L4. 端到端归因回归与并发压测（`eval_e2e.py` & `load_test.py`）
 - 6 场景端到端回归（4 类单缺陷 + 复合缺陷 VLM 路由 + 正常 0-Token 快路径）：

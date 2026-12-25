@@ -11,6 +11,7 @@ import numpy as np
 
 from app.config import Settings, get_settings
 from app.http_pool import borrow_async_client
+from app.utils import extract_json_object as _extract_json_object
 from app.vision.features import DEFECT_CLASSES, render_wafer_png_base64
 from app.vision.onnx_infer import VisionPrediction
 
@@ -102,31 +103,6 @@ def _normalize_message_content(content: Any) -> str:
     if content is None:
         return ""
     return str(content)
-
-
-def _extract_json_object(text: str) -> dict[str, Any] | None:
-    text = text.strip()
-    candidates: list[str] = []
-    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE)
-    if fence:
-        candidates.append(fence.group(1).strip())
-    candidates.append(text)
-    for candidate in candidates:
-        try:
-            obj = json.loads(candidate)
-            if isinstance(obj, dict):
-                return obj
-        except json.JSONDecodeError:
-            pass
-        m = re.search(r"\{[\s\S]*\}", candidate)
-        if m:
-            try:
-                obj = json.loads(m.group(0))
-                if isinstance(obj, dict):
-                    return obj
-            except json.JSONDecodeError:
-                continue
-    return None
 
 
 async def review_wafer_with_vlm(

@@ -9,6 +9,7 @@ from app.agent.bad_case_replay import _safe_yield_pct, load_bad_cases_jsonl, run
 from app.analytics.duckdb_store import YmsDuckDBStore
 from app.config import get_settings
 from app.db.sqlite_store import YmsSqliteStore
+from app.utils import sanitize_json_value
 
 
 def export_bad_cases_jsonl(sqlite_store: YmsSqliteStore, out_path: Path, limit: int = 200) -> int:
@@ -18,7 +19,7 @@ def export_bad_cases_jsonl(sqlite_store: YmsSqliteStore, out_path: Path, limit: 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     lines = []
     for item in cases:
-        sanitized = dict(item)
+        sanitized = sanitize_json_value(dict(item))
         sanitized["yield_pct"] = _safe_yield_pct(sanitized.get("yield_pct"))
         lines.append(json.dumps(sanitized, ensure_ascii=False, allow_nan=False))
     content = "\n".join(lines) + ("\n" if lines else "")

@@ -32,6 +32,8 @@ def test_readme_metrics_match_model_and_eval_reports() -> None:
     assert f"{round(vision['hybrid_onnx_plus_vlm']['overall_vlm_routing_rate'] * 100, 1)}%" in readme
     assert str(commonality["p50_latency_ms"]) in readme
     assert f"{sql_eval['security_guard']['blocked_cases']}/{sql_eval['security_guard']['total_adversarial_cases']}" in readme
+    non_empty_pct = round(float(sql_eval["live_text2sql"]["non_empty_result_rate"]) * 100.0, 1)
+    assert f"{non_empty_pct}%" in readme
     assert f"{e2e['total_cases']}/{e2e['total_cases']}" in readme
     assert str(load_test["qps"]) in readme
 
@@ -329,3 +331,214 @@ def test_fdc_sparkline_sort_verifier_nonfinite_vlm_fenced_json_and_eval_ablation
     assert neutral.margin == 0.0
     assert neutral.feature_summary == {}
     assert len(set(neutral.probabilities.values())) == 1
+
+
+def test_p2_15_shared_utils_duckdb_bool_bad_cases_strict_json_registry_env_and_deps(
+    tmp_path, monkeypatch
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    import duckdb
+    import httpx
+    import numpy as np
+
+    from app.agent import graph as graph_mod
+    from app.analytics.duckdb_store import YmsDuckDBStore
+    from app.db import sqlite_store as sqlite_mod
+    from app.db.sqlite_store import YmsSqliteStore
+    from app.hub import registry as registry_mod
+    import app.main as main_mod
+    from app.utils import extract_json_object, safe_nonneg_int, sanitize_json_value
+    from app.vision import vlm_reviewer
+
+    # 1. Shared helpers are unified across sqlite_store, graph, and vlm_reviewer (no duplicate copies)
+    assert sqlite_mod._safe_nonneg_int is safe_nonneg_int
+    assert graph_mod._safe_nonneg_int is safe_nonneg_int
+    assert graph_mod._extract_json_obj is extract_json_object
+    assert vlm_reviewer._extract_json_object is extract_json_object
+
+    # Happy + boundary + negative checks for safe_nonneg_int & extract_json_object
+    assert safe_nonneg_int(0) == 0
+    assert safe_nonneg_int(42) == 42
+    assert safe_nonneg_int(3.9) == 3
+    assert safe_nonneg_int(" 128 ") == 128
+    assert safe_nonneg_int(np.int64(7)) == 7
+    for bad_int in (True, False, None, -1, -0.5, float("nan"), float("inf"), float("-inf"), "", "  ", "-9", "abc", []):
+        assert safe_nonneg_int(bad_int) == 0
+
+    assert extract_json_object('{"a": 1}') == {"a": 1}
+    assert extract_json_object('说明 {非JSON} 如下:\n{"ok": true, "n": 2}\n附注 {完}') == {"ok": True, "n": 2}
+    assert extract_json_object('```json\n{"k": "v"}\n```') == {"k": "v"}
+    for bad_txt in (None, "", "   ", 123, "[1, 2]", "no json {broken"):
+        assert extract_json_object(bad_txt) is None
+
+    # 2. DuckDB execute_readonly_sql preserves real Python bools (not coerced to 0/1) & rejects bool top_k
+    ddb_path = tmp_path / "p2_15_bool.duckdb"
+    conn = duckdb.connect(str(ddb_path))
+    conn.execute(
+        """
+        CREATE TABLE wafers (
+            wafer_id VARCHAR PRIMARY KEY, lot_id VARCHAR, slot_no INTEGER,
+            product_code VARCHAR, yield_pct DOUBLE, total_dies INTEGER,
+            fail_dies INTEGER, is_abnormal BOOLEAN, true_pattern VARCHAR,
+            is_composite BOOLEAN, created_date VARCHAR,
+            wafer_map_json VARCHAR, feature_vec_json VARCHAR
+        );
+        CREATE VIEW v_wafer_summary AS
+        SELECT wafer_id, lot_id, slot_no, product_code, yield_pct, total_dies, fail_dies,
+               is_abnormal, true_pattern, is_composite, created_date FROM wafers;
+        INSERT INTO wafers VALUES
+            ('W-ABN', 'L1', 1, 'P1', 78.5, 100, 21, TRUE, 'Edge-Ring', FALSE, '2026-12-26', '[[1,2]]', '[1.0, 0.0]'),
+            ('W-OK',  'L1', 2, 'P1', 98.5, 100, 1,  FALSE, 'none',     TRUE,  '2026-12-26', '[[1,1]]', '[0.0, 1.0]');
+        """
+    )
+    conn.close()
+
+    ddb = YmsDuckDBStore(ddb_path)
+    sql_res = ddb.execute_readonly_sql(
+        "SELECT wafer_id, slot_no, is_abnormal, is_composite FROM v_wafer_summary ORDER BY slot_no"
+    )
+    assert len(sql_res["rows"]) == 2
+    row0, row1 = sql_res["rows"]
+    assert row0["is_abnormal"] is True and type(row0["is_abnormal"]) is bool
+    assert row0["is_composite"] is False and type(row0["is_composite"]) is bool
+    assert row1["is_abnormal"] is False and type(row1["is_abnormal"]) is bool
+    assert row1["is_composite"] is True and type(row1["is_composite"]) is bool
+    assert type(row0["slot_no"]) is int and row0["slot_no"] == 1
+    assert ddb.find_similar_wafers([1.0, 0.0], top_k=True) == []  # type: ignore[arg-type]
+
+    # 3. Write -> Read-back: /api/yms/analyses/bad-cases.jsonl sanitizes NaN/Inf and enforces RFC 8259 allow_nan=False
+    db_path = tmp_path / "p2_15_bad_cases.db"
+    sdb = YmsSqliteStore(db_path)
+    sdb.save_analysis(
+        analysis_id="YMS-P215-OK",
+        wafer_id="LOT-202612-01-W01",
+        lot_id="LOT-202612-01",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=77.2,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring",
+            "severity": "high",
+            "executive_summary": "正常驳回记录",
+            "root_cause_hypotheses": [{"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B", "confidence": 0.9}],
+            "cited_evidence_ids": ["ONNX-01"],
+        },
+        trace=[],
+        usage={},
+    )
+    sdb.submit_review("YMS-P215-OK", decision="rejected", rejection_reason="视觉误判", reviewer_note="测试")
+    # Inject a corrupted SQLite row whose yield_pct / nested confidence contain NaN / Infinity
+    with sdb._connect() as sconn:
+        sconn.execute(
+            """
+            INSERT INTO analyses (
+                analysis_id, wafer_id, lot_id, vision_route, final_pattern,
+                yield_pct, status, rejection_reason, reviewer_note, report_json,
+                trace_json, usage_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'rejected', '数据异常', '', ?, '[]', '{}', '2026-12-26T00:00:00+00:00', '2026-12-26T00:00:00+00:00')
+            """,
+            (
+                "YMS-P215-NAN",
+                "W-NAN-1",
+                "LOT-NAN",
+                "onnx_only",
+                "Scratch",
+                float("nan"),
+                '{"defect_pattern":"Scratch","executive_summary":"非有限数值测试","root_cause_hypotheses":[{"step_id":"CMP","tool_id":"CMP-1","chamber_id":"P1","confidence":Infinity}]}',
+            ),
+        )
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _c=None: sdb)
+    client = TestClient(app)
+    jsonl_resp = client.get("/api/yms/analyses/bad-cases.jsonl")
+    assert jsonl_resp.status_code == 200
+    assert "NaN" not in jsonl_resp.text and "Infinity" not in jsonl_resp.text
+
+    def _reject_non_rfc(token: str):
+        raise ValueError(f"Non-RFC JSON constant emitted: {token}")
+
+    parsed_lines = [
+        json.loads(line, parse_constant=_reject_non_rfc)
+        for line in jsonl_resp.text.splitlines()
+        if line.strip()
+    ]
+    by_aid = {row["analysis_id"]: row for row in parsed_lines}
+    assert set(by_aid) == {"YMS-P215-OK", "YMS-P215-NAN"}
+    assert by_aid["YMS-P215-OK"]["yield_pct"] == 77.2
+    assert by_aid["YMS-P215-NAN"]["yield_pct"] is None
+    assert by_aid["YMS-P215-NAN"]["root_cause_hypotheses"][0]["confidence"] is None
+    assert sanitize_json_value({"b": np.bool_(True), "f": float("-inf")}) == {"b": True, "f": None}
+
+    # 4. registry.py resolves general env_base_url_key for arbitrary external_service agents
+    reg_file = tmp_path / "p2_15_registry.json"
+    reg_file.write_text(
+        json.dumps(
+            {
+                "platform_name": "Fab Hub",
+                "agents": [
+                    {
+                        "id": "ate-stdf-agent",
+                        "kind": "external_service",
+                        "env_base_url_key": "ATE_AGENT_BASE_URL",
+                        "default_base_url": "http://default-ate:8003",
+                        "endpoints": {"health": "/health"},
+                    },
+                    {
+                        "id": "ecn-agent",
+                        "kind": "external_service",
+                        "env_base_url_key": "UNSET_ECN_URL",
+                        "default_base_url": "http://default-ecn:8004",
+                        "endpoints": {"health": "/api/health"},
+                    },
+                    {
+                        "id": "bad-env-key-agent",
+                        "kind": "external_service",
+                        "env_base_url_key": "INVALID KEY!",
+                        "default_base_url": "http://fallback-safe:8005",
+                        "endpoints": {"health": "/health"},
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    probed_urls: list[str] = []
+
+    class _OkHealthResp:
+        status_code = 200
+        headers = {"content-type": "application/json"}
+
+        def json(self):
+            return {"status": "ok"}
+
+    class _FakeProbeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url: str, **kwargs):
+            probed_urls.append(url)
+            return _OkHealthResp()
+
+    monkeypatch.setenv("ATE_AGENT_BASE_URL", "http://ate-override.internal:9003/")
+    monkeypatch.delenv("UNSET_ECN_URL", raising=False)
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeProbeClient)
+    hub_cfg = SimpleNamespace(registry_path=reg_file, fdc_base_url="http://fdc.invalid:8001")
+    hub_status = asyncio.run(registry_mod.get_hub_agents_status(settings=hub_cfg))
+    assert hub_status["online_count"] == 3
+    assert "http://ate-override.internal:9003/health" in probed_urls
+    assert "http://default-ecn:8004/api/health" in probed_urls
+    assert "http://fallback-safe:8005/health" in probed_urls
+
+    # 5. Unused python-multipart dependency removed & README L3 documents non-empty result rate
+    reqs = (PROJECT_ROOT / "requirements.txt").read_text(encoding="utf-8")
+    assert "python-multipart" not in reqs.lower()
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "非空结果率" in readme
+    assert "83.3%" in readme

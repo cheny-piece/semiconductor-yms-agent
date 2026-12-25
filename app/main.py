@@ -29,6 +29,7 @@ from app.db.sqlite_store import ReviewStateError, YmsSqliteStore
 from app.http_pool import borrow_async_client, close_shared_async_clients, close_shared_sync_client
 from app.hub.fdc_client import query_fdc_equipment_async
 from app.hub.registry import get_hub_agents_status
+from app.utils import safe_nonneg_int, sanitize_json_value
 from app.vision.features import parse_wafer_csv
 from app.vision.onnx_infer import WaferOnnxClassifier
 
@@ -310,7 +311,10 @@ async def list_analyses(
 async def export_rejected_bad_cases() -> PlainTextResponse:
     sdb = YmsSqliteStore.from_settings()
     bad_cases = await asyncio.to_thread(sdb.list_rejected_bad_cases, limit=200)
-    lines = [json.dumps(item, ensure_ascii=False) for item in bad_cases]
+    lines = [
+        json.dumps(sanitize_json_value(item), ensure_ascii=False, allow_nan=False)
+        for item in bad_cases
+    ]
     content = "\n".join(lines) + ("\n" if lines else "")
     return PlainTextResponse(
         content=content,
@@ -817,14 +821,9 @@ async def yms_followup(analysis_id: str, req: FollowupRequest) -> dict[str, Any]
             data = resp.json()
         data_dict = data if isinstance(data, dict) else {}
         usage = data_dict.get("usage") if isinstance(data_dict.get("usage"), dict) else {}
-        raw_tok = usage.get("total_tokens", 0)
-        if (
-            isinstance(raw_tok, (int, float))
-            and not isinstance(raw_tok, bool)
-            and math.isfinite(raw_tok)
-            and int(raw_tok) > 0
-        ):
-            await asyncio.to_thread(sdb.add_tokens, int(raw_tok))
+        safe_tok = safe_nonneg_int(usage.get("total_tokens"))
+        if safe_tok > 0:
+            await asyncio.to_thread(sdb.add_tokens, safe_tok)
         raw_choices = data_dict.get("choices")
         choices = raw_choices if isinstance(raw_choices, list) else []
         first_choice = choices[0] if choices and isinstance(choices[0], dict) else {}

@@ -73,7 +73,9 @@ class YmsDuckDBStore:
         for r in raw_rows[:safe_max_limit]:
             row_dict: dict[str, Any] = {}
             for col, val in zip(cols, r):
-                if isinstance(val, (float, np.floating)):
+                if isinstance(val, (bool, np.bool_)):
+                    row_dict[col] = bool(val)
+                elif isinstance(val, (float, np.floating)):
                     fval = float(val)
                     row_dict[col] = round(fval, 4) if math.isfinite(fval) else None
                 elif isinstance(val, (int, np.integer)):
@@ -305,7 +307,7 @@ class YmsDuckDBStore:
         exclude_wafer_id: str | None = None,
         top_k: int = 5,
     ) -> list[dict[str, Any]]:
-        if feature_vec is None:
+        if feature_vec is None or isinstance(top_k, bool):
             return []
         try:
             safe_top_k = int(top_k)
