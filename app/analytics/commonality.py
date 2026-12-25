@@ -61,13 +61,18 @@ def _evaluate_chamber_in_universe(
     c = len(u_w & u_norm)
     d = n_norm - c
 
-    if n_abn == 0 or (a + c) == 0:
+    if n_abn == 0 or n_norm == 0 or (a + c) == 0 or (b + d) == 0:
         p_val = 1.0
         odds = 1.0
     else:
         odds_raw, p_raw = fisher_exact([[a, b], [c, d]], alternative="greater")
-        p_val = float(p_raw)
-        odds = 999.0 if odds_raw == float("inf") else float(odds_raw)
+        p_val = float(p_raw) if math.isfinite(p_raw) else 1.0
+        if math.isinf(odds_raw):
+            odds = 999.0
+        elif math.isnan(odds_raw):
+            odds = 1.0
+        else:
+            odds = float(odds_raw)
 
     on_yields = [
         wafer_info[w]["yield_pct"]

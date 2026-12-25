@@ -18,7 +18,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from app.agent.bad_case_replay import run_bad_case_replay
 from app.agent.graph import stream_yms_analysis
@@ -242,8 +242,27 @@ async def get_wafer_detail(wafer_id: str) -> dict[str, Any]:
     return rec
 
 
+_MAX_ANALYZE_STREAM_BODY_BYTES = 3 * 1024 * 1024
+
+
 @app.post("/api/yms/analyses/stream")
-async def analyze_wafer_stream(req: AnalyzeRequest) -> StreamingResponse:
+async def analyze_wafer_stream(request: Request) -> StreamingResponse:
+    raw_body = await _read_bounded_body(
+        request,
+        _MAX_ANALYZE_STREAM_BODY_BYTES,
+        label="/api/yms/analyses/stream",
+    )
+    try:
+        payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=422, detail="Invalid JSON request body.") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="Request body must be a JSON object.")
+    try:
+        req = AnalyzeRequest.model_validate(payload)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+
     cfg = get_settings()
     ddb = YmsDuckDBStore.from_settings(cfg)
     sdb = YmsSqliteStore.from_settings(cfg)
@@ -1017,15 +1036,20 @@ def _validate_fdc_proxy_target(method: str, subpath: str) -> str:
     return normalized
 
 
-async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
+async def _read_bounded_body(
+    request: Request,
+    max_bytes: int,
+    label: str = "/fdc-proxy",
+) -> bytes:
     """Incrementally read request body up to max_bytes so chunked payloads cannot exhaust 2GB ECS RAM."""
+    limit_mb = max(1, max_bytes // (1024 * 1024))
     raw_content_length = request.headers.get("content-length")
     if raw_content_length:
         try:
             if int(raw_content_length) > max_bytes:
                 raise HTTPException(
                     status_code=413,
-                    detail=f"请求体超过 /fdc-proxy 上限 ({max_bytes // (1024 * 1024)}MB)。",
+                    detail=f"请求体超过 {label} 上限 ({limit_mb}MB)。",
                 )
         except ValueError:
             pass
@@ -1037,7 +1061,7 @@ async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
         if len(buf) + len(chunk) > max_bytes:
             raise HTTPException(
                 status_code=413,
-                detail=f"请求体超过 /fdc-proxy 上限 ({max_bytes // (1024 * 1024)}MB)。",
+                detail=f"请求体超过 {label} 上限 ({limit_mb}MB)。",
             )
         buf.extend(chunk)
     return bytes(buf)

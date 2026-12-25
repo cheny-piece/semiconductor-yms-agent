@@ -2298,28 +2298,27 @@ def test_round59_perspective_b_case_restore_guards_strict_json_fdc_proxy_and_duc
     assert fdc_res["root_cause_sensors"][1]["max_z"] == 4.2
 
     # Config non-finite & out-of-range env vars safely fall back to defaults (never poison /api/yms/settings)
-    for key, val in (
-        ("VISION_VLM_CONFIDENCE_THRESHOLD", "nan"),
-        ("VISION_VLM_MARGIN_THRESHOLD", "1.5"),
-        ("APP_PORT", "70000"),
-        ("MAX_DAILY_LLM_CALLS", "-10"),
-        ("MAX_DAILY_VLM_CALLS", "0"),
-    ):
-        monkeypatch.setenv(key, val)
-    get_settings.cache_clear()
-    try:
+    with monkeypatch.context() as env_mp:
+        for key, val in (
+            ("VISION_VLM_CONFIDENCE_THRESHOLD", "nan"),
+            ("VISION_VLM_MARGIN_THRESHOLD", "1.5"),
+            ("APP_PORT", "70000"),
+            ("MAX_DAILY_LLM_CALLS", "-10"),
+            ("MAX_DAILY_VLM_CALLS", "0"),
+        ):
+            env_mp.setenv(key, val)
+        get_settings.cache_clear()
         sanitized_cfg = get_settings()
         assert sanitized_cfg.vision_vlm_confidence_threshold == 0.78
         assert sanitized_cfg.vision_vlm_margin_threshold == 0.18
         assert sanitized_cfg.app_port == 8002
         assert sanitized_cfg.max_daily_llm_calls == 500
         assert sanitized_cfg.max_daily_vlm_calls == 0
-        monkeypatch.setattr(main_mod, "get_settings", lambda: sanitized_cfg)
+        env_mp.setattr(main_mod, "get_settings", lambda: sanitized_cfg)
         settings_resp = client.get("/api/yms/settings")
         assert settings_resp.status_code == 200
         assert settings_resp.json()["vision_vlm_confidence_threshold"] == 0.78
-    finally:
-        get_settings.cache_clear()
+    get_settings.cache_clear()
 
     # 4. /fdc-proxy rejects Accept: text/event-stream hijacking on non-stream routes and sanitizes NaN in BFF JSON
     stream_branch_called = False
@@ -2429,6 +2428,259 @@ def test_round59_perspective_b_case_restore_guards_strict_json_fdc_proxy_and_duc
     first_evt = json.loads(data_lines[0], parse_constant=_reject_nan_const)
     assert first_evt["top1_prob"] is None
     assert first_evt["margin"] is None
+
+
+def test_round60_p0_07_stream_body_cap_commonality_nan_guard_and_vlm_composite_override(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """Round 60 (YMS-P0-07): streaming 413 cap on /api/yms/analyses/stream, finite commonality odds_ratio, and VLM is_composite override."""
+    from dataclasses import replace
+    import math
+    from app.analytics.commonality import _compute_lot_commonality
+    from app.config import get_settings
+
+    db_path = tmp_path / "r60_p0_07.db"
+    sdb = YmsSqliteStore(db_path)
+    cfg = replace(
+        get_settings(),
+        sqlite_path=db_path,
+        deepseek_api_key="test-deepseek-key",
+        vlm_api_key="test-vlm-key",
+        vision_vlm_enabled=True,
+        max_daily_llm_calls=10,
+        max_daily_vlm_calls=10,
+    )
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    client = TestClient(app)
+
+    # 1. Negative & boundary tests for bounded streaming body on POST /api/yms/analyses/stream
+    bad_json = client.post(
+        "/api/yms/analyses/stream",
+        content=b"{not-valid-json",
+        headers={"content-type": "application/json"},
+    )
+    assert bad_json.status_code == 422
+
+    bad_utf8 = client.post(
+        "/api/yms/analyses/stream",
+        content=b"\xff\xfe",
+        headers={"content-type": "application/json"},
+    )
+    assert bad_utf8.status_code == 422
+
+    non_obj = client.post(
+        "/api/yms/analyses/stream",
+        content=b"[1, 2, 3]",
+        headers={"content-type": "application/json"},
+    )
+    assert non_obj.status_code == 422
+
+    too_long_wid = client.post(
+        "/api/yms/analyses/stream",
+        json={"wafer_id": "W" * 129},
+    )
+    assert too_long_wid.status_code == 422
+
+    # >2MB csv_text within 3MB JSON cap still returns backward-compatible 400
+    oversized_csv = client.post(
+        "/api/yms/analyses/stream",
+        json={"csv_text": "1" * (2 * 1024 * 1024 + 64)},
+    )
+    assert oversized_csv.status_code == 400
+    assert "2MB" in oversized_csv.json()["detail"]
+
+    # Content-Length exceeding cap returns 413 immediately without buffering body
+    monkeypatch.setattr(main_mod, "_MAX_ANALYZE_STREAM_BODY_BYTES", 1024)
+    over_cl = client.post(
+        "/api/yms/analyses/stream",
+        content=b'{"csv_text":"' + (b"1" * 1500) + b'"}',
+        headers={"content-type": "application/json"},
+    )
+    assert over_cl.status_code == 413
+    assert "/api/yms/analyses/stream" in over_cl.json()["detail"]
+
+    # Chunked transfer exceeding cap returns 413 via HTTP and aborts incrementally at ASGI stream layer
+    over_chunked = client.post(
+        "/api/yms/analyses/stream",
+        content=(b"a" * 256 for _ in range(10)),
+        headers={"content-type": "application/json"},
+    )
+    assert over_chunked.status_code == 413
+    assert "/api/yms/analyses/stream" in over_chunked.json()["detail"]
+
+    chunks_read = 0
+
+    class _FakeStreamingRequest:
+        headers: dict[str, str] = {}
+
+        async def stream(self):
+            nonlocal chunks_read
+            for _ in range(20):
+                chunks_read += 1
+                yield b"a" * 256
+
+    with pytest.raises(main_mod.HTTPException) as exc_info:
+        asyncio.run(main_mod._read_bounded_body(_FakeStreamingRequest(), 1024, label="/api/yms/analyses/stream"))
+    assert exc_info.value.status_code == 413
+    assert chunks_read == 5
+    monkeypatch.setattr(main_mod, "_MAX_ANALYZE_STREAM_BODY_BYTES", 3 * 1024 * 1024)
+
+    # 2. Commonality fisher_exact finite odds_ratio on all-abnormal lot & single-chamber step + happy path
+    all_abn_wafers = [(f"W{i}", 60.0 + i, True) for i in range(6)]
+    all_abn_routing = [
+        (f"W{i}", 10, "ETCH_MAIN", "ETCH-03", "CH-A" if i < 3 else "CH-B")
+        for i in range(6)
+    ]
+    res_all_abn = _compute_lot_commonality("LOT-ALL-ABN", all_abn_wafers, all_abn_routing)
+    assert len(res_all_abn["suspects"]) == 2
+    for s in res_all_abn["suspects"]:
+        assert math.isfinite(s["odds_ratio"]) and s["odds_ratio"] == 1.0
+        assert math.isfinite(s["p_value"]) and s["p_value"] == 1.0
+    json.dumps(res_all_abn, allow_nan=False)
+
+    single_ch_wafers = [
+        ("W1", 65.0, True),
+        ("W2", 68.0, True),
+        ("W3", 98.0, False),
+        ("W4", 99.0, False),
+    ]
+    single_ch_routing = [(f"W{i}", 10, "LITHO_01", "SCAN-01", "CH-ONLY") for i in range(1, 5)]
+    res_single_ch = _compute_lot_commonality("LOT-SINGLE-CH", single_ch_wafers, single_ch_routing)
+    assert len(res_single_ch["suspects"]) == 1
+    assert res_single_ch["suspects"][0]["odds_ratio"] == 1.0
+    assert res_single_ch["suspects"][0]["p_value"] == 1.0
+    json.dumps(res_single_ch, allow_nan=False)
+
+    # Positive separation still produces finite 999.0 odds_ratio and detects root chamber
+    sep_wafers = [(f"A{i}", 65.0, True) for i in range(5)] + [(f"N{i}", 98.5, False) for i in range(5)]
+    sep_routing = (
+        [(f"A{i}", 10, "ETCH_MAIN", "ETCH-03", "CH-A") for i in range(5)]
+        + [(f"N{i}", 10, "ETCH_MAIN", "ETCH-03", "CH-B") for i in range(5)]
+    )
+    res_sep = _compute_lot_commonality("LOT-SEP", sep_wafers, sep_routing)
+    top_sep = res_sep["suspects"][0]
+    assert top_sep["chamber_id"] == "CH-A"
+    assert top_sep["odds_ratio"] == 999.0
+    assert top_sep["is_significant"] is True
+    json.dumps(res_sep, allow_nan=False)
+
+    # 3. VLM real review clears heuristic is_composite=True false positive + strict user_context JSON + Write->Read-Back
+    fake_pred = VisionPrediction(
+        top1_label="Edge-Ring",
+        top1_prob=0.68,
+        top2_label="Scratch",
+        top2_prob=0.22,
+        margin=0.46,
+        probabilities={"Edge-Ring": 0.68, "Scratch": 0.22, "none": 0.10},
+        needs_vlm_review=True,
+        vlm_trigger_reasons=["composite_suspected"],
+        inference_ms=1.2,
+        feature_summary={
+            "yield_pct": 81.2,
+            "composite_score": 0.85,
+            "radial_ring_fail_rates": [0.02, 0.03, 0.05, 0.10, 0.62],
+            "edge_coverage_ratio": 0.78,
+            "scratch_line_peak": float("nan"),
+        },
+        feature_vector=[0.0] * 28,
+    )
+
+    class _FakeOnnx:
+        def predict(self, _wafer_map, settings=None):
+            return fake_pred
+
+    monkeypatch.setattr(
+        graph_mod.WaferOnnxClassifier,
+        "get_instance",
+        classmethod(lambda _cls, _cfg=None: _FakeOnnx()),
+    )
+
+    async def _fake_vlm_review(_wafer_map, _pred, settings=None):
+        return {
+            "evidence_id": "VLM-01",
+            "route": "vlm_reviewed",
+            "model": "glm-4v-flash",
+            "final_label": "Edge-Ring",
+            "is_composite": False,
+            "secondary_label": None,
+            "visual_observation": "纯边缘环缺陷，无叠加划痕。",
+            "confidence": 0.93,
+            "latency_ms": 120.0,
+            "usage": {"total_tokens": 30},
+        }
+
+    captured_user_ctx: dict = {}
+
+    async def _fake_deepseek(messages, settings=None, with_tools=True, json_mode=False):
+        user_msg = messages[1]["content"]
+        ctx_str = user_msg.split("：\n", 1)[1]
+        # Must parse under strict RFC 8259 (no NaN/Infinity)
+        parsed_ctx = json.loads(
+            ctx_str,
+            parse_constant=lambda tok: (_ for _ in ()).throw(ValueError(f"Non-RFC8259 token: {tok}")),
+        )
+        captured_user_ctx.update(parsed_ctx)
+        report = {
+            "defect_pattern": "Edge-Ring",
+            "is_composite": False,
+            "severity": "high",
+            "executive_summary": "经 VLM 复核确认为单一 Edge-Ring 缺陷，独立上传无过站上下文。",
+            "root_cause_hypotheses": [],
+            "eight_d_draft": {
+                "d2_problem": "单晶圆边缘环失效，良率 81.2%。",
+                "d3_containment": ["补充批次过站与腔室上下文后核查刻蚀机台边缘环状态。"],
+                "d4_root_cause": "独立上传缺少 MES 过站数据，暂不做机台归因。",
+                "d5_corrective_actions": ["导入完整批次路由与 FDC 数据进一步定位。"],
+                "d6_verification": ["建立边缘环定期监控规则并抽检复验。"],
+            },
+            "cited_evidence_ids": ["ONNX-01", "VLM-01"],
+        }
+        return {
+            "choices": [{"message": {"content": json.dumps(report, ensure_ascii=False), "tool_calls": None}}],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 40, "total_tokens": 90},
+        }
+
+    monkeypatch.setattr(graph_mod, "review_wafer_with_vlm", _fake_vlm_review)
+    monkeypatch.setattr(graph_mod, "_call_deepseek_chat", _fake_deepseek)
+
+    csv_ring = "\n".join(
+        ",".join("2" if (r in (0, 7) or c in (0, 7)) else "1" for c in range(8))
+        for r in range(8)
+    )
+    with client.stream(
+        "POST",
+        "/api/yms/analyses/stream",
+        json={"csv_text": csv_ring, "wafer_id": "R60-VLM-CLEAR", "force_deep": True},
+    ) as stream_resp:
+        assert stream_resp.status_code == 200
+        raw_sse = "".join(stream_resp.iter_text())
+
+    assert captured_user_ctx["is_composite"] is False
+    assert captured_user_ctx["final_pattern"] == "Edge-Ring"
+    assert captured_user_ctx["onnx_evidence"]["summary"]["scratch_line_peak"] is None
+
+    done_payload = None
+    for block in raw_sse.split("\n\n"):
+        if "event: done" in block:
+            for ln in block.splitlines():
+                if ln.startswith("data: "):
+                    done_payload = json.loads(ln[6:])
+    assert done_payload is not None
+    assert done_payload["report"]["defect_pattern"] == "Edge-Ring"
+    assert done_payload["report"]["is_composite"] is False
+    assert done_payload["vision_route"] == "vlm_reviewed"
+
+    # Write -> Read-Back contract check
+    readback = client.get(f"/api/yms/analyses/{done_payload['analysis_id']}")
+    assert readback.status_code == 200
+    rb = readback.json()
+    assert rb["final_pattern"] == "Edge-Ring"
+    assert rb["vision_route"] == "vlm_reviewed"
+    assert rb["report"]["defect_pattern"] == "Edge-Ring"
+    assert rb["report"]["severity"] == "high"
+
 
 
 

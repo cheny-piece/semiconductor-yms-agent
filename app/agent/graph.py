@@ -28,7 +28,11 @@ from app.config import Settings, get_settings
 from app.db.sqlite_store import YmsSqliteStore
 from app.http_pool import borrow_async_client
 from app.hub.fdc_client import list_fdc_bridge_targets, resolve_fdc_bridge_mapping
-from app.utils import extract_json_object as _extract_json_obj, safe_nonneg_int as _safe_nonneg_int
+from app.utils import (
+    extract_json_object as _extract_json_obj,
+    safe_nonneg_int as _safe_nonneg_int,
+    sanitize_json_value,
+)
 from app.vision.onnx_infer import VisionPrediction, WaferOnnxClassifier
 from app.vision.vlm_reviewer import _text_feature_fallback, review_wafer_with_vlm
 
@@ -323,7 +327,11 @@ async def stream_yms_analysis(
 
         vision_route = str(vlm_result["route"])
         final_pattern = str(vlm_result["final_label"])
-        is_composite = False if final_pattern == "none" else (is_composite or bool(vlm_result.get("is_composite", False)))
+        is_composite = (
+            False
+            if final_pattern == "none"
+            else bool(vlm_result.get("is_composite", is_composite))
+        )
         if is_composite and vlm_result.get("secondary_label") and "+" not in final_pattern:
             sec = str(vlm_result["secondary_label"])
             if sec and sec.lower() not in {"null", "none", final_pattern.lower()}:
@@ -527,7 +535,7 @@ async def stream_yms_analysis(
                     "请基于以下确定性初筛与共性统计证据，自主调用只读工具（如 run_readonly_sql 查 WAT/良率差异、"
                     "inspect_commonality_detail 查嫌疑机台 RF 时长与 PM 趋势、search_yms_knowledge 查机理手册）完成深度求证，"
                     "最后输出严格 JSON 归因报告：\n"
-                    + json.dumps(user_context, ensure_ascii=False)
+                    + json.dumps(sanitize_json_value(user_context), ensure_ascii=False, allow_nan=False)
                 ),
             },
         ]
