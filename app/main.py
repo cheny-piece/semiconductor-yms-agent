@@ -26,7 +26,7 @@ from app.analytics.duckdb_store import YmsDuckDBStore
 from app.config import get_settings
 from app.db.sqlite_store import YmsSqliteStore
 from app.http_pool import borrow_async_client, close_shared_async_clients, close_shared_sync_client
-from app.hub.fdc_client import query_fdc_equipment_async, query_fdc_equipment_sync
+from app.hub.fdc_client import query_fdc_equipment_async
 from app.hub.registry import get_hub_agents_status
 from app.vision.features import parse_wafer_csv
 from app.vision.onnx_infer import WaferOnnxClassifier

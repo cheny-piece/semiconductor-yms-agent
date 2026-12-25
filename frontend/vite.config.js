@@ -8,6 +8,7 @@ export default defineConfig({
     proxy: {
       "/api": "http://127.0.0.1:8002",
       "/health": "http://127.0.0.1:8002",
+      "/fdc-proxy": "http://127.0.0.1:8002",
     },
   },
 });

@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -11,9 +9,47 @@ from sklearn.metrics import f1_score
 
 from app.config import BASE_DIR, get_settings
 from app.vision.features import DEFECT_CLASSES
-from app.vision.onnx_infer import WaferOnnxClassifier
+from app.vision.onnx_infer import VisionPrediction, WaferOnnxClassifier
 from app.vision.synthetic import generate_synthetic_wafer
 from app.vision.vlm_reviewer import review_wafer_with_vlm
+
+
+def _select_one_wafer_per_class(
+    single_wafers: list[tuple[np.ndarray, str]],
+    limit: int,
+) -> list[tuple[np.ndarray, str]]:
+    """Select at most one representative wafer per defect class, safe for unbalanced datasets."""
+    if limit <= 0:
+        return []
+    first_by_class: dict[str, np.ndarray] = {}
+    for wm, label in single_wafers:
+        if label not in first_by_class:
+            first_by_class[label] = wm
+    selected: list[tuple[np.ndarray, str]] = []
+    for cls in DEFECT_CLASSES:
+        if cls in first_by_class:
+            selected.append((first_by_class[cls], cls))
+            if len(selected) >= limit:
+                break
+    return selected
+
+
+def _build_neutral_vlm_prediction() -> VisionPrediction:
+    """Construct a neutral placeholder prediction so pure-VLM baseline gets zero ONNX label hints."""
+    uniform = round(1.0 / len(DEFECT_CLASSES), 4)
+    return VisionPrediction(
+        top1_label="Unknown",
+        top1_prob=uniform,
+        top2_label="Unknown",
+        top2_prob=uniform,
+        margin=0.0,
+        probabilities={cls: uniform for cls in DEFECT_CLASSES},
+        needs_vlm_review=True,
+        vlm_trigger_reasons=["pure_vlm_ablation_baseline"],
+        inference_ms=0.0,
+        feature_summary={},
+        feature_vector=[],
+    )
 
 
 async def run_vision_ablation(
@@ -98,11 +134,9 @@ async def run_vision_ablation(
     vlm_pure_tokens = 0
     vlm_tested = 0
     if cfg.vlm_api_key and vlm_live_sample_size > 0:
-        for i, cls in enumerate(DEFECT_CLASSES[:vlm_live_sample_size]):
-            wm = single_wafers[i * samples_per_class][0]
-            # Construct neutral dummy prediction so VLM judges image directly
-            pred = clf.predict(wm, settings=cfg)
-            v_res = await review_wafer_with_vlm(wm, pred, settings=cfg)
+        neutral_pred = _build_neutral_vlm_prediction()
+        for wm, cls in _select_one_wafer_per_class(single_wafers, vlm_live_sample_size):
+            v_res = await review_wafer_with_vlm(wm, neutral_pred, settings=cfg)
             if v_res.get("route") == "vlm_reviewed":
                 vlm_tested += 1
                 vlm_pure_latencies.append(float(v_res.get("latency_ms", 0.0)))

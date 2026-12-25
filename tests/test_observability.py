@@ -245,7 +245,6 @@ def test_observability_api_write_readback_and_validation(tmp_path: Path, monkeyp
         fdc_admin_api_key="",
         max_daily_llm_calls=120,
         max_daily_vlm_calls=40,
-        enable_offline_fallback=True,
     )
     monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
     monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _c=None: store)

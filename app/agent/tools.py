@@ -132,9 +132,6 @@ _BASE_TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
-TOOL_SCHEMAS: list[dict[str, Any]] = build_tool_schemas()
-
-
 class YmsToolExecutor:
     """Bounded, read-only tool executor with evidence ID registration."""
 

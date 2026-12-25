@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from typing import Any
 
@@ -295,11 +296,24 @@ def _build_fdc_anomaly_result(
         else:
             downstream_sensors.append(entry)
 
+    def _safe_sparkline_time_key(pt: dict[str, Any]) -> tuple[int, float]:
+        raw_t = pt.get("time", 0.0)
+        if isinstance(raw_t, bool) or raw_t is None:
+            return (1, 0.0)
+        try:
+            t_val = float(raw_t)
+            return (0, t_val) if math.isfinite(t_val) else (1, 0.0)
+        except (TypeError, ValueError):
+            return (1, 0.0)
+
     raw_plots = detail.get("plot_series") or {}
     sparklines: list[dict[str, Any]] = []
     for s_name, pts in list(raw_plots.items())[:2]:
         if isinstance(pts, list) and pts:
-            sorted_pts = sorted(pts, key=lambda p: float(p.get("time", 0.0)))
+            dict_pts = [p for p in pts if isinstance(p, dict)]
+            if not dict_pts:
+                continue
+            sorted_pts = sorted(dict_pts, key=_safe_sparkline_time_key)
             stride = max(1, len(sorted_pts) // 48)
             sparklines.append({"name": s_name, "points": sorted_pts[::stride]})
 

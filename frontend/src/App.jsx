@@ -2,7 +2,6 @@ import React, { useEffect, useState, useRef } from "react";
 import {
   Activity,
   Blocks,
-  BookOpen,
   CheckCircle2,
   ChevronDown,
   ChevronRight,

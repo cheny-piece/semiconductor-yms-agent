@@ -215,7 +215,7 @@ async def stream_yms_analysis(
     duckdb_store: YmsDuckDBStore | None = None,
     sqlite_store: YmsSqliteStore | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
-    """Execute the full YMS LangGraph pipeline while streaming real-time SSE events."""
+    """Execute the full bounded YMS agent state-machine pipeline while streaming real-time SSE events."""
     cfg = settings or get_settings()
     ddb = duckdb_store or YmsDuckDBStore.from_settings(cfg)
     sdb = sqlite_store or YmsSqliteStore.from_settings(cfg)

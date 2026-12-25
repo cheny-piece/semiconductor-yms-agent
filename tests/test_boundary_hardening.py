@@ -6,6 +6,7 @@ from datetime import date
 import json
 from types import SimpleNamespace
 
+import httpx
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
@@ -74,7 +75,7 @@ def test_vlm_reviewer_sanitizes_dirty_fields(monkeypatch) -> None:
         async def post(self, *args, **kwargs):
             return _FakeResp()
 
-    monkeypatch.setattr(vlm_reviewer.httpx, "AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
     monkeypatch.setattr(
         vlm_reviewer,
         "get_settings",
@@ -820,7 +821,7 @@ def test_vlm_reviewer_all_branches_and_fallbacks(monkeypatch) -> None:
                 return _FakeResp({"choices": []})
             raise httpx.ReadTimeout("simulated VLM timeout")
 
-    monkeypatch.setattr(vlm_reviewer.httpx, "AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
     enabled_cfg = SimpleNamespace(
         vision_vlm_enabled=True,
         vlm_api_key="test-vlm-key",
@@ -1120,7 +1121,7 @@ def test_stream_zero_die_precheck_fdc_proxy_limits_and_registry_resilience(tmp_p
         async def get(self, url: str, **kwargs):
             return _BadJsonHealthResp()
 
-    monkeypatch.setattr(registry_mod.httpx, "AsyncClient", _HealthClient)
+    monkeypatch.setattr(httpx, "AsyncClient", _HealthClient)
     hub_cfg = SimpleNamespace(registry_path=reg_file, fdc_base_url="http://fdc.invalid:8001")
     status = asyncio.run(registry_mod.get_hub_agents_status(settings=hub_cfg))
     assert status["total_registered"] == 3
@@ -1182,7 +1183,7 @@ def test_vlm_multimodal_list_llm_malformed_tools_and_review_idempotency(tmp_path
         async def post(self, *args, **kwargs):
             return _ListContentResp()
 
-    monkeypatch.setattr(vlm_reviewer.httpx, "AsyncClient", _VlmClient)
+    monkeypatch.setattr(httpx, "AsyncClient", _VlmClient)
     vlm_cfg = SimpleNamespace(
         vision_vlm_enabled=True,
         vlm_api_key="test-key",

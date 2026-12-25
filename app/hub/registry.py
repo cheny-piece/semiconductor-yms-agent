@@ -9,8 +9,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-import httpx
-
 from app.config import BASE_DIR, Settings, get_settings
 from app.http_pool import borrow_async_client
 

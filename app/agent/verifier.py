@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
@@ -245,7 +246,7 @@ def _format_metric(val: Any, precision: int = 2, default: str = "--") -> str:
         num = float(val)
     except (TypeError, ValueError):
         return default
-    if num != num:  # NaN check
+    if not math.isfinite(num):
         return default
     return f"{num:.{precision}f}"
 
