@@ -133,6 +133,26 @@ async def health_check() -> dict[str, Any]:
     return await asyncio.to_thread(_check_health_sync, cfg)
 
 
+@app.get("/api/yms/settings")
+async def get_yms_settings() -> dict[str, Any]:
+    """Expose live non-secret YMS vision routing, commonality, and guardrail settings."""
+    cfg = get_settings()
+    return {
+        "vision_vlm_enabled": bool(cfg.vision_vlm_enabled),
+        "vlm_configured": bool(cfg.vlm_api_key and cfg.vision_vlm_enabled),
+        "vlm_model": cfg.vlm_model,
+        "deepseek_configured": bool(cfg.deepseek_api_key),
+        "deepseek_model": cfg.deepseek_model,
+        "vision_vlm_confidence_threshold": float(cfg.vision_vlm_confidence_threshold),
+        "vision_vlm_margin_threshold": float(cfg.vision_vlm_margin_threshold),
+        "normal_yield_fast_pass_threshold": float(cfg.normal_yield_fast_pass_threshold),
+        "bh_fdr_alpha": 0.05,
+        "max_daily_llm_calls": int(cfg.max_daily_llm_calls),
+        "max_daily_vlm_calls": int(cfg.max_daily_vlm_calls),
+        "max_agent_steps": int(cfg.max_agent_steps),
+    }
+
+
 @app.get("/api/yms/lots")
 async def list_lots() -> dict[str, Any]:
     ddb = YmsDuckDBStore.from_settings()

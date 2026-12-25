@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Activity, AlertTriangle, ExternalLink, Layers, Link2, Waves, X } from "lucide-react";
+import { readHttpError } from "../utils/httpError.js";
 
 const SUBSYSTEM_ZH = {
   vacuum_pressure: "真空压力子系统",
@@ -147,12 +148,10 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
     });
     fetch(`/api/hub/fdc/diagnostics?${params.toString()}`, { signal: controller.signal })
       .then(async (r) => {
-        const body = await r.json().catch(() => ({}));
         if (!r.ok) {
-          const msg = typeof body?.detail === "string" ? body.detail : body?.message || `HTTP ${r.status}`;
-          throw new Error(msg);
+          throw new Error(await readHttpError(r));
         }
-        return body;
+        return r.json();
       })
       .then((d) => {
         if (!controller.signal.aborted) setData(d);
@@ -167,6 +166,22 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
   }, [target]);
 
   if (!target) return null;
+
+  const fdcWaferId = typeof data?.fdc_wafer_id === "string" ? data.fdc_wafer_id.trim() : "";
+  const canOpenWithWafer = Boolean(
+    !loading && !err && data?.connected && data?.status !== "no_active_alarms" && fdcWaferId
+  );
+  const openFullFdcDisabledReason = loading
+    ? "正在拉取关联 FDC 晶圆信息"
+    : err
+    ? "FDC 诊断查询失败，暂无可带入的关联晶圆"
+    : !data?.connected
+    ? data?.status === "not_connected"
+      ? "该工序尚未接入 FDC 探针，暂无关联晶圆"
+      : "FDC 服务当前不可达，暂无关联晶圆"
+    : data?.status === "no_active_alarms"
+    ? "当前腔室无活跃告警，暂无关联异常晶圆"
+    : "当前诊断记录未返回关联 FDC 晶圆编号";
 
   return (
     <div className="fixed inset-0 z-40 flex justify-end bg-slate-950/40 backdrop-blur-[1px]" onClick={onClose}>
@@ -211,7 +226,11 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
           )}
 
           {err && (
-            <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-300 dark:border-red-500/40 text-red-700 dark:text-red-200">
+            <div
+              role="alert"
+              aria-live="assertive"
+              className="p-3 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-300 dark:border-red-500/40 text-red-700 dark:text-red-200"
+            >
               查询失败：{err}
             </div>
           )}
@@ -347,16 +366,22 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
           <span className="text-[11px] text-slate-500">证据契约：FDC-01 · 按 Esc 关闭</span>
           <button
             type="button"
+            disabled={!canOpenWithWafer}
+            title={canOpenWithWafer ? `带 ${fdcWaferId} 切入完整 FDC 工作台` : openFullFdcDisabledReason}
             onClick={() => {
-              const targetWid = data?.fdc_wafer_id || "";
+              if (!canOpenWithWafer) return;
               skipRestoreFocusRef.current = true;
               onClose();
-              onOpenFullFdc(targetWid);
+              onOpenFullFdc(fdcWaferId);
             }}
-            className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+            className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
           >
             <ExternalLink className="w-3.5 h-3.5" />
-            带 {data?.fdc_wafer_id || "该晶圆"} 切入完整 FDC 工作台
+            {canOpenWithWafer
+              ? `带 ${fdcWaferId} 切入完整 FDC 工作台`
+              : loading
+              ? "正在匹配关联 FDC 晶圆..."
+              : "当前无关联 FDC 晶圆"}
           </button>
         </div>
       </div>

@@ -965,3 +965,200 @@ def test_fdc_review_kb_base64_and_yms_audit_locate_contracts(tmp_path, monkeypat
     assert "/api/yms/analyses/${a.analysis_id}/report.md" not in kb_view
 
 
+def _run_resolve_agent_action(agent) -> dict:
+    node = _find_node()
+    if not node:
+        pytest.skip("Node.js runtime not found")
+    util_url = (FRONTEND_SRC / "utils" / "agentRegistry.js").resolve().as_uri()
+    script = (
+        f"import {{ resolveAgentAction }} from '{util_url}';"
+        "const input = JSON.parse(process.argv[1]);"
+        "console.log(JSON.stringify(resolveAgentAction(input)));"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script, json.dumps(agent)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def _run_wafer_inspect_helper(fn_name: str, args: list) -> object:
+    node = _find_node()
+    if not node:
+        pytest.skip("Node.js runtime not found")
+    util_url = (FRONTEND_SRC / "utils" / "waferInspect.js").resolve().as_uri()
+    script = (
+        f"import * as mod from '{util_url}';"
+        "const fnName = process.argv[1];"
+        "const args = JSON.parse(process.argv[2]);"
+        "console.log(JSON.stringify(mod[fnName](...args)));"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script, fn_name, json.dumps(args)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def test_live_yms_settings_fdc_drawer_guard_registry_and_wafer_a11y_contracts(monkeypatch) -> None:
+    from dataclasses import replace
+    from app.config import get_settings
+
+    # 1. Backend /api/yms/settings live contract (happy path + custom overrides + zero secret leakage)
+    custom_cfg = replace(
+        get_settings(),
+        deepseek_api_key="sk-secret-deepseek-should-never-leak",
+        vlm_api_key="sk-secret-vlm-should-never-leak",
+        fdc_admin_api_key="admin-secret-should-never-leak",
+        vision_vlm_enabled=True,
+        vlm_model="qwen-vl-max",
+        vision_vlm_confidence_threshold=0.83,
+        vision_vlm_margin_threshold=0.22,
+        normal_yield_fast_pass_threshold=97.5,
+        max_daily_llm_calls=320,
+        max_daily_vlm_calls=120,
+        max_agent_steps=5,
+    )
+    monkeypatch.setattr(main_mod, "get_settings", lambda: custom_cfg)
+    client = TestClient(app)
+
+    resp = client.get("/api/yms/settings")
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["vision_vlm_confidence_threshold"] == 0.83
+    assert payload["vision_vlm_margin_threshold"] == 0.22
+    assert payload["normal_yield_fast_pass_threshold"] == 97.5
+    assert payload["bh_fdr_alpha"] == 0.05
+    assert payload["vlm_model"] == "qwen-vl-max"
+    assert payload["vlm_configured"] is True
+    assert payload["max_daily_llm_calls"] == 320
+    assert payload["max_daily_vlm_calls"] == 120
+    assert payload["max_agent_steps"] == 5
+    serialized = json.dumps(payload)
+    assert "sk-secret" not in serialized
+    assert "admin-secret" not in serialized
+
+    # 2. AgentRegistry generic extensible entry (happy, boundary, XSS negative)
+    assert _run_resolve_agent_action({"id": "yms-agent", "live_status": "online"}) == {
+        "kind": "internal",
+        "view": "yms",
+        "label": "进入 YMS 工作台",
+    }
+    assert _run_resolve_agent_action({"id": "fdc-agent", "live_status": "online"}) == {
+        "kind": "internal",
+        "view": "fdc",
+        "label": "进入 FDC 波形工作台",
+    }
+    assert _run_resolve_agent_action(
+        {
+            "id": "spc-drift-agent",
+            "live_status": "online",
+            "default_base_url": "https://spc.fab.internal:8443",
+        }
+    ) == {
+        "kind": "external",
+        "href": "https://spc.fab.internal:8443",
+        "label": "打开扩展工作台",
+    }
+    assert _run_resolve_agent_action(
+        {"id": "spc-drift-agent", "live_status": "offline", "default_base_url": "https://spc.fab.internal"}
+    )["kind"] == "status"
+    # Negative: javascript: / data: URLs must be rejected
+    xss_action = _run_resolve_agent_action(
+        {"id": "evil-agent", "live_status": "online", "ui_url": "javascript:alert(1)"}
+    )
+    assert xss_action["kind"] == "status"
+    assert "href" not in xss_action
+    assert _run_resolve_agent_action(None)["kind"] == "pluggable"
+
+    # 3. WaferMapCanvas empty/jagged row defense & click/keyboard coordinate math
+    assert _run_wafer_inspect_helper("getWaferDimensions", [None]) == {"rows": 0, "cols": 0, "valid": False}
+    assert _run_wafer_inspect_helper("getWaferDimensions", [[]]) == {"rows": 0, "cols": 0, "valid": False}
+    assert _run_wafer_inspect_helper("getWaferDimensions", [[[]]]) == {"rows": 0, "cols": 0, "valid": False}
+    assert _run_wafer_inspect_helper("getWaferDimensions", [[None, []]]) == {"rows": 0, "cols": 0, "valid": False}
+    assert _run_wafer_inspect_helper("getWaferDimensions", [[[], [1, 2, 0]]]) == {
+        "rows": 2,
+        "cols": 3,
+        "valid": True,
+    }
+    assert _run_wafer_inspect_helper("readDieStatus", [[[], [1, 2, 9]], 0, 1]) == 0
+    assert _run_wafer_inspect_helper("readDieStatus", [[[], [1, 2, 9]], 1, 1]) == 2
+    assert _run_wafer_inspect_helper("readDieStatus", [[[], [1, 2, 9]], 1, 2]) == 0
+    assert _run_wafer_inspect_helper("pointToDieCoord", [50, 50, 0, 100, 4, 4]) is None
+    assert _run_wafer_inspect_helper("pointToDieCoord", [75, 25, 100, 100, 4, 4]) == {"x": 3, "y": 1}
+    assert _run_wafer_inspect_helper("moveDieCursor", [None, "ArrowRight", 4, 4]) == {"x": 3, "y": 2}
+    assert _run_wafer_inspect_helper("moveDieCursor", [{"x": 0, "y": 0}, "ArrowUp", 4, 4]) == {"x": 0, "y": 0}
+    assert _run_wafer_inspect_helper("moveDieCursor", [{"x": 2, "y": 1}, "Home", 4, 4]) == {"x": 0, "y": 1}
+    assert _run_wafer_inspect_helper("moveDieCursor", [{"x": 2, "y": 1}, "End", 4, 4]) == {"x": 3, "y": 1}
+    assert _run_wafer_inspect_helper("moveDieCursor", [{"x": 1, "y": 1}, "KeyA", 4, 4]) is None
+
+    # 4. Frontend contracts: YMS-P2-12 & YMS-P2-13
+    kb_view = (FRONTEND_SRC / "components" / "YmsCaseKnowledgeView.jsx").read_text(encoding="utf-8")
+    fdc_drawer = (FRONTEND_SRC / "components" / "FdcDrawer.jsx").read_text(encoding="utf-8")
+    registry_view = (FRONTEND_SRC / "components" / "AgentRegistryView.jsx").read_text(encoding="utf-8")
+    wafer_canvas = (FRONTEND_SRC / "components" / "WaferMapCanvas.jsx").read_text(encoding="utf-8")
+
+    # YMS-P2-12: live /api/yms/settings binding & no hardcoded 0.78 / 0.18 / ≥ 96% spans
+    for token in (
+        "/api/yms/settings",
+        "settingsAbortRef",
+        "ymsSettings?.vision_vlm_confidence_threshold",
+        "ymsSettings?.vision_vlm_margin_threshold",
+        "ymsSettings?.normal_yield_fast_pass_threshold",
+        "ymsSettings?.bh_fdr_alpha",
+        "ymsSettings?.vlm_model",
+    ):
+        assert token in kb_view
+    assert '<span className="font-bold">0.78</span>' not in kb_view
+    assert '<span className="font-bold">0.18</span>' not in kb_view
+    assert '<span className="font-bold">≥ 96%</span>' not in kb_view
+
+    # YMS-P2-12: FdcDrawer disabled guard when no associated fdc_wafer_id
+    for token in (
+        "canOpenWithWafer",
+        "disabled={!canOpenWithWafer}",
+        "if (!canOpenWithWafer) return;",
+        "当前无关联 FDC 晶圆",
+        "readHttpError(r)",
+    ):
+        assert token in fdc_drawer
+    assert 'data?.fdc_wafer_id || "该晶圆"' not in fdc_drawer
+
+    # YMS-P2-13: AgentRegistryView AbortController, error banners, total_tokens null guard & generic entry
+    for token in (
+        "obsAbortRef",
+        "benchAbortRef",
+        "benchLoadedRef",
+        "obsError",
+        "benchError",
+        "readHttpError(resp)",
+        "resolveAgentAction",
+        "Number(d.total_tokens || 0).toLocaleString()",
+        "STATUS_LABEL_ZH",
+    ):
+        assert token in registry_view
+    assert "d.total_tokens.toLocaleString()" not in registry_view
+
+    # YMS-P2-13: WaferMapCanvas empty-row guard & click/keyboard accessibility inspection
+    for token in (
+        "getWaferDimensions",
+        "readDieStatus",
+        "pointToDieCoord",
+        "moveDieCursor",
+        "selectedDie",
+        "tabIndex={0}",
+        "onClick={handleClick}",
+        "onKeyDown={handleKeyDown}",
+        'aria-live="polite"',
+        "取消锁定",
+    ):
+        assert token in wafer_canvas
+
+
+

@@ -93,6 +93,9 @@ export default function YmsCaseKnowledgeView({
   const [replayLoading, setReplayLoading] = useState(false);
   const [replayError, setReplayError] = useState("");
   const [pinnedAnalysis, setPinnedAnalysis] = useState(null);
+  const [ymsSettings, setYmsSettings] = useState(null);
+  const [settingsLoading, setSettingsLoading] = useState(false);
+  const [settingsError, setSettingsError] = useState("");
 
   const revokeTriggerRefs = useRef({});
   const revokeInputRef = useRef(null);
@@ -102,6 +105,7 @@ export default function YmsCaseKnowledgeView({
   const kbAbortRef = useRef(null);
   const replayAbortRef = useRef(null);
   const locateAbortRef = useRef(null);
+  const settingsAbortRef = useRef(null);
   const caseCardRefs = useRef({});
   const analysisCardRefs = useRef({});
   const pendingScrollCaseRef = useRef(null);
@@ -113,6 +117,7 @@ export default function YmsCaseKnowledgeView({
       kbAbortRef.current?.abort();
       replayAbortRef.current?.abort();
       locateAbortRef.current?.abort();
+      settingsAbortRef.current?.abort();
     };
   }, []);
 
@@ -275,6 +280,35 @@ export default function YmsCaseKnowledgeView({
     }
   };
 
+  const loadYmsSettings = async () => {
+    if (settingsAbortRef.current) {
+      settingsAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    settingsAbortRef.current = controller;
+    setSettingsLoading(true);
+    setSettingsError("");
+    try {
+      const r = await fetch("/api/yms/settings", { signal: controller.signal });
+      if (!r.ok) {
+        throw new Error(await readHttpError(r));
+      }
+      const d = await r.json();
+      if (settingsAbortRef.current === controller) {
+        setYmsSettings(d);
+      }
+    } catch (e) {
+      if (e.name !== "AbortError" && settingsAbortRef.current === controller) {
+        setSettingsError(`实时参数加载失败：${e.message}`);
+      }
+    } finally {
+      if (settingsAbortRef.current === controller) {
+        settingsAbortRef.current = null;
+        setSettingsLoading(false);
+      }
+    }
+  };
+
   useEffect(() => {
     if (active) {
       loadRecentAnalyses(auditFilter);
@@ -283,6 +317,15 @@ export default function YmsCaseKnowledgeView({
       auditAbortRef.current?.abort();
     };
   }, [active, auditFilter]);
+
+  useEffect(() => {
+    if (active) {
+      loadYmsSettings();
+    }
+    return () => {
+      settingsAbortRef.current?.abort();
+    };
+  }, [active]);
 
   const allCases = casesData?.cases || [];
   const activeCases = allCases.filter((c) => (c.status || "active") === "active");
@@ -871,26 +914,86 @@ export default function YmsCaseKnowledgeView({
       {/* Right 5 cols: Routing Thresholds (top) + HITL Review Inbox & Audit Flywheel (bottom) */}
       <section className="lg:col-span-5 space-y-4">
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 shadow-sm space-y-3">
-          <h3 className="text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
-            <Settings className="w-4 h-4 text-amber-500" />
-            YMS 视觉路由与共性判定参数（WM-811K）
-          </h3>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+              <Settings className="w-4 h-4 text-amber-500" />
+              YMS 视觉路由与共性判定参数（WM-811K）
+            </h3>
+            <div className="flex items-center gap-1.5">
+              <span
+                className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                  ymsSettings
+                    ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300"
+                    : "bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
+                }`}
+              >
+                {settingsLoading ? "同步中..." : ymsSettings ? "后端实时配置" : "未加载"}
+              </span>
+              <button
+                type="button"
+                onClick={loadYmsSettings}
+                disabled={settingsLoading}
+                aria-label="刷新 YMS 实时参数"
+                className="p-1 rounded border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                <RefreshCw className={`w-3 h-3 ${settingsLoading ? "animate-spin" : ""}`} />
+              </button>
+            </div>
+          </div>
+          {settingsError && (
+            <div
+              role="alert"
+              aria-live="assertive"
+              className="p-2 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-500/40 text-[11px] text-red-700 dark:text-red-200"
+            >
+              {settingsError}
+            </div>
+          )}
           <div className="grid grid-cols-2 gap-2 text-xs font-mono">
             <div className="p-2 rounded bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-              ONNX 置信度线: <span className="font-bold">0.78</span>
+              ONNX 置信度线:{" "}
+              <span className="font-bold">
+                {ymsSettings?.vision_vlm_confidence_threshold != null
+                  ? Number(ymsSettings.vision_vlm_confidence_threshold).toFixed(2)
+                  : "--"}
+              </span>
             </div>
             <div className="p-2 rounded bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-              Top1-Top2 差值: <span className="font-bold">0.18</span>
+              Top1-Top2 差值:{" "}
+              <span className="font-bold">
+                {ymsSettings?.vision_vlm_margin_threshold != null
+                  ? Number(ymsSettings.vision_vlm_margin_threshold).toFixed(2)
+                  : "--"}
+              </span>
             </div>
             <div className="p-2 rounded bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-              0-Token 快路径: <span className="font-bold">≥ 96%</span>
+              0-Token 快路径:{" "}
+              <span className="font-bold">
+                {ymsSettings?.normal_yield_fast_pass_threshold != null
+                  ? `≥ ${
+                      Number.isInteger(Number(ymsSettings.normal_yield_fast_pass_threshold))
+                        ? Number(ymsSettings.normal_yield_fast_pass_threshold)
+                        : Number(ymsSettings.normal_yield_fast_pass_threshold).toFixed(1)
+                    }%`
+                  : "--"}
+              </span>
             </div>
             <div className="p-2 rounded bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-              BH-FDR 显著: <span className="font-bold">q &lt; 0.05</span>
+              BH-FDR 显著:{" "}
+              <span className="font-bold">
+                {ymsSettings?.bh_fdr_alpha != null ? `q < ${ymsSettings.bh_fdr_alpha}` : "--"}
+              </span>
             </div>
           </div>
           <p className="text-[11px] text-slate-500 dark:text-slate-400">
-            低于置信度阈值或复合缺陷时自动升级调用智谱 <span className="font-mono">glm-4v-flash</span> 复核；正常高良率片走 0-Token 本地快路径。
+            低于置信度阈值或复合缺陷时自动升级调用{" "}
+            <span className="font-mono">{ymsSettings?.vlm_model || "VLM"}</span>{" "}
+            复核（{ymsSettings ? (ymsSettings.vlm_configured ? "已启用" : "离线降级") : "待同步"}）；正常高良率片走 0-Token 本地快路径。
+            {ymsSettings && (
+              <span className="block mt-1 font-mono text-[10px] text-slate-400 dark:text-slate-500">
+                日限额：LLM {ymsSettings.max_daily_llm_calls} / VLM {ymsSettings.max_daily_vlm_calls} · 推理上限 {ymsSettings.max_agent_steps} 步
+              </span>
+            )}
           </p>
         </div>
 

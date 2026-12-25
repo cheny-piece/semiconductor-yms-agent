@@ -1,5 +1,11 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ZoomIn, ZoomOut, RotateCcw } from "lucide-react";
+import {
+  getWaferDimensions,
+  moveDieCursor,
+  pointToDieCoord,
+  readDieStatus,
+} from "../utils/waferInspect.js";
 
 const STATUS_LABEL = {
   0: "晶圆外空白",
@@ -11,17 +17,22 @@ export default function WaferMapCanvas({ waferMap, title, isDark }) {
   const canvasRef = useRef(null);
   const [zoom, setZoom] = useState(1);
   const [hoverInfo, setHoverInfo] = useState(null);
+  const [selectedDie, setSelectedDie] = useState(null);
+
+  const dims = getWaferDimensions(waferMap);
+  const activeDie = hoverInfo || selectedDie;
 
   useEffect(() => {
     setHoverInfo(null);
+    setSelectedDie(null);
   }, [waferMap]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || !waferMap || !waferMap.length) return;
+    if (!canvas || !dims.valid) return;
     const ctx = canvas.getContext("2d");
-    const rows = waferMap.length;
-    const cols = waferMap[0].length;
+    if (!ctx) return;
+    const { rows, cols } = dims;
     const dpr = Math.max(1, Math.min(window.devicePixelRatio || 1, 3));
     const size = Math.round(288 * zoom);
     canvas.width = Math.round(size * dpr);
@@ -39,7 +50,7 @@ export default function WaferMapCanvas({ waferMap, title, isDark }) {
 
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
-        const v = waferMap[r][c];
+        const v = readDieStatus(waferMap, r, c);
         if (v === 0) continue;
         ctx.fillStyle = v === 2 ? "#ef4444" : "#10b981";
         ctx.fillRect(
@@ -50,37 +61,97 @@ export default function WaferMapCanvas({ waferMap, title, isDark }) {
         );
       }
     }
-  }, [waferMap, zoom, isDark]);
+
+    if (activeDie && activeDie.x >= 0 && activeDie.x < cols && activeDie.y >= 0 && activeDie.y < rows) {
+      ctx.strokeStyle = selectedDie && !hoverInfo ? "#f59e0b" : "#6366f1";
+      ctx.lineWidth = Math.max(1.5, Math.min(2.5, zoom * 1.5));
+      ctx.strokeRect(
+        activeDie.x * cellW + 0.5,
+        activeDie.y * cellH + 0.5,
+        Math.max(2, cellW - 1),
+        Math.max(2, cellH - 1)
+      );
+    }
+  }, [waferMap, dims.valid, dims.rows, dims.cols, zoom, isDark, activeDie, selectedDie, hoverInfo]);
+
+  const resolveEventDie = (e) => {
+    const canvas = canvasRef.current;
+    if (!canvas || !dims.valid) return null;
+    const rect = canvas.getBoundingClientRect();
+    const coord = pointToDieCoord(
+      e.clientX - rect.left,
+      e.clientY - rect.top,
+      rect.width,
+      rect.height,
+      dims.rows,
+      dims.cols
+    );
+    if (!coord) return null;
+    return {
+      x: coord.x,
+      y: coord.y,
+      status: readDieStatus(waferMap, coord.y, coord.x),
+    };
+  };
 
   const handleMouseMove = (e) => {
-    const canvas = canvasRef.current;
-    if (!canvas || !waferMap || !waferMap.length) return;
-    const rect = canvas.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
-    const cols = waferMap[0].length;
-    const rows = waferMap.length;
-    const c = Math.floor((x / rect.width) * cols);
-    const r = Math.floor((y / rect.height) * rows);
-    if (r >= 0 && r < rows && c >= 0 && c < cols) {
-      setHoverInfo({ x: c, y: r, status: waferMap[r][c] });
-    } else {
+    setHoverInfo(resolveEventDie(e));
+  };
+
+  const handleClick = (e) => {
+    const hit = resolveEventDie(e);
+    if (!hit) return;
+    canvasRef.current?.focus({ preventScroll: true });
+    setSelectedDie((prev) =>
+      prev && prev.x === hit.x && prev.y === hit.y ? null : hit
+    );
+  };
+
+  const handleKeyDown = (e) => {
+    if (!dims.valid) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      setSelectedDie(null);
       setHoverInfo(null);
+      return;
     }
+    const nextCoord = moveDieCursor(selectedDie || hoverInfo, e.key, dims.rows, dims.cols);
+    if (!nextCoord) return;
+    e.preventDefault();
+    const nextDie = {
+      x: nextCoord.x,
+      y: nextCoord.y,
+      status: readDieStatus(waferMap, nextCoord.y, nextCoord.x),
+    };
+    setHoverInfo(null);
+    setSelectedDie(nextDie);
   };
 
   return (
     <div className="bg-white dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 rounded-xl p-4 shadow-sm">
       <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-        <div>
+        <div className="min-w-0">
           <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
             {title || "晶圆缺陷热力图 (Wafer Map)"}
           </h3>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            {hoverInfo
-              ? `Die (${hoverInfo.x}, ${hoverInfo.y}) · ${STATUS_LABEL[hoverInfo.status]}`
-              : "鼠标悬停在晶圆图上可查看单颗 Die 坐标与良/废状态"}
-          </p>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+            <p aria-live="polite" role="status">
+              {hoverInfo
+                ? `Die (${hoverInfo.x}, ${hoverInfo.y}) · ${STATUS_LABEL[hoverInfo.status] ?? STATUS_LABEL[0]}`
+                : selectedDie
+                ? `已锁定 Die (${selectedDie.x}, ${selectedDie.y}) · ${STATUS_LABEL[selectedDie.status] ?? STATUS_LABEL[0]}`
+                : "悬停、点击或聚焦后用方向键查看单颗 Die 坐标与良/废状态"}
+            </p>
+            {selectedDie && (
+              <button
+                type="button"
+                onClick={() => setSelectedDie(null)}
+                className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 rounded"
+              >
+                取消锁定
+              </button>
+            )}
+          </div>
         </div>
         <div className="flex items-center gap-1">
           <button
@@ -117,12 +188,18 @@ export default function WaferMapCanvas({ waferMap, title, isDark }) {
       </div>
 
       <div className="flex justify-center items-center overflow-auto max-h-[340px] bg-slate-100 dark:bg-slate-950 rounded-lg p-2 border border-slate-200 dark:border-slate-800/80">
-        {waferMap && waferMap.length ? (
+        {dims.valid ? (
           <canvas
             ref={canvasRef}
+            tabIndex={0}
+            role="img"
+            aria-roledescription="晶圆热力图坐标检查器"
+            aria-label={`晶圆缺陷热力图 (${dims.cols}×${dims.rows})，点击或使用方向键检查单颗 Die 坐标，按 Esc 取消锁定`}
             onMouseMove={handleMouseMove}
             onMouseLeave={() => setHoverInfo(null)}
-            className="cursor-crosshair rounded"
+            onClick={handleClick}
+            onKeyDown={handleKeyDown}
+            className="cursor-crosshair rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
           />
         ) : (
           <div className="h-64 flex items-center justify-center text-xs text-slate-500">
