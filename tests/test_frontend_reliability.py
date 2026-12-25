@@ -1338,5 +1338,135 @@ def test_fdc_export_proxy_waveform_sanitize_and_cross_wafer_race_contracts(tmp_p
     assert "sanitizeWaveformPoints" in fdc_drawer
 
 
+def _run_theme_helper(mode: str, value=None) -> object:
+    node = _find_node()
+    if not node:
+        pytest.skip("Node.js runtime not found")
+    util_url = (FRONTEND_SRC / "utils" / "theme.js").resolve().as_uri()
+    script = (
+        f"import {{ normalizeTheme, readStoredTheme, persistTheme, THEME_STORAGE_KEY }} from '{util_url}';"
+        "const mode = process.argv[1];"
+        "const val = JSON.parse(process.argv[2]);"
+        "if (mode === 'normalize') {"
+        "  console.log(JSON.stringify(normalizeTheme(val)));"
+        "} else if (mode === 'write_readback') {"
+        "  const map = new Map();"
+        "  const store = { getItem: (k) => (map.has(k) ? map.get(k) : null), setItem: (k, v) => map.set(k, String(v)) };"
+        "  const saved = persistTheme(val, store);"
+        "  console.log(JSON.stringify({ saved, raw: map.get(THEME_STORAGE_KEY), readBack: readStoredTheme(store) }));"
+        "} else if (mode === 'throwing_storage') {"
+        "  const badStore = { getItem: () => { throw new Error('SecurityError'); }, setItem: () => { throw new Error('QuotaExceeded'); } };"
+        "  console.log(JSON.stringify({ read: readStoredTheme(badStore), saved: persistTheme(val, badStore) }));"
+        "}"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script, mode, json.dumps(value)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def test_dark_mode_hover_contrast_theme_fouc_responsive_and_aria_contracts() -> None:
+    import re
+
+    # 1. Happy path + boundary + negative + write->read-back for theme.js
+    assert _run_theme_helper("normalize", "dark") == "dark"
+    assert _run_theme_helper("normalize", "light") == "light"
+    for invalid in (None, "", "auto", "DARK", 123, {}):
+        assert _run_theme_helper("normalize", invalid) == "light"
+
+    assert _run_theme_helper("write_readback", "dark") == {
+        "saved": "dark",
+        "raw": "dark",
+        "readBack": "dark",
+    }
+    assert _run_theme_helper("write_readback", "unexpected") == {
+        "saved": "light",
+        "raw": "light",
+        "readBack": "light",
+    }
+    assert _run_theme_helper("throwing_storage", "dark") == {
+        "read": "light",
+        "saved": "dark",
+    }
+
+    # 2. Anti-FOUC theme bootstrap in index.html & native color-scheme in index.css
+    index_html = (PROJECT_ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    index_css = (FRONTEND_SRC / "index.css").read_text(encoding="utf-8")
+    assert 'localStorage.getItem("yms-theme") === "dark"' in index_html
+    assert 'document.documentElement.classList.add("dark")' in index_html
+    assert "color-scheme: light;" in index_css
+    assert "html.dark" in index_css and "color-scheme: dark;" in index_css
+
+    # 3. Dark-mode hover contrast guard: no pastel hover:bg-* without dark:hover:bg-* in same class string
+    pastel_hover_re = re.compile(r"hover:bg-(?:indigo|purple|emerald|red|amber|sky)-(?:50|100|200)\b")
+    jsx_files = [
+        FRONTEND_SRC / "App.jsx",
+        *(FRONTEND_SRC / "components").glob("*.jsx"),
+    ]
+    for jsx_path in jsx_files:
+        src = jsx_path.read_text(encoding="utf-8")
+        for lineno, line in enumerate(src.splitlines(), start=1):
+            if pastel_hover_re.search(line):
+                assert "dark:hover:bg-" in line, (
+                    f"Pastel hover background without dark:hover:bg-* override at "
+                    f"{jsx_path.name}:{lineno}: {line.strip()}"
+                )
+
+    # 4. Responsive narrow-screen, IME Enter guard & ARIA parity across core views
+    app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
+    kb_view = (FRONTEND_SRC / "components" / "YmsCaseKnowledgeView.jsx").read_text(encoding="utf-8")
+    fdc_view = (FRONTEND_SRC / "components" / "FdcWorkbenchView.jsx").read_text(encoding="utf-8")
+    fdc_drawer = (FRONTEND_SRC / "components" / "FdcDrawer.jsx").read_text(encoding="utf-8")
+    registry_view = (FRONTEND_SRC / "components" / "AgentRegistryView.jsx").read_text(encoding="utf-8")
+
+    for token in (
+        "readStoredTheme",
+        "persistTheme",
+        'aria-label={isDark ? "切换亮色主题" : "切换暗色主题"}',
+        "aria-pressed={isDark}",
+        'role="tablist"',
+        'role="tab"',
+        'aria-selected={ymsSubTab === "diagnose"}',
+        'aria-label="基于当前证据链继续追问"',
+        'aria-label="选择驳回原因"',
+        "grid-cols-2 sm:grid-cols-3",
+        "ONNX: {health.onnx_ready ? \"Ready\" : \"Offline\"}",
+    ):
+        assert token in app_jsx
+
+    for token in (
+        'aria-label="检索 YMS 工艺知识库"',
+        'aria-label="筛选 YMS 案例"',
+        "!e.nativeEvent?.isComposing && !kbLoading",
+        'aria-pressed={caseTab === "active"}',
+        "aria-pressed={auditFilter === tab.id}",
+    ):
+        assert token in kb_view
+
+    for token in (
+        'role="tablist"',
+        'role="tab"',
+        'aria-selected={subTab === "diagnose"}',
+        'aria-pressed={fdcCaseTab === "active"}',
+        'aria-label="检索 FDC 维修手册与案例"',
+        'aria-label="筛选 FDC 案例"',
+        'aria-label="输入 FDC 排障问题"',
+        'aria-label="继续追问 FDC Agent"',
+        'aria-label="EE 复核依据"',
+        "!e.nativeEvent?.isComposing && !kbLoading",
+        'role="img"',
+    ):
+        assert token in fdc_view
+
+    assert 'role="img"' in fdc_drawer
+    assert 'data.latency_ms != null ? `${data.latency_ms} ms` : "--"' in fdc_drawer
+    assert "p-4 sm:p-6" in registry_view
+
+
+
 
 

@@ -589,11 +589,17 @@ export default function YmsCaseKnowledgeView({
             <input
               id="yms-kb-search"
               name="yms-kb-search"
+              aria-label="检索 YMS 工艺知识库"
               value={kbQuery}
               onChange={(e) => setKbQuery(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && loadKb(kbQuery)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.nativeEvent?.isComposing && !kbLoading) {
+                  e.preventDefault();
+                  loadKb(kbQuery);
+                }
+              }}
               placeholder="输入缺陷模式或工艺关键词（如 Edge-Ring 聚焦环 Scratch）"
-              className="flex-1 min-w-0 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs"
+              className="flex-1 min-w-0 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500"
             />
             <button
               type="button"
@@ -670,22 +676,24 @@ export default function YmsCaseKnowledgeView({
             <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
+                aria-pressed={caseTab === "active"}
                 onClick={() => setCaseTab("active")}
                 className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold transition ${
                   caseTab === "active"
                     ? "bg-emerald-600 text-white"
-                    : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+                    : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700"
                 }`}
               >
                 生效中 ({casesData?.active_count ?? activeCases.length})
               </button>
               <button
                 type="button"
+                aria-pressed={caseTab === "revoked"}
                 onClick={() => setCaseTab("revoked")}
                 className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold transition ${
                   caseTab === "revoked"
                     ? "bg-slate-700 text-white dark:bg-slate-600"
-                    : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+                    : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700"
                 }`}
               >
                 已作废 ({casesData?.revoked_count ?? revokedCases.length})
@@ -708,10 +716,11 @@ export default function YmsCaseKnowledgeView({
           <input
             id="yms-case-filter"
             name="yms-case-filter"
+            aria-label="筛选 YMS 案例"
             value={caseFilter}
             onChange={(e) => setCaseFilter(e.target.value)}
             placeholder="按案例号 / 缺陷模式 / 机台筛选..."
-            className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs"
+            className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500"
           />
 
           {actionMsg.text && (
@@ -779,7 +788,7 @@ export default function YmsCaseKnowledgeView({
                           type="button"
                           aria-expanded={isExpanded}
                           onClick={() => setExpandedId(isExpanded ? null : c.case_id)}
-                          className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 flex items-center gap-0.5"
+                          className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-0.5"
                         >
                           {isExpanded ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
                           {isExpanded ? "收起" : "全文"}
@@ -812,7 +821,7 @@ export default function YmsCaseKnowledgeView({
                             type="button"
                             onClick={() => handleRestore(c.case_id)}
                             disabled={actionBusy}
-                            className="px-2 py-0.5 rounded border border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 text-[11px] font-medium flex items-center gap-1 hover:bg-emerald-100"
+                            className="px-2 py-0.5 rounded border border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 text-[11px] font-medium flex items-center gap-1 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 disabled:opacity-50 disabled:cursor-not-allowed"
                           >
                             <ArchiveRestore className="w-3 h-3" />
                             恢复生效
@@ -884,7 +893,7 @@ export default function YmsCaseKnowledgeView({
                             }
                           }}
                           placeholder="输入作废原因（保留审计留痕 · Esc 取消）"
-                          className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[200px] bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 rounded px-2.5 py-1 text-xs"
+                          className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[200px] bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 rounded px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500"
                         />
                         <button
                           type="button"
@@ -1289,6 +1298,7 @@ export default function YmsCaseKnowledgeView({
               <button
                 type="button"
                 key={tab.id}
+                aria-pressed={auditFilter === tab.id}
                 onClick={() => {
                   setPinnedAnalysis(null);
                   setAuditFilter(tab.id);
@@ -1516,7 +1526,7 @@ export default function YmsCaseKnowledgeView({
                               aria-label="选择驳回原因"
                               value={rejectReason}
                               onChange={(e) => setRejectReason(e.target.value)}
-                              className="w-full sm:w-auto max-w-full bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 rounded px-2 py-1 text-[11px]"
+                              className="w-full sm:w-auto max-w-full bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 rounded px-2 py-1 text-[11px] text-slate-900 dark:text-slate-100"
                             >
                               {REJECT_REASONS.map((r) => (
                                 <option key={r} value={r}>

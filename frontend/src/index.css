@@ -3,6 +3,12 @@
 @tailwind utilities;
 
 @layer base {
+  html {
+    color-scheme: light;
+  }
+  html.dark {
+    color-scheme: dark;
+  }
   button:focus-visible,
   a:focus-visible,
   input:focus-visible,

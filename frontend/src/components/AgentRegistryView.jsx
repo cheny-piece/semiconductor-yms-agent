@@ -156,7 +156,7 @@ export default function AgentRegistryView({ hub, loading, onRefresh, onSelectAge
   const maxTokens = Math.max(100, ...recentTrend.map((t) => Number(t.total_tokens) || 0));
 
   return (
-    <div className="p-6 max-w-[1400px] mx-auto space-y-6">
+    <div className="p-4 sm:p-6 max-w-[1400px] mx-auto space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
@@ -256,7 +256,7 @@ export default function AgentRegistryView({ hub, loading, onRefresh, onSelectAge
                   </a>
                 )}
                 {(action.kind === "pluggable" || action.kind === "status") && (
-                  <span className="text-[11px] text-slate-400">{action.label}</span>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">{action.label}</span>
                 )}
               </div>
             </div>
@@ -506,44 +506,44 @@ export default function AgentRegistryView({ hub, loading, onRefresh, onSelectAge
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
             {bench.vision && (
               <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                <div className="text-[11px] text-slate-500">L1 大小模型视觉协同</div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">L1 大小模型视觉协同</div>
                 <div className="text-lg font-bold text-indigo-600 dark:text-indigo-400 mt-0.5">
                   省 {bench.vision.hybrid_onnx_plus_vlm?.vlm_call_reduction_pct}% 调用
                 </div>
-                <div className="text-[10px] text-slate-500 mt-0.5">
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
                   ONNX P50 {bench.vision.onnx_only?.p50_latency_ms}ms · 降延迟 {bench.vision.hybrid_onnx_plus_vlm?.latency_reduction_vs_pure_vlm_pct}%
                 </div>
               </div>
             )}
             {bench.commonality && (
               <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                <div className="text-[11px] text-slate-500">L2 30 批次共性归因</div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">L2 30 批次共性归因</div>
                 <div className="text-lg font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">
                   Top-1 {(Number(bench.commonality.top1_hit_rate || 0) * 100).toFixed(0)}%
                 </div>
-                <div className="text-[10px] text-slate-500 mt-0.5">
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
                   P95 延迟 {bench.commonality.p95_latency_ms}ms
                 </div>
               </div>
             )}
             {bench.sql && (
               <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                <div className="text-[11px] text-slate-500">L3 SQL 安全护栏</div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">L3 SQL 安全护栏</div>
                 <div className="text-lg font-bold text-sky-600 dark:text-sky-400 mt-0.5">
                   {(Number(bench.sql.security_guard?.block_rate || 0) * 100).toFixed(0)}% 拦截
                 </div>
-                <div className="text-[10px] text-slate-500 mt-0.5">
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
                   {bench.sql.security_guard?.blocked_cases ?? 0}/{bench.sql.security_guard?.total_adversarial_cases ?? 0} 恶意注入零泄露 · {((bench.sql.live_text2sql?.valid_execution_rate ?? 0) * 100).toFixed(0)}% 合法执行
                 </div>
               </div>
             )}
             {bench.e2e && (
               <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                <div className="text-[11px] text-slate-500">L4 端到端防幻觉</div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">L4 端到端防幻觉</div>
                 <div className="text-lg font-bold text-purple-600 dark:text-purple-400 mt-0.5">
                   {(Number(bench.e2e.zero_hallucination_rate || 0) * 100).toFixed(0)}% 零幻觉
                 </div>
-                <div className="text-[10px] text-slate-500 mt-0.5">
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
                   根因命中 {(Number(bench.e2e.root_cause_hit_rate || 0) * 100).toFixed(0)}% · 快路径 {(
                     (bench.e2e.details || []).find((d) => d.vision_route === "onnx_fast_pass")?.latency_ms ?? 1.5
                   )}ms
@@ -552,11 +552,11 @@ export default function AgentRegistryView({ hub, loading, onRefresh, onSelectAge
             )}
             {bench.load_test && (
               <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                <div className="text-[11px] text-slate-500">8 并发压测</div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">8 并发压测</div>
                 <div className="text-lg font-bold text-amber-600 dark:text-amber-400 mt-0.5">
                   {bench.load_test.qps} QPS
                 </div>
-                <div className="text-[10px] text-slate-500 mt-0.5">
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
                   错误率 {(Number(bench.load_test.error_rate || 0) * 100).toFixed(1)}% · P95 {bench.load_test.p95_ms}ms
                 </div>
               </div>

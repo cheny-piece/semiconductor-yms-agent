@@ -63,9 +63,9 @@ const MODE_ZH = {
 };
 
 const FDC_PRESETS = [
-  { label: "压力闭环 l2918", waferId: "l2918", q: "分析腔室压力闭环与节流阀异常根因", cls: "border-indigo-300 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 dark:border-indigo-500/40 dark:bg-indigo-500/15 dark:text-indigo-200" },
-  { label: "RF异常 l3118", waferId: "l3118", q: "分析 RF 功率/匹配器与 RFM/OES 异常根因", cls: "border-purple-300 bg-purple-50 text-purple-800 hover:bg-purple-100 dark:border-purple-500/40 dark:bg-purple-500/15 dark:text-purple-200" },
-  { label: "正常参考 l2901", waferId: "l2901", q: "确认该片晶圆是否健康正常", cls: "border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-200" },
+  { label: "压力闭环 l2918", waferId: "l2918", q: "分析腔室压力闭环与节流阀异常根因", cls: "border-indigo-300 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 dark:border-indigo-500/40 dark:bg-indigo-500/15 dark:text-indigo-200 dark:hover:bg-indigo-500/25" },
+  { label: "RF异常 l3118", waferId: "l3118", q: "分析 RF 功率/匹配器与 RFM/OES 异常根因", cls: "border-purple-300 bg-purple-50 text-purple-800 hover:bg-purple-100 dark:border-purple-500/40 dark:bg-purple-500/15 dark:text-purple-200 dark:hover:bg-purple-500/25" },
+  { label: "正常参考 l2901", waferId: "l2901", q: "确认该片晶圆是否健康正常", cls: "border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-200 dark:hover:bg-emerald-500/25" },
 ];
 
 const FDC_KB_QUICK_TAGS = ["Pressure", "Vat Valve", "RF 匹配", "He Press", "OES 光谱"];
@@ -121,7 +121,12 @@ function WaveformCard({ name, points, isDark, highlight }) {
         <span className="text-xs font-bold font-mono text-slate-800 dark:text-slate-100">{name}</span>
         <span className="text-[10px] text-slate-500 dark:text-slate-400">红=当前 · 绿虚=基线 (±2σ)</span>
       </div>
-      <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-36">
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        role="img"
+        aria-label={`${name} 传感器波形与 ±2σ 基线`}
+        className="w-full h-36"
+      >
         <rect
           x={pad.l}
           y={pad.t}
@@ -983,10 +988,12 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
 
   return (
     <div className="flex-1 flex flex-col">
-      <div className="border-b border-slate-200 dark:border-slate-800/80 bg-white dark:bg-slate-900/60 px-5 py-2 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5">
+      <div className="border-b border-slate-200 dark:border-slate-800/80 bg-white dark:bg-slate-900/60 px-3 sm:px-5 py-2 flex flex-wrap items-center justify-between gap-2">
+        <div role="tablist" aria-label="FDC 功能视图切换" className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
+            role="tab"
+            aria-selected={subTab === "diagnose"}
             onClick={() => setSubTab("diagnose")}
             className={`px-3 py-1 rounded-lg text-xs font-semibold transition ${
               subTab === "diagnose"
@@ -998,6 +1005,8 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={subTab === "kb_settings"}
             onClick={() => {
               setSubTab("kb_settings");
               loadKbAndSettings();
@@ -1034,7 +1043,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
       </div>
 
       {subTab === "kb_settings" && (
-        <div className="p-5 max-w-[1500px] w-full mx-auto grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <div className="p-3 sm:p-5 max-w-[1500px] w-full mx-auto grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5">
           {kbSettingsError && (
             <div
               role="alert"
@@ -1083,17 +1092,23 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                 <input
                   id="fdc-kb-search"
                   name="fdc-kb-search"
+                  aria-label="检索 FDC 维修手册与案例"
                   value={kbQuery}
                   onChange={(e) => setKbQuery(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && handleKbSearch()}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.nativeEvent?.isComposing && !kbLoading) {
+                      e.preventDefault();
+                      handleKbSearch();
+                    }
+                  }}
                   placeholder="输入故障现象或传感器名（如 Pressure Vat Valve RF Match）"
-                  className="flex-1 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs"
+                  className="flex-1 min-w-0 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500"
                 />
                 <button
                   type="button"
                   onClick={() => handleKbSearch()}
                   disabled={kbLoading || !kbQuery.trim()}
-                  className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold"
+                  className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold shrink-0"
                 >
                   {kbLoading ? "检索中..." : "检索"}
                 </button>
@@ -1135,9 +1150,10 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                   <BookOpen className="w-4 h-4 text-emerald-500" />
                   FDC Case Memory 案例库治理（热摘除 · 归档可恢复）
                 </h3>
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
+                    aria-pressed={fdcCaseTab === "active"}
                     onClick={() => {
                       setFdcCaseTab("active");
                       setShowAllFdcCases(false);
@@ -1145,13 +1161,14 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                     className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold transition ${
                       fdcCaseTab === "active"
                         ? "bg-emerald-600 text-white"
-                        : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+                        : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700"
                     }`}
                   >
                     生效中 ({fdcCases.length})
                   </button>
                   <button
                     type="button"
+                    aria-pressed={fdcCaseTab === "revoked"}
                     onClick={() => {
                       setFdcCaseTab("revoked");
                       setShowAllFdcCases(false);
@@ -1159,7 +1176,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                     className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold transition ${
                       fdcCaseTab === "revoked"
                         ? "bg-slate-700 text-white dark:bg-slate-600"
-                        : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+                        : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700"
                     }`}
                   >
                     已作废 ({fdcRevokedCases.length})
@@ -1179,10 +1196,11 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
               <input
                 id="fdc-case-filter"
                 name="fdc-case-filter"
+                aria-label="筛选 FDC 案例"
                 value={fdcCaseFilter}
                 onChange={(e) => setFdcCaseFilter(e.target.value)}
                 placeholder="按案例号 / 晶圆号 / 子系统筛选..."
-                className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs"
+                className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500"
               />
 
               {fdcCaseMsg.text && (
@@ -1200,13 +1218,13 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
               )}
 
               {filteredFdcCases.length === 0 ? (
-                <p className="text-xs text-slate-500 py-2">
+                <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400 border border-dashed border-slate-300 dark:border-slate-700 rounded-lg">
                   {fdcCaseFilter.trim()
                     ? `没有匹配「${fdcCaseFilter.trim()}」的案例，请清空筛选词查看全部。`
                     : fdcCaseTab === "active"
                     ? "暂无生效中的沉淀案例，可在单片诊断复核后点击「📌 沉淀案例」。"
                     : "暂无已作废的 FDC 案例。"}
-                </p>
+                </div>
               ) : (
                 <div className="space-y-2.5">
                   {displayedFdcCases.map((c) => {
@@ -1240,7 +1258,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                               type="button"
                               aria-expanded={isExpanded}
                               onClick={() => setExpandedFdcCase(isExpanded ? null : cid)}
-                              className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 flex items-center gap-0.5"
+                              className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-0.5"
                             >
                               {isExpanded ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
                               {isExpanded ? "收起" : "全文"}
@@ -1263,7 +1281,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                                   }
                                 }}
                                 disabled={fdcCaseBusy}
-                                className="px-2 py-0.5 rounded border border-red-300 dark:border-red-500/40 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 text-[11px] font-medium flex items-center gap-1 hover:bg-red-100 disabled:opacity-50 disabled:cursor-not-allowed"
+                                className="px-2 py-0.5 rounded border border-red-300 dark:border-red-500/40 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 text-[11px] font-medium flex items-center gap-1 hover:bg-red-100 dark:hover:bg-red-900/40 disabled:opacity-50 disabled:cursor-not-allowed"
                               >
                                 <Ban className="w-3 h-3" />
                                 作废下线
@@ -1273,7 +1291,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                                 type="button"
                                 onClick={() => handleFdcRestore(cid)}
                                 disabled={fdcCaseBusy}
-                                className="px-2 py-0.5 rounded border border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 text-[11px] font-medium flex items-center gap-1 hover:bg-emerald-100 disabled:opacity-50 disabled:cursor-not-allowed"
+                                className="px-2 py-0.5 rounded border border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 text-[11px] font-medium flex items-center gap-1 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 disabled:opacity-50 disabled:cursor-not-allowed"
                               >
                                 <ArchiveRestore className="w-3 h-3" />
                                 恢复生效
@@ -1318,7 +1336,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                                 }
                               }}
                               placeholder="输入作废原因（将保留归档快照并从索引摘除 · Esc 取消）"
-                              className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[200px] bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 rounded px-2.5 py-1 text-xs"
+                              className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[200px] bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 rounded px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500"
                             />
                             <button
                               type="button"
@@ -1383,12 +1401,12 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                   </div>
                 </div>
               )}
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
                   disabled={settingsBusy}
                   onClick={() => applyThresholdPreset("conservative")}
-                  className="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed text-xs font-medium"
+                  className="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 disabled:opacity-50 disabled:cursor-not-allowed text-xs font-medium"
                 >
                   保守低误报 (6.5σ)
                 </button>
@@ -1451,9 +1469,9 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
 
       {subTab === "diagnose" && (
         <>
-          <div className="border-b border-slate-200 dark:border-slate-800/80 bg-slate-100/70 dark:bg-slate-900/40 px-5 py-2 flex flex-wrap items-center gap-3">
-            <div className="flex items-center gap-2">
-              <label htmlFor="fdc-wafer-select" className="text-xs font-medium text-slate-600 dark:text-slate-400">
+          <div className="border-b border-slate-200 dark:border-slate-800/80 bg-slate-100/70 dark:bg-slate-900/40 px-3 sm:px-5 py-2 flex flex-wrap items-center gap-2.5 sm:gap-3">
+            <div className="flex items-center gap-2 min-w-0 max-w-full">
+              <label htmlFor="fdc-wafer-select" className="text-xs font-medium text-slate-600 dark:text-slate-400 shrink-0">
                 告警晶圆
               </label>
               <select
@@ -1461,7 +1479,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                 name="fdc-wafer-select"
                 value={selectedWafer}
                 onChange={(e) => setSelectedWafer(e.target.value)}
-                className="max-w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+                className="min-w-0 max-w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
               >
                 {alarms.map((a) => (
                   <option key={a.wafer_id} value={a.wafer_id}>
@@ -1518,14 +1536,14 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
             <div
               role="alert"
               aria-live="assertive"
-              className="mx-5 mt-4 p-3 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-300 dark:border-red-500/40 text-xs text-red-700 dark:text-red-200 flex items-center gap-2"
+              className="mx-3 sm:mx-5 mt-4 p-3 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-300 dark:border-red-500/40 text-xs text-red-700 dark:text-red-200 flex items-center gap-2"
             >
               <AlertTriangle className="w-4 h-4 shrink-0" />
               {err}
             </div>
           )}
 
-          <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-5 p-5 max-w-[1600px] w-full mx-auto">
+          <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5 p-3 sm:p-5 max-w-[1600px] w-full mx-auto">
             <section className="lg:col-span-6 flex flex-col gap-4">
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 shadow-sm">
@@ -1831,6 +1849,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                   <input
                     id="fdc-question-input"
                     name="fdc-question-input"
+                    aria-label="输入 FDC 排障问题"
                     value={question}
                     onChange={(e) => setQuestion(e.target.value)}
                     onKeyDown={(e) => {
@@ -1839,7 +1858,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                         runSseAnalysis();
                       }
                     }}
-                    className="flex-1 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+                    className="flex-1 min-w-0 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
                     placeholder="输入想让 FDC Agent 重点排查的问题..."
                   />
                   <button
@@ -1865,9 +1884,9 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
               )}
 
               {analysisResult ? (
-                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 shadow-sm space-y-4">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-sm space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="text-sm font-bold text-slate-900 dark:text-slate-100">
                         FDC 排障结论（{analysisResult.wafer_id || selectedWafer}）
                       </span>
@@ -1978,6 +1997,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                         <input
                           id="fdc-followup-input"
                           name="fdc-followup-input"
+                          aria-label="继续追问 FDC Agent"
                           value={followupInput}
                           onChange={(e) => setFollowupInput(e.target.value)}
                           onKeyDown={(e) => {
@@ -1987,13 +2007,13 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                             }
                           }}
                           placeholder="例如：更换部件后需要跑几片控片？"
-                          className="flex-1 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+                          className="flex-1 min-w-0 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
                         />
                         <button
                           type="button"
                           onClick={handleFollowup}
                           disabled={followupBusy || !followupInput.trim()}
-                          className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-medium"
+                          className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 dark:bg-indigo-600 dark:hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-medium shrink-0"
                         >
                           {followupBusy ? "追问中..." : "追问"}
                         </button>
@@ -2007,9 +2027,10 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                         <input
                           id="fdc-review-note"
                           name="fdc-review-note"
+                          aria-label="EE 复核依据"
                           value={reviewNote}
                           onChange={(e) => setReviewNote(e.target.value)}
-                          className="flex-1 min-w-[180px] bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+                          className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[180px] bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
                           placeholder="EE 复核依据..."
                         />
                         <button

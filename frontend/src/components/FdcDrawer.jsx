@@ -43,7 +43,12 @@ function MiniSparkline({ name, points }) {
         <span className="font-mono font-bold text-slate-800 dark:text-slate-100">{name}</span>
         <span className="text-slate-500 dark:text-slate-400">红=异常 · 绿带=±2σ基线</span>
       </div>
-      <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-20">
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        role="img"
+        aria-label={`${name} 传感器异常波形与 ±2σ 基线`}
+        className="w-full h-20"
+      >
         <path d={bandPath} fill="rgba(16,185,129,0.18)" />
         <path d={refPath} fill="none" stroke="#10b981" strokeWidth="1.2" strokeDasharray="3 2" />
         <path d={valPath} fill="none" stroke="#ef4444" strokeWidth="1.8" />
@@ -252,21 +257,21 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
             <>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">关联 FDC 晶圆</div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">关联 FDC 晶圆</div>
                   <div className="text-sm font-bold font-mono text-indigo-700 dark:text-indigo-300 mt-0.5">
                     {data.fdc_wafer_id || "-"}
                   </div>
                 </div>
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">机台健康指数</div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">机台健康指数</div>
                   <div className="text-sm font-bold text-red-600 dark:text-red-400 mt-0.5">
                     {data.health_index != null ? Number(data.health_index).toFixed(1) : "--"}
                   </div>
                 </div>
-                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">跨服务延迟</div>
+                <div className="col-span-2 sm:col-span-1 p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">跨服务延迟</div>
                   <div className="text-sm font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">
-                    {data.latency_ms} ms
+                    {data.latency_ms != null ? `${data.latency_ms} ms` : "--"}
                   </div>
                 </div>
               </div>
@@ -318,7 +323,7 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
                         <div>
                           <span className="font-mono font-bold text-red-800 dark:text-red-300">{s.variable}</span>
                           {s.subsystem && (
-                            <span className="ml-2 text-slate-500">{SUBSYSTEM_ZH[s.subsystem] || s.subsystem}</span>
+                            <span className="ml-2 text-slate-500 dark:text-slate-400">{SUBSYSTEM_ZH[s.subsystem] || s.subsystem}</span>
                           )}
                         </div>
                         <div className="flex items-center gap-2 font-mono text-[11px]">
@@ -356,7 +361,7 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
         </div>
 
         <div className="px-4 sm:px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-50 dark:bg-slate-950">
-          <span className="text-[11px] text-slate-500">证据契约：FDC-01 · 按 Esc 关闭</span>
+          <span className="text-[11px] text-slate-500 dark:text-slate-400">证据契约：FDC-01 · 按 Esc 关闭</span>
           <button
             type="button"
             disabled={!canOpenWithWafer}
