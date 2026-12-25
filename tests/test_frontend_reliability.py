@@ -62,9 +62,9 @@ def test_parse_wafer_csv_local_matches_backend_across_happy_boundary_and_error()
     assert local_coord["waferMap"] == backend_coord
     assert local_coord["yieldPct"] == 66.7  # 2 pass / 3 active dies
 
-    # 3. Boundary: all-zero map yields 0%, oversized > maxDim returns null
-    all_zero = _run_parse_wafer_csv_local("0,0\n0,0\n")
-    assert all_zero == {"waferMap": [[0, 0], [0, 0]], "yieldPct": 0}
+    # 3. Boundary: all-zero map (no active dies) returns null to match backend 422 guard; oversized > maxDim returns null
+    assert _run_parse_wafer_csv_local("0,0\n0,0\n") is None
+    assert _run_parse_wafer_csv_local("x,y,status\n0,0,0\n1,0,0\n") is None
     assert _run_parse_wafer_csv_local("1,1,1\n1,1,1\n", max_dim=2) is None
 
     # 4. Negative / user misoperation: empty, FDC sensor CSV, non-numeric matrix
@@ -1479,6 +1479,224 @@ def test_dark_mode_hover_contrast_theme_fouc_responsive_and_aria_contracts() -> 
     assert 'role="img"' in fdc_drawer
     assert 'data.latency_ms != null ? `${data.latency_ms} ms` : "--"' in fdc_drawer
     assert "p-4 sm:p-6" in registry_view
+
+
+def _run_sse_helper(mode: str, payload) -> object:
+    node = _find_node()
+    if not node:
+        pytest.skip("Node.js runtime not found")
+    util_url = (FRONTEND_SRC / "utils" / "sse.js").resolve().as_uri()
+    script = (
+        f"import {{ consumeSseBuffer, readSseStream }} from '{util_url}';"
+        "const mode = process.argv[1];"
+        "const payload = JSON.parse(process.argv[2]);"
+        "if (mode === 'chunks') {"
+        "  const events = [];"
+        "  let buf = '';"
+        "  for (const ch of payload.chunks) {"
+        "    buf = consumeSseBuffer(buf + ch, (event, data) => events.push({ event, data }), false);"
+        "  }"
+        "  if (payload.flush !== false) {"
+        "    buf = consumeSseBuffer(buf, (event, data) => events.push({ event, data }), true);"
+        "  }"
+        "  console.log(JSON.stringify({ events, remainder: buf }));"
+        "} else if (mode === 'stream') {"
+        "  const encoder = new TextEncoder();"
+        "  const rawBytes = encoder.encode(payload.text);"
+        "  const splitAt = payload.splitAt || Math.floor(rawBytes.length / 2);"
+        "  const parts = [rawBytes.slice(0, splitAt), rawBytes.slice(splitAt)];"
+        "  let idx = 0;"
+        "  const stream = new ReadableStream({"
+        "    pull(controller) {"
+        "      if (idx < parts.length) controller.enqueue(parts[idx++]);"
+        "      else controller.close();"
+        "    }"
+        "  });"
+        "  const events = [];"
+        "  const stopAfter = payload.stopAfter ?? null;"
+        "  await readSseStream("
+        "    { body: stream },"
+        "    (event, data) => events.push({ event, data }),"
+        "    () => stopAfter !== null && events.length >= stopAfter"
+        "  );"
+        "  console.log(JSON.stringify({ events }));"
+        "} else if (mode === 'missing_body') {"
+        "  try {"
+        "    await readSseStream({}, () => {});"
+        "    console.log(JSON.stringify({ threw: false }));"
+        "  } catch (e) {"
+        "    console.log(JSON.stringify({ threw: true, message: String(e.message || e) }));"
+        "  }"
+        "}"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script, mode, json.dumps(payload)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def test_shared_sse_parser_all_zero_csv_guard_and_cross_panel_sync_contracts(tmp_path, monkeypatch) -> None:
+    from dataclasses import replace
+    from app.analytics.duckdb_store import YmsDuckDBStore
+    from app.config import get_settings
+
+    # 1. Happy path: CRLF (\r\n\r\n), chunk split right between \r and \n, multi-line data, and EOF flush
+    crlf_res = _run_sse_helper(
+        "chunks",
+        {
+            "chunks": [
+                ": keep-alive ping\r\n\r\n",
+                'event: stage\r\ndata: {"message":"步骤1"}\r',
+                '\n\r\nevent: classify\r\ndata: {"top1":\r\ndata: "Edge-Ring"}\r\n\r\n',
+                'event: done\r\ndata: {"analysis_id":"YMS-EOF-1"}',  # no trailing blank line -> delivered on flush
+            ],
+            "flush": True,
+        },
+    )
+    assert crlf_res["remainder"] == ""
+    assert crlf_res["events"] == [
+        {"event": "stage", "data": {"message": "步骤1"}},
+        {"event": "classify", "data": {"top1": "Edge-Ring"}},
+        {"event": "done", "data": {"analysis_id": "YMS-EOF-1"}},
+    ]
+
+    # 2. Boundary: multi-byte UTF-8 Chinese split mid-character across ReadableStream chunks + early stop
+    utf8_sse = (
+        'event: stage\r\ndata: {"message":"边缘环聚焦环检测"}\r\n\r\n'
+        'event: done\r\ndata: {"ok":true}'
+    )
+    # Split right inside the multi-byte UTF-8 sequence of "边"
+    split_pos = utf8_sse.encode("utf-8").index("边".encode("utf-8")) + 1
+    stream_res = _run_sse_helper("stream", {"text": utf8_sse, "splitAt": split_pos})
+    assert stream_res["events"] == [
+        {"event": "stage", "data": {"message": "边缘环聚焦环检测"}},
+        {"event": "done", "data": {"ok": True}},
+    ]
+    stopped_res = _run_sse_helper("stream", {"text": utf8_sse, "splitAt": split_pos, "stopAfter": 1})
+    assert stopped_res["events"] == [{"event": "stage", "data": {"message": "边缘环聚焦环检测"}}]
+
+    # 3. Negative: malformed JSON skipped safely, missing body throws readable error, all-zero CSV rejected
+    bad_json_res = _run_sse_helper(
+        "chunks",
+        {
+            "chunks": [
+                "event: stage\ndata: {not-json}\n\n",
+                'data: {"stage":"done","ok":true}\n\n',
+            ],
+            "flush": True,
+        },
+    )
+    assert bad_json_res["events"] == [{"event": "message", "data": {"stage": "done", "ok": True}}]
+    missing_body_res = _run_sse_helper("missing_body", {})
+    assert missing_body_res["threw"] is True and "SSE" in missing_body_res["message"]
+
+    # 4. Write -> Read-Back: backend SSE stream (converted to CRLF without trailing blank line) -> Node sse.js -> review -> read-back
+    db_path = tmp_path / "sse_sync_loop.db"
+    sdb = YmsSqliteStore(db_path)
+    cfg = replace(
+        get_settings(),
+        sqlite_path=db_path,
+        deepseek_api_key="",
+        vlm_api_key="",
+        vision_vlm_enabled=False,
+    )
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+    monkeypatch.setattr(
+        main_mod.YmsDuckDBStore,
+        "from_settings",
+        lambda _cfg=None: YmsDuckDBStore(PROJECT_ROOT / "data" / "yms_analytics.duckdb"),
+    )
+    client = TestClient(app)
+
+    # All-zero CSV rejected with 422 on backend AND null on frontend waferCsv.js
+    zero_csv = "0,0,0\n0,0,0\n0,0,0\n"
+    assert _run_parse_wafer_csv_local(zero_csv) is None
+    zero_resp = client.post(
+        "/api/yms/analyses/stream",
+        json={"csv_text": zero_csv, "wafer_id": "ALL-ZERO-W01"},
+    )
+    assert zero_resp.status_code == 422
+
+    # Valid anomalous CSV -> stream -> parse via Node sse.js under CRLF + stripped trailing delimiter -> review -> read-back
+    edge_csv = "\n".join(
+        [
+            "2,2,2,2,2,2",
+            "2,1,1,1,1,2",
+            "2,1,1,1,1,2",
+            "2,1,1,1,1,2",
+            "2,1,1,1,1,2",
+            "2,2,2,2,2,2",
+        ]
+    )
+    assert _run_parse_wafer_csv_local(edge_csv) is not None
+    with client.stream(
+        "POST",
+        "/api/yms/analyses/stream",
+        json={"csv_text": edge_csv, "wafer_id": "SSE-SYNC-W01", "lot_id": "CUSTOM_UPLOAD"},
+    ) as resp:
+        assert resp.status_code == 200
+        raw_sse = "".join(resp.iter_text())
+
+    crlf_no_tail = raw_sse.replace("\n", "\r\n").rstrip("\r\n")
+    parsed_real = _run_sse_helper("stream", {"text": crlf_no_tail, "splitAt": max(1, len(crlf_no_tail) // 3)})
+    done_events = [e for e in parsed_real["events"] if e["event"] == "done"]
+    assert len(done_events) == 1
+    aid = done_events[0]["data"]["analysis_id"]
+    assert aid
+
+    rev = client.post(f"/api/yms/analyses/{aid}/review", json={"decision": "confirmed"})
+    assert rev.status_code == 200
+    assert client.get(f"/api/yms/analyses/{aid}").json()["status"] == "confirmed"
+    cases = client.get("/api/yms/cases?status=active").json()["cases"]
+    assert any(c["analysis_id"] == aid for c in cases)
+
+    # 5. Frontend contracts for YMS-P1-18
+    app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
+    fdc_view = (FRONTEND_SRC / "components" / "FdcWorkbenchView.jsx").read_text(encoding="utf-8")
+    kb_view = (FRONTEND_SRC / "components" / "YmsCaseKnowledgeView.jsx").read_text(encoding="utf-8")
+
+    for token in (
+        'import { readSseStream } from "./utils/sse.js"',
+        "await readSseStream(",
+        "fdcJumpSeq",
+        "targetJumpSeq={fdcJumpSeq}",
+        "handleExternalAnalysisReviewed",
+        "onAnalysisReviewed={handleExternalAnalysisReviewed}",
+        "externalReviewSync={workbenchReviewSync}",
+        "doneDataRef",
+    ):
+        assert token in app_jsx
+    assert "function parseSseBuffer(" not in app_jsx
+    assert app_jsx.count('setStageMsg("")') >= 6
+
+    for token in (
+        'import { readSseStream } from "../utils/sse.js"',
+        "await readSseStream(",
+        "targetJumpSeq = 0",
+        "waferReloadTick",
+        "uploadedWafer",
+        "selectedWaferRef",
+        "skipNextWaferResetRef",
+        "detailBeforeUpload",
+        "[已上传]",
+        "（当前晶圆）",
+    ):
+        assert token in fdc_view
+    assert 'buf.split("\\n\\n")' not in fdc_view
+
+    for token in (
+        "onAnalysisReviewed",
+        "externalReviewSync",
+        "if (auditBusyId) return;",
+        "onAnalysisReviewed?.(analysisId, decision",
+    ):
+        assert token in kb_view
+
 
 
 

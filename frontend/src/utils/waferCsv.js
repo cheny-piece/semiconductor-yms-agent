@@ -128,7 +128,8 @@ export function parseWaferCsvLocal(csvText, maxDim = 128, maxCoordRows = maxDim 
     }
   }
   const totalDies = passCount + failCount;
-  const yieldPct = totalDies > 0 ? Number(((passCount / totalDies) * 100).toFixed(1)) : 0;
+  if (totalDies === 0) return null;
+  const yieldPct = Number(((passCount / totalDies) * 100).toFixed(1));
 
   return { waferMap: grid, yieldPct };
 }

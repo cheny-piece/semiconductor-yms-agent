@@ -61,6 +61,8 @@ export default function YmsCaseKnowledgeView({
   onRefreshCases,
   active = true,
   onOpenAnalysisInWorkbench,
+  onAnalysisReviewed,
+  externalReviewSync,
 }) {
   const [caseTab, setCaseTab] = useState("active");
   const [caseFilter, setCaseFilter] = useState("");
@@ -327,6 +329,33 @@ export default function YmsCaseKnowledgeView({
     };
   }, [active]);
 
+  useEffect(() => {
+    if (!externalReviewSync?.analysisId || !externalReviewSync?.decision) return;
+    const { analysisId, decision, rejectionReason, caseId } = externalReviewSync;
+    setRecentAnalyses((prev) =>
+      prev.map((a) =>
+        a.analysis_id === analysisId
+          ? {
+              ...a,
+              status: decision,
+              rejection_reason: decision === "rejected" ? rejectionReason : null,
+              linked_case_id: decision === "confirmed" ? caseId || a.linked_case_id : null,
+            }
+          : a
+      )
+    );
+    setPinnedAnalysis((prev) =>
+      prev && prev.analysis_id === analysisId
+        ? {
+            ...prev,
+            status: decision,
+            rejection_reason: decision === "rejected" ? rejectionReason : null,
+            linked_case_id: decision === "confirmed" ? caseId || prev.linked_case_id : null,
+          }
+        : prev
+    );
+  }, [externalReviewSync]);
+
   const allCases = casesData?.cases || [];
   const activeCases = allCases.filter((c) => (c.status || "active") === "active");
   const revokedCases = allCases.filter((c) => c.status === "revoked");
@@ -391,6 +420,7 @@ export default function YmsCaseKnowledgeView({
   };
 
   const handleInlineReview = async (analysisId, decision) => {
+    if (auditBusyId) return;
     setAuditBusyId(analysisId);
     setAuditActionMsg({ text: "", isError: false });
     try {
@@ -431,11 +461,15 @@ export default function YmsCaseKnowledgeView({
                   ...prev,
                   status: decision,
                   rejection_reason: decision === "rejected" ? rejectReason : null,
-                  linked_case_id: decision === "confirmed" ? d.case_id || prev.linked_case_id : prev.linked_case_id,
+                  linked_case_id: decision === "confirmed" ? d.case_id || prev.linked_case_id : null,
                 }
               : prev
           );
         }
+        onAnalysisReviewed?.(analysisId, decision, {
+          caseId: d.case_id || null,
+          rejectionReason: decision === "rejected" ? rejectReason : null,
+        });
         setRejectTargetId(null);
         await Promise.all([loadRecentAnalyses(auditFilter), onRefreshCases()]);
         if (kbSearched) await loadKb(kbQuery);

@@ -36,6 +36,7 @@ import { InlineBoldText } from "./utils/formatText.jsx";
 import { extractReplayFromTrace, extractWaferMapFromTrace } from "./utils/traceReplay.js";
 import { readHttpError } from "./utils/httpError.js";
 import { persistTheme, readStoredTheme } from "./utils/theme.js";
+import { readSseStream } from "./utils/sse.js";
 
 const ROUTE_BADGE = {
   onnx_fast_pass: {
@@ -102,27 +103,6 @@ const QUICK_DEMOS = [
     accent: "border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-200 dark:hover:bg-emerald-500/25",
   },
 ];
-
-function parseSseBuffer(buffer, onEvent) {
-  const parts = buffer.split("\n\n");
-  const remainder = parts.pop() || "";
-  for (const part of parts) {
-    let eventName = "message";
-    let dataLines = [];
-    for (const line of part.split("\n")) {
-      if (line.startsWith("event:")) eventName = line.slice(6).trim();
-      else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
-    }
-    if (dataLines.length) {
-      try {
-        onEvent(eventName, JSON.parse(dataLines.join("\n")));
-      } catch {
-        // ignore partial JSON
-      }
-    }
-  }
-  return remainder;
-}
 
 function ToolCallCard({ tc }) {
   const [expanded, setExpanded] = useState(false);
@@ -228,6 +208,8 @@ export default function App() {
   );
   const [fdcDrawerTarget, setFdcDrawerTarget] = useState(null);
   const [fdcTargetWaferId, setFdcTargetWaferId] = useState("");
+  const [fdcJumpSeq, setFdcJumpSeq] = useState(0);
+  const [workbenchReviewSync, setWorkbenchReviewSync] = useState(null);
 
   const [health, setHealth] = useState(null);
   const [hubSummary, setHubSummary] = useState(null);
@@ -269,6 +251,8 @@ export default function App() {
   const followupAbortRef = useRef(null);
   const reviewAbortRef = useRef(null);
   const hubAbortRef = useRef(null);
+  const doneDataRef = useRef(null);
+  doneDataRef.current = doneData;
 
   useEffect(() => {
     return () => {
@@ -461,14 +445,9 @@ export default function App() {
       if (!resp.ok) {
         throw new Error(await readHttpError(resp));
       }
-      const reader = resp.body.getReader();
-      const decoder = new TextDecoder("utf-8");
-      let buffer = "";
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done || abortRef.current !== controller) break;
-        buffer += decoder.decode(value, { stream: true });
-        buffer = parseSseBuffer(buffer, (eventName, data) => {
+      await readSseStream(
+        resp,
+        (eventName, data) => {
           if (abortRef.current !== controller) return;
           if (eventName === "stage") setStageMsg(data.message || "");
           else if (eventName === "classify") setClassifyData(data);
@@ -482,18 +461,22 @@ export default function App() {
             setStageMsg("");
           } else if (eventName === "error") {
             setErrorMsg(data.error || "分析流发生错误");
+            setStageMsg("");
           }
-        });
-      }
+        },
+        () => abortRef.current !== controller
+      );
     } catch (e) {
       if (abortRef.current !== controller) return;
       if (e.name === "AbortError") setErrorMsg("分析请求超时或已中止。");
       else setErrorMsg(String(e.message || e));
+      setStageMsg("");
     } finally {
       clearTimeout(timeoutId);
       if (abortRef.current === controller) {
         abortRef.current = null;
         setRunning(false);
+        setStageMsg("");
       }
     }
   };
@@ -725,8 +708,17 @@ export default function App() {
         }
         return;
       }
+      const d = await resp.json().catch(() => ({}));
       if (reviewAbortRef.current !== controller) return;
       setReviewStatus(decision);
+      setDoneData((prev) => (prev && prev.analysis_id === aid ? { ...prev, status: decision } : prev));
+      setWorkbenchReviewSync({
+        analysisId: aid,
+        decision,
+        caseId: d.case_id || null,
+        rejectionReason: decision === "rejected" ? rejectReason : null,
+        seq: Date.now(),
+      });
       setShowRejectBox(false);
       refreshCases();
     } catch (e) {
@@ -737,6 +729,18 @@ export default function App() {
         reviewAbortRef.current = null;
         setReviewBusy(false);
       }
+    }
+  };
+
+  const handleExternalAnalysisReviewed = (analysisId, decision) => {
+    if (!analysisId || !decision) return;
+    setDoneData((prev) => {
+      if (!prev || prev.analysis_id !== analysisId) return prev;
+      return { ...prev, status: decision };
+    });
+    if (doneDataRef.current?.analysis_id === analysisId) {
+      setReviewStatus(decision);
+      setShowRejectBox(false);
     }
   };
 
@@ -894,6 +898,7 @@ export default function App() {
             isDark={isDark}
             active={activeView === "fdc"}
             targetWaferId={fdcTargetWaferId}
+            targetJumpSeq={fdcJumpSeq}
           />
         </div>
 
@@ -959,6 +964,8 @@ export default function App() {
               onRefreshCases={refreshCases}
               active={activeView === "yms" && ymsSubTab === "kb_cases"}
               onOpenAnalysisInWorkbench={handleOpenAnalysisInWorkbench}
+              onAnalysisReviewed={handleExternalAnalysisReviewed}
+              externalReviewSync={workbenchReviewSync}
             />
           </div>
 
@@ -1521,7 +1528,10 @@ export default function App() {
         target={fdcDrawerTarget}
         onClose={() => setFdcDrawerTarget(null)}
         onOpenFullFdc={(wid) => {
-          if (wid) setFdcTargetWaferId(wid);
+          if (wid) {
+            setFdcTargetWaferId(wid);
+            setFdcJumpSeq((n) => n + 1);
+          }
           setActiveView("fdc");
         }}
       />

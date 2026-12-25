@@ -28,6 +28,7 @@ import { InlineBoldText } from "../utils/formatText.jsx";
 import { encodeUtf8ToBase64 } from "../utils/base64.js";
 import { readHttpError } from "../utils/httpError.js";
 import { sanitizeWaveformPoints } from "../utils/waveformSanitize.js";
+import { readSseStream } from "../utils/sse.js";
 
 const SUBSYSTEM_ZH = {
   vacuum_pressure: "真空压力子系统",
@@ -155,11 +156,13 @@ function WaveformCard({ name, points, isDark, highlight }) {
   );
 }
 
-export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
+export default function FdcWorkbenchView({ isDark, active, targetWaferId, targetJumpSeq = 0 }) {
   const [subTab, setSubTab] = useState("diagnose");
   const [initialized, setInitialized] = useState(false);
   const [alarms, setAlarms] = useState([]);
   const [selectedWafer, setSelectedWafer] = useState("");
+  const [waferReloadTick, setWaferReloadTick] = useState(0);
+  const [uploadedWafer, setUploadedWafer] = useState(null);
   const [detail, setDetail] = useState(null);
   const [extraChannel, setExtraChannel] = useState(null);
   const [selectedChannelVar, setSelectedChannelVar] = useState("");
@@ -205,6 +208,9 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
   const fileInputRef = useRef(null);
   const abortRef = useRef(null);
   const streamingWaferRef = useRef(null);
+  const selectedWaferRef = useRef(selectedWafer);
+  selectedWaferRef.current = selectedWafer;
+  const skipNextWaferResetRef = useRef(null);
   const channelAbortRef = useRef(null);
   const uploadDetailAbortRef = useRef(null);
   const kbSettingsAbortRef = useRef(null);
@@ -427,16 +433,22 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
     }
   }, [active, initialized]);
 
-  // Honor cross-service wafer jump from YMS FdcDrawer
+  // Honor cross-service wafer jump from YMS FdcDrawer (including repeated jumps to same wafer)
   useEffect(() => {
     if (targetWaferId) {
+      skipNextWaferResetRef.current = null;
       setSelectedWafer(targetWaferId);
+      setWaferReloadTick((t) => t + 1);
       setSubTab("diagnose");
     }
-  }, [targetWaferId]);
+  }, [targetWaferId, targetJumpSeq]);
 
   useEffect(() => {
     if (!selectedWafer) return;
+    if (skipNextWaferResetRef.current && skipNextWaferResetRef.current === selectedWafer) {
+      skipNextWaferResetRef.current = null;
+      return undefined;
+    }
     abortAnalysisActions();
     if (channelAbortRef.current) {
       channelAbortRef.current.abort();
@@ -477,7 +489,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
         if (e.name !== "AbortError") setErr(`加载晶圆失败: ${e.message}`);
       });
     return () => controller.abort();
-  }, [selectedWafer]);
+  }, [selectedWafer, waferReloadTick]);
 
   const inspectChannel = async (varName) => {
     if (channelAbortRef.current) {
@@ -562,41 +574,28 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
         signal: controller.signal,
       });
       if (!resp.ok) throw new Error(await readHttpError(resp));
-      const reader = resp.body.getReader();
-      const decoder = new TextDecoder("utf-8");
-      let buf = "";
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done || abortRef.current !== controller) break;
-        buf += decoder.decode(value, { stream: true });
-        const parts = buf.split("\n\n");
-        buf = parts.pop() || "";
-        for (const p of parts) {
-          if (abortRef.current !== controller) break;
-          const line = p.split("\n").find((l) => l.startsWith("data:"));
-          if (!line) continue;
-          try {
-            const evt = JSON.parse(line.slice(5).trim());
-            if (evt.stage === "detect") {
-              setStageMsg(`确定性 FDC 检测完成：健康度 ${evt.health_index} · Top1 ${evt.top1}`);
-            } else if (evt.stage === "retrieve") {
-              setStageMsg(`混合 RAG 检索命中 ${evt.evidence_count} 条维修手册/案例证据...`);
-            } else if (evt.stage === "generate") {
-              setStageMsg("FDC 5 工具 Agent 正在自主求证与生成排障报告...");
-            } else if (evt.stage === "tool_call") {
-              setToolTrace((prev) => [...prev, evt]);
-            } else if (evt.stage === "done") {
-              setAnalysisResult(evt.result);
-              setStageMsg("");
-            } else if (evt.stage === "error") {
-              setErr(evt.message || "FDC 流式分析失败");
-              setStageMsg("");
-            }
-          } catch {
-            // ignore
+      await readSseStream(
+        resp,
+        (_eventName, evt) => {
+          if (abortRef.current !== controller || !evt || typeof evt !== "object") return;
+          if (evt.stage === "detect") {
+            setStageMsg(`确定性 FDC 检测完成：健康度 ${evt.health_index} · Top1 ${evt.top1}`);
+          } else if (evt.stage === "retrieve") {
+            setStageMsg(`混合 RAG 检索命中 ${evt.evidence_count} 条维修手册/案例证据...`);
+          } else if (evt.stage === "generate") {
+            setStageMsg("FDC 5 工具 Agent 正在自主求证与生成排障报告...");
+          } else if (evt.stage === "tool_call") {
+            setToolTrace((prev) => [...prev, evt]);
+          } else if (evt.stage === "done") {
+            setAnalysisResult(evt.result);
+            setStageMsg("");
+          } else if (evt.stage === "error") {
+            setErr(evt.message || "FDC 流式分析失败");
+            setStageMsg("");
           }
-        }
-      }
+        },
+        () => abortRef.current !== controller
+      );
     } catch (e) {
       if (abortRef.current !== controller) return;
       if (e.name === "AbortError") {
@@ -611,11 +610,13 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
         abortRef.current = null;
         streamingWaferRef.current = null;
         setStreaming(false);
+        setStageMsg("");
       }
     }
   };
 
   const handlePreset = (p) => {
+    skipNextWaferResetRef.current = null;
     setSelectedWafer(p.waferId);
     setQuestion(p.q);
     runSseAnalysis(p.waferId, p.q);
@@ -636,6 +637,9 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
     reader.onload = async () => {
       const text = String(reader.result || "");
       const b64 = encodeUtf8ToBase64(text);
+      const detailBeforeUpload = detail;
+      let uploadAcceptedByServer = false;
+      let detectedUploadedWaferId = null;
 
       // 1. Instant local CSV preview (<5ms) so waveforms render IMMEDIATELY before LLM finishes
       try {
@@ -708,70 +712,72 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
           signal: controller.signal,
         });
         if (!resp.ok) throw new Error(await readHttpError(resp));
-        const streamReader = resp.body.getReader();
-        const decoder = new TextDecoder("utf-8");
-        let buf = "";
-        while (true) {
-          const { done, value } = await streamReader.read();
-          if (done || abortRef.current !== controller) break;
-          buf += decoder.decode(value, { stream: true });
-          const parts = buf.split("\n\n");
-          buf = parts.pop() || "";
-          for (const p of parts) {
-            if (abortRef.current !== controller) break;
-            const line = p.split("\n").find((l) => l.startsWith("data:"));
-            if (!line) continue;
-            try {
-              const evt = JSON.parse(line.slice(5).trim());
-              if (evt.stage === "detect") {
-                setStageMsg(`上传检测完成：健康度 ${evt.health_index} · Top1 ${evt.top1}`);
-                setDetail((prev) => ({
-                  ...(prev || {}),
-                  wafer_id: evt.wafer_id || `upload:${file.name}`,
-                  detection: {
-                    ...(prev?.detection || {}),
-                    health_index: evt.health_index,
-                    max_abs_z: evt.max_abs_z,
-                    is_anomaly: evt.is_anomaly,
-                  },
-                }));
-              } else if (evt.stage === "retrieve") {
-                setStageMsg(`混合 RAG 检索命中 ${evt.evidence_count} 条维修手册/案例证据...`);
-              } else if (evt.stage === "generate") {
-                setStageMsg("FDC 5 工具 Agent 正在自主求证与生成排障报告...");
-              } else if (evt.stage === "tool_call") {
-                setToolTrace((prev) => [...prev, evt]);
-              } else if (evt.stage === "done") {
-                setAnalysisResult(evt.result);
-                if (evt.result?.wafer_id) {
-                  const detailController = new AbortController();
-                  uploadDetailAbortRef.current = detailController;
-                  fetch(`/fdc-proxy/api/wafers/${encodeURIComponent(evt.result.wafer_id)}`, {
-                    signal: detailController.signal,
-                  })
-                    .then((r) => (r.ok ? r.json() : null))
-                    .then((d) => {
-                      if (!detailController.signal.aborted && d) setDetail(d);
-                    })
-                    .catch(() => {})
-                    .finally(() => {
-                      if (uploadDetailAbortRef.current === detailController) {
-                        uploadDetailAbortRef.current = null;
-                      }
-                    });
+        await readSseStream(
+          resp,
+          (_eventName, evt) => {
+            if (abortRef.current !== controller || !evt || typeof evt !== "object") return;
+            if (evt.stage === "detect") {
+              uploadAcceptedByServer = true;
+              if (evt.wafer_id) detectedUploadedWaferId = evt.wafer_id;
+              setStageMsg(`上传检测完成：健康度 ${evt.health_index} · Top1 ${evt.top1}`);
+              setDetail((prev) => ({
+                ...(prev || {}),
+                wafer_id: evt.wafer_id || `upload:${file.name}`,
+                detection: {
+                  ...(prev?.detection || {}),
+                  health_index: evt.health_index,
+                  max_abs_z: evt.max_abs_z,
+                  is_anomaly: evt.is_anomaly,
+                },
+              }));
+            } else if (evt.stage === "retrieve") {
+              setStageMsg(`混合 RAG 检索命中 ${evt.evidence_count} 条维修手册/案例证据...`);
+            } else if (evt.stage === "generate") {
+              setStageMsg("FDC 5 工具 Agent 正在自主求证与生成排障报告...");
+            } else if (evt.stage === "tool_call") {
+              setToolTrace((prev) => [...prev, evt]);
+            } else if (evt.stage === "done") {
+              uploadAcceptedByServer = true;
+              setAnalysisResult(evt.result);
+              const uploadedId = evt.result?.wafer_id || detectedUploadedWaferId;
+              if (uploadedId) {
+                setUploadedWafer({ wafer_id: uploadedId, filename: file.name });
+                if (selectedWaferRef.current !== uploadedId) {
+                  skipNextWaferResetRef.current = uploadedId;
+                  setSelectedWafer(uploadedId);
                 }
-                setStageMsg("");
-              } else if (evt.stage === "error") {
-                setErr(evt.message || "上传流式分析失败");
-                setStageMsg("");
+                const detailController = new AbortController();
+                uploadDetailAbortRef.current = detailController;
+                fetch(`/fdc-proxy/api/wafers/${encodeURIComponent(uploadedId)}`, {
+                  signal: detailController.signal,
+                })
+                  .then((r) => (r.ok ? r.json() : null))
+                  .then((d) => {
+                    if (!detailController.signal.aborted && d) setDetail(d);
+                  })
+                  .catch(() => {})
+                  .finally(() => {
+                    if (uploadDetailAbortRef.current === detailController) {
+                      uploadDetailAbortRef.current = null;
+                    }
+                  });
               }
-            } catch {
-              // ignore
+              setStageMsg("");
+            } else if (evt.stage === "error") {
+              if (!uploadAcceptedByServer && detailBeforeUpload) {
+                setDetail(detailBeforeUpload);
+              }
+              setErr(evt.message || "上传流式分析失败");
+              setStageMsg("");
             }
-          }
-        }
+          },
+          () => abortRef.current !== controller
+        );
       } catch (ex) {
         if (abortRef.current !== controller) return;
+        if (!uploadAcceptedByServer && detailBeforeUpload) {
+          setDetail(detailBeforeUpload);
+        }
         if (ex.name === "AbortError") setErr("上传分析超时或已中止。");
         else setErr(`CSV 上传分析失败: ${ex.message}`);
         setStageMsg("");
@@ -780,6 +786,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
         if (abortRef.current === controller) {
           abortRef.current = null;
           setStreaming(false);
+          setStageMsg("");
         }
       }
     };
@@ -1481,6 +1488,16 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId }) {
                 onChange={(e) => setSelectedWafer(e.target.value)}
                 className="min-w-0 max-w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
               >
+                {uploadedWafer && !alarms.some((a) => a.wafer_id === uploadedWafer.wafer_id) && (
+                  <option value={uploadedWafer.wafer_id}>
+                    [已上传] {uploadedWafer.filename} ({uploadedWafer.wafer_id})
+                  </option>
+                )}
+                {selectedWafer &&
+                  selectedWafer !== uploadedWafer?.wafer_id &&
+                  !alarms.some((a) => a.wafer_id === selectedWafer) && (
+                    <option value={selectedWafer}>{selectedWafer}（当前晶圆）</option>
+                  )}
                 {alarms.map((a) => (
                   <option key={a.wafer_id} value={a.wafer_id}>
                     {a.wafer_id} ({a.experiment}) · 健康度 {a.health_index} · {a.top_variable} [{SUBSYSTEM_ZH[a.subsystem] || a.subsystem}]
