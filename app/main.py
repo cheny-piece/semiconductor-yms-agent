@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from copy import deepcopy
 import json
 import math
 import re
+import threading
 from typing import Any, Literal, Optional
 from urllib.parse import parse_qsl
 
@@ -585,6 +587,8 @@ def _build_followup_context(rec: dict[str, Any], max_chars: int = 6000) -> str:
                 "total_wafers": data.get("total_wafers"),
                 "abnormal_wafers": data.get("abnormal_wafers"),
                 "normal_wafers": data.get("normal_wafers"),
+                "fdr_method": data.get("fdr_method"),
+                "composite_unmasked": bool(data.get("composite_unmasked", False)),
                 "suspects": (data.get("suspects") or [])[:4],
             }
         elif node == "tool_call":
@@ -637,6 +641,10 @@ def _build_followup_context(rec: dict[str, Any], max_chars: int = 6000) -> str:
         if len(serialized) <= max_chars:
             return serialized
 
+    if len(ctx["evidence_trace"]["tool_evidences"]) > 4:
+        ctx["evidence_trace"]["tool_evidences"] = ctx["evidence_trace"]["tool_evidences"][-4:]
+        ctx["evidence_trace"]["tool_evidences_truncated"] = True
+        serialized = json.dumps(ctx, ensure_ascii=False)
     return serialized
 
 
@@ -731,20 +739,46 @@ async def yms_followup(analysis_id: str, req: FollowupRequest) -> dict[str, Any]
         }
 
 
-def _read_benchmarks_sync() -> dict[str, Any]:
+_BENCHMARKS_CACHE_LOCK = threading.Lock()
+_BENCHMARKS_CACHE: tuple[tuple[Any, ...], dict[str, Any]] | None = None
+_BENCHMARK_FILES: dict[str, str] = {
+    "vision": "eval_vision_ablation.json",
+    "commonality": "eval_commonality.json",
+    "sql": "eval_sql_trajectory.json",
+    "e2e": "eval_e2e.json",
+    "load_test": "load_test.json",
+}
+
+
+def clear_benchmarks_cache() -> None:
+    """Clear the in-process mtime-keyed benchmarks report cache."""
+    global _BENCHMARKS_CACHE
+    with _BENCHMARKS_CACHE_LOCK:
+        _BENCHMARKS_CACHE = None
+
+
+def _read_benchmarks_sync(reports_dir: Any | None = None) -> dict[str, Any]:
+    global _BENCHMARKS_CACHE
     from app.config import BASE_DIR
 
-    reports_dir = BASE_DIR / "reports"
-    files = {
-        "vision": "eval_vision_ablation.json",
-        "commonality": "eval_commonality.json",
-        "sql": "eval_sql_trajectory.json",
-        "e2e": "eval_e2e.json",
-        "load_test": "load_test.json",
-    }
+    target_dir = reports_dir if reports_dir is not None else (BASE_DIR / "reports")
+    sig_parts: list[Any] = [str(target_dir.resolve())]
+    for key, fname in _BENCHMARK_FILES.items():
+        p = target_dir / fname
+        try:
+            st = p.stat()
+            sig_parts.append((key, True, int(st.st_mtime_ns), int(st.st_size), int(st.st_ctime_ns)))
+        except OSError:
+            sig_parts.append((key, False, 0, 0, 0))
+    sig = tuple(sig_parts)
+
+    with _BENCHMARKS_CACHE_LOCK:
+        if _BENCHMARKS_CACHE is not None and _BENCHMARKS_CACHE[0] == sig:
+            return deepcopy(_BENCHMARKS_CACHE[1])
+
     out: dict[str, Any] = {}
-    for key, fname in files.items():
-        p = reports_dir / fname
+    for key, fname in _BENCHMARK_FILES.items():
+        p = target_dir / fname
         if p.exists():
             try:
                 out[key] = json.loads(p.read_text(encoding="utf-8"))
@@ -752,7 +786,10 @@ def _read_benchmarks_sync() -> dict[str, Any]:
                 out[key] = None
         else:
             out[key] = None
-    return out
+
+    with _BENCHMARKS_CACHE_LOCK:
+        _BENCHMARKS_CACHE = (sig, out)
+    return deepcopy(out)
 
 
 @app.get("/api/hub/benchmarks")

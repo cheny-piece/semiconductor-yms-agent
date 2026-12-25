@@ -169,7 +169,10 @@ def build_deterministic_fallback_report(
 
     actions: list[str] = []
     mech_parts: list[str] = []
-    for doc in kb_docs[:2]:
+    positive_kb_docs = [
+        doc for doc in kb_docs if isinstance(doc, dict) and doc.get("source") != "rejected_pitfall"
+    ]
+    for doc in positive_kb_docs[:2]:
         eid = doc["evidence_id"]
         if eid not in cited:
             cited.append(eid)

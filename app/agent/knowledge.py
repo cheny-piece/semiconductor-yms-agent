@@ -254,10 +254,12 @@ def search_rejected_pitfalls(
 
     raw_terms = _extract_query_terms(combined)
     q_tokens = _tokenize(combined, drop_stopwords=True) or _tokenize(combined, drop_stopwords=False)
-    query_only_terms = _extract_query_terms(query)
-    query_only_tokens = _tokenize(query, drop_stopwords=True) or _tokenize(query, drop_stopwords=False)
     defect_low = defect_type.strip().lower()
     defect_parts = {p.strip() for p in re.split(r"[+/,;\s]+", defect_low) if p.strip()}
+    defect_terms = set(_extract_query_terms(defect_type)) if defect_low else set()
+    defect_tokens = _tokenize(defect_type, drop_stopwords=True) if defect_low else set()
+    query_only_terms = [t for t in _extract_query_terms(query) if t not in defect_terms]
+    query_only_tokens = (_tokenize(query, drop_stopwords=True) or _tokenize(query, drop_stopwords=False)) - defect_tokens
 
     scored: list[tuple[float, dict[str, Any]]] = []
     for bc in sqlite_store.list_rejected_bad_cases(limit=30):
@@ -275,7 +277,7 @@ def search_rejected_pitfalls(
 
         if defect_mismatch:
             # Avoid substring/sub-token collision (e.g. 'Loc' matching 'Edge-Loc') when defect_type differs
-            if not query.strip():
+            if not query_only_tokens and not query_only_terms:
                 continue
             corpus = f"{r_step} {r_tool} {r_chamber} {reason} {note}"
             corpus_low = corpus.lower()
@@ -349,17 +351,33 @@ def search_knowledge_and_cases(
         q_tokens = _tokenize(combined, drop_stopwords=False)
     defect_low = defect_type.strip().lower()
     defect_parts = {p.strip() for p in re.split(r"[+/,;\s]+", defect_low) if p.strip()}
+    defect_terms = set(_extract_query_terms(defect_type)) if defect_low else set()
+    defect_tokens = _tokenize(defect_type, drop_stopwords=True) if defect_low else set()
+    query_only_terms = [t for t in _extract_query_terms(query) if t not in defect_terms]
+    query_only_tokens = (_tokenize(query, drop_stopwords=True) or _tokenize(query, drop_stopwords=False)) - defect_tokens
     results: list[tuple[float, dict[str, Any]]] = []
 
     for doc in YMS_KNOWLEDGE_DOCS:
         doc_id = doc["doc_id"]
-        corpus_low = _KB_DOC_CORPORA[doc_id]
-        d_tokens = _KB_DOC_TOKENS[doc_id]
-        overlap_score = _weighted_overlap(q_tokens, d_tokens)
-        substr_bonus = sum(1.5 for term in raw_terms if term in corpus_low)
-        score = overlap_score + substr_bonus
-        if defect_parts and doc["defect_type"].lower() in defect_parts:
-            score += 6.0
+        doc_defect = doc["defect_type"].lower()
+        defect_matched = bool(defect_parts and doc_defect in defect_parts)
+        defect_mismatch = bool(defect_parts and not defect_matched)
+        if defect_mismatch:
+            if not query_only_tokens and not query_only_terms:
+                continue
+            corpus_low = _KB_DOC_CORPORA[doc_id]
+            d_tokens = _KB_DOC_TOKENS[doc_id]
+            overlap_score = _weighted_overlap(query_only_tokens, d_tokens)
+            substr_bonus = sum(1.5 for term in query_only_terms if term in corpus_low)
+            score = overlap_score + substr_bonus
+        else:
+            corpus_low = _KB_DOC_CORPORA[doc_id]
+            d_tokens = _KB_DOC_TOKENS[doc_id]
+            overlap_score = _weighted_overlap(q_tokens, d_tokens)
+            substr_bonus = sum(1.5 for term in raw_terms if term in corpus_low)
+            score = overlap_score + substr_bonus
+            if defect_matched:
+                score += 6.0
         if score > 0:
             results.append(
                 (
@@ -379,19 +397,33 @@ def search_knowledge_and_cases(
 
     if sqlite_store is not None:
         for case in sqlite_store.list_verified_cases(limit=30, status="active"):
-            corpus = (
-                f"{case['defect_pattern']} {case['root_step']} {case['root_tool']} "
-                f"{case['root_chamber']} {case['summary']} {case['corrective_action']}"
-            )
-            corpus_low = corpus.lower()
-            c_tokens = _tokenize(corpus, drop_stopwords=True)
-            substr_bonus = sum(1.5 for term in raw_terms if term in corpus_low)
-            score = _weighted_overlap(q_tokens, c_tokens) + substr_bonus
             case_parts = {
                 p.strip() for p in re.split(r"[+/,;\s]+", str(case["defect_pattern"]).lower()) if p.strip()
             }
-            if defect_parts and (defect_parts & case_parts):
-                score += 5.0
+            defect_matched = bool(defect_parts and case_parts and (defect_parts & case_parts))
+            defect_mismatch = bool(defect_parts and case_parts and not defect_matched)
+            if defect_mismatch:
+                if not query_only_tokens and not query_only_terms:
+                    continue
+                corpus = (
+                    f"{case['root_step']} {case['root_tool']} "
+                    f"{case['root_chamber']} {case['summary']} {case['corrective_action']}"
+                )
+                corpus_low = corpus.lower()
+                c_tokens = _tokenize(corpus, drop_stopwords=True)
+                substr_bonus = sum(1.5 for term in query_only_terms if term in corpus_low)
+                score = _weighted_overlap(query_only_tokens, c_tokens) + substr_bonus
+            else:
+                corpus = (
+                    f"{case['defect_pattern']} {case['root_step']} {case['root_tool']} "
+                    f"{case['root_chamber']} {case['summary']} {case['corrective_action']}"
+                )
+                corpus_low = corpus.lower()
+                c_tokens = _tokenize(corpus, drop_stopwords=True)
+                substr_bonus = sum(1.5 for term in raw_terms if term in corpus_low)
+                score = _weighted_overlap(q_tokens, c_tokens) + substr_bonus
+                if defect_matched:
+                    score += 5.0
             if score > 0:
                 hit_boost = min(max(int(case.get("hit_count") or 1) - 1, 0), 3) * 0.4
                 total_score = score + 0.5 + hit_boost

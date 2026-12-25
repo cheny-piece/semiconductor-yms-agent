@@ -464,6 +464,7 @@ async def stream_yms_analysis(
         ]
 
         raw_report_obj: dict[str, Any] | None = None
+        last_assistant_draft = ""
         try:
             for step in range(cfg.max_agent_steps + 1):
                 allow_tools = step < cfg.max_agent_steps
@@ -542,6 +543,7 @@ async def stream_yms_analysis(
                     continue
 
                 raw_text = str(msg.get("content") or "")
+                last_assistant_draft = raw_text
                 raw_report_obj = _extract_json_obj(raw_text)
                 break
 
@@ -559,6 +561,10 @@ async def stream_yms_analysis(
             )
             if parsed is None and errors:
                 yield {"event": "verify", "data": {"passed": False, "attempt": 1, "errors": errors}}
+                if last_assistant_draft.strip():
+                    messages.append({"role": "assistant", "content": last_assistant_draft[:4000]})
+                elif messages and messages[-1].get("role") == "tool":
+                    messages.append({"role": "assistant", "content": "{}"})
                 entity_hint = (
                     f"\n已验证实体列表 (step_id, tool_id, chamber_id): {sorted(valid_entities)}"
                     if valid_entities

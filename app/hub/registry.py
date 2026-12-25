@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
+from copy import deepcopy
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -12,15 +15,44 @@ from app.config import BASE_DIR, Settings, get_settings
 from app.http_pool import borrow_async_client
 
 DEFAULT_REGISTRY_PATH = BASE_DIR / "config" / "agent_registry.json"
+_REGISTRY_CACHE_LOCK = threading.Lock()
+_REGISTRY_CACHE: OrderedDict[tuple[str, int, int, int], dict[str, Any]] = OrderedDict()
+_MAX_REGISTRY_CACHE_ENTRIES = 16
+
+
+def clear_registry_cache() -> None:
+    """Clear the in-process mtime-keyed agent_registry.json cache."""
+    with _REGISTRY_CACHE_LOCK:
+        _REGISTRY_CACHE.clear()
 
 
 def load_registry_config(registry_path: Path | None = None) -> dict[str, Any]:
     path = registry_path or DEFAULT_REGISTRY_PATH
     try:
+        st = path.stat()
+        sig = (str(path.resolve()), int(st.st_mtime_ns), int(st.st_size), int(st.st_ctime_ns))
+    except OSError:
+        return {}
+
+    with _REGISTRY_CACHE_LOCK:
+        cached = _REGISTRY_CACHE.get(sig)
+        if cached is not None:
+            _REGISTRY_CACHE.move_to_end(sig)
+            return deepcopy(cached)
+
+    try:
         parsed = json.loads(path.read_text(encoding="utf-8"))
-        return parsed if isinstance(parsed, dict) else {}
+        if not isinstance(parsed, dict):
+            return {}
     except (OSError, json.JSONDecodeError, TypeError, ValueError):
         return {}
+
+    with _REGISTRY_CACHE_LOCK:
+        _REGISTRY_CACHE[sig] = parsed
+        _REGISTRY_CACHE.move_to_end(sig)
+        while len(_REGISTRY_CACHE) > _MAX_REGISTRY_CACHE_ENTRIES:
+            _REGISTRY_CACHE.popitem(last=False)
+    return deepcopy(parsed)
 
 
 async def _probe_external_agent(agent: dict[str, Any], settings: Settings) -> dict[str, Any]:

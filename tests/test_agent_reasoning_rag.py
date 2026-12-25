@@ -937,3 +937,299 @@ def test_pitfall_preservation_non_current_entity_exclusion_and_followup_quota(tm
     tripped_body = tripped_fu.json()
     assert tripped_body["fallback"] is True
     assert "日调用限额熔断" in tripped_body["answer"]
+
+
+def test_reflection_retry_turn_alternation_rag_defect_isolation_and_followup_composite(tmp_path, monkeypatch) -> None:
+    from app.agent.verifier import build_deterministic_fallback_report
+
+    # 1. Reflection retry preserves assistant draft and never emits tool -> user or user -> user
+    db_path = tmp_path / "retry_turns.db"
+    sdb = YmsSqliteStore(db_path)
+    ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    rec = ddb.get_wafer_record("LOT-202612-01-W01")
+    assert rec is not None
+    wafer_map = np.asarray(rec["wafer_map"], dtype=np.uint8)
+
+    cfg = SimpleNamespace(
+        deepseek_api_key="test-key",
+        deepseek_base_url="https://example.invalid/v1",
+        deepseek_model="deepseek-chat",
+        vlm_api_key="",
+        vlm_base_url="",
+        vlm_model="glm-4v-flash",
+        vision_vlm_enabled=False,
+        vision_vlm_confidence_threshold=0.78,
+        vision_vlm_margin_threshold=0.18,
+        onnx_model_path=BASE_DIR / "models" / "wafer_classifier.onnx",
+        duckdb_path=BASE_DIR / "data" / "yms_analytics.duckdb",
+        sqlite_path=db_path,
+        registry_path=BASE_DIR / "config" / "agent_registry.json",
+        fdc_base_url="http://127.0.0.1:8001",
+        fdc_admin_api_key="",
+        max_daily_llm_calls=50,
+        max_daily_vlm_calls=50,
+        normal_yield_fast_pass_threshold=96.0,
+        max_agent_steps=2,
+    )
+
+    captured_retry_msgs: list[list[dict]] = []
+    call_idx = 0
+
+    class _TurnResp:
+        def __init__(self, message: dict) -> None:
+            self._message = message
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "choices": [{"message": self._message}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 15, "total_tokens": 35},
+            }
+
+    class _TurnClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url: str, headers=None, json=None):
+            nonlocal call_idx
+            call_idx += 1
+            captured_retry_msgs.append(list(json["messages"]))
+            if call_idx == 1:
+                return _TurnResp(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "tc-1",
+                                "type": "function",
+                                "function": {"name": "find_similar_wafers", "arguments": '{"top_k": 2}'},
+                            }
+                        ],
+                    }
+                )
+            if call_idx == 2:
+                # Invalid draft after tool call (uncalled KB-01)
+                return _TurnResp(
+                    {
+                        "role": "assistant",
+                        "content": json_dumps_safe(
+                            {
+                                "defect_pattern": "Edge-Ring",
+                                "is_composite": False,
+                                "severity": "high",
+                                "executive_summary": "draft with uncalled KB-01",
+                                "root_cause_hypotheses": [],
+                                "cited_evidence_ids": ["KB-01"],
+                                "eight_d_draft": {
+                                    "d2_problem": "p",
+                                    "d3_containment": ["c"],
+                                    "d4_root_cause": "r",
+                                    "d5_corrective_actions": ["a"],
+                                    "d6_verification": ["v"],
+                                },
+                            }
+                        ),
+                    }
+                )
+            # Retry recovers cleanly
+            return _TurnResp(
+                {
+                    "role": "assistant",
+                    "content": json_dumps_safe(
+                        {
+                            "defect_pattern": "Edge-Ring",
+                            "is_composite": False,
+                            "severity": "high",
+                            "executive_summary": "已修正引用 SIM-01 与 STAT-01",
+                            "root_cause_hypotheses": [
+                                {
+                                    "step_id": "ETCH_MAIN",
+                                    "tool_id": "ETCH-03",
+                                    "chamber_id": "CH-B",
+                                    "confidence": 0.94,
+                                    "rationale": "STAT-01 & SIM-01 verified",
+                                    "evidence_ids": ["STAT-01", "SIM-01"],
+                                }
+                            ],
+                            "cited_evidence_ids": ["ONNX-01", "STAT-01", "SIM-01"],
+                            "eight_d_draft": {
+                                "d2_problem": "p",
+                                "d3_containment": ["c"],
+                                "d4_root_cause": "r",
+                                "d5_corrective_actions": ["a"],
+                                "d6_verification": ["v"],
+                            },
+                        }
+                    ),
+                }
+            )
+
+    def json_dumps_safe(obj: dict) -> str:
+        return json.dumps(obj, ensure_ascii=False)
+
+    monkeypatch.setattr(graph_mod.httpx, "AsyncClient", _TurnClient)
+
+    async def _run_stream() -> list[dict]:
+        evts = []
+        async for ev in graph_mod.stream_yms_analysis(
+            wafer_map=wafer_map,
+            wafer_id=rec["wafer_id"],
+            lot_id=rec["lot_id"],
+            force_deep=True,
+            settings=cfg,
+            duckdb_store=ddb,
+            sqlite_store=sdb,
+        ):
+            evts.append(ev)
+        return evts
+
+    evts = asyncio.run(_run_stream())
+    assert len(captured_retry_msgs) == 3
+    retry_roles = [m["role"] for m in captured_retry_msgs[2]]
+    assert retry_roles == ["system", "user", "assistant", "tool", "assistant", "user"]
+    assert "draft with uncalled KB-01" in captured_retry_msgs[2][-2]["content"]
+    done_ev = next(e["data"] for e in evts if e["event"] == "done")
+    assert done_ev["report"]["generation_mode"] == "deepseek_verified:deepseek-chat"
+    assert sdb.get_analysis(done_ev["analysis_id"]) is not None
+
+    # 2. RAG defect mismatch isolation: Loc must NOT recall Edge-Loc KB, verified case, or pitfall
+    rag_db = YmsSqliteStore(tmp_path / "rag_isolation.db")
+    rag_db.save_analysis(
+        analysis_id="YMS-ELOC-CONF",
+        wafer_id="W-ELOC-1",
+        lot_id="LOT-ELOC",
+        vision_route="onnx_only",
+        final_pattern="Edge-Loc",
+        yield_pct=84.0,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Loc",
+            "executive_summary": "涂胶机 EBR 喷嘴偏心导致单侧边缘局部缺陷",
+            "root_cause_hypotheses": [
+                {"step_id": "LITHO_DUV", "tool_id": "TRACK-02", "chamber_id": "EBR-1", "confidence": 0.9}
+            ],
+            "eight_d_draft": {"d5_corrective_actions": ["校准 EBR 喷嘴"]},
+        },
+        trace=[],
+        usage={},
+    )
+    rag_db.submit_review("YMS-ELOC-CONF", decision="confirmed")
+    rag_db.save_analysis(
+        analysis_id="YMS-ELOC-REJ",
+        wafer_id="W-ELOC-2",
+        lot_id="LOT-ELOC",
+        vision_route="onnx_only",
+        final_pattern="Edge-Loc",
+        yield_pct=85.0,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Loc",
+            "executive_summary": "误判 Edge-Loc 为 CMP",
+            "root_cause_hypotheses": [
+                {"step_id": "CMP_POLISH", "tool_id": "CMP-01", "chamber_id": "P-1", "confidence": 0.8}
+            ],
+        },
+        trace=[],
+        usage={},
+    )
+    rag_db.submit_review("YMS-ELOC-REJ", decision="rejected", rejection_reason="视觉误判")
+
+    loc_hits = search_knowledge_and_cases(
+        query="Loc",
+        defect_type="Loc",
+        sqlite_store=rag_db,
+        top_k=4,
+        include_pitfalls=True,
+    )
+    assert loc_hits
+    assert loc_hits[0]["evidence_id"] == "KB-06"
+    assert all(h["defect_type"] != "Edge-Loc" for h in loc_hits)
+
+    # Querying with explicit tool keyword still matches non-defect fields safely
+    tool_hits = search_knowledge_and_cases(
+        query="Loc TRACK-02",
+        defect_type="Loc",
+        sqlite_store=rag_db,
+        top_k=4,
+        include_pitfalls=False,
+    )
+    assert any(h["source"] == "verified_case_memory" and h["root_tool"] == "TRACK-02" for h in tool_hits)
+
+    # 3. Deterministic fallback ignores rejected_pitfall entries in kb_docs
+    fallback_rep = build_deterministic_fallback_report(
+        wafer_id="W-1",
+        lot_id="LOT-1",
+        final_pattern="Edge-Ring",
+        is_composite=False,
+        yield_pct=81.0,
+        commonality={"suspects": []},
+        kb_docs=[
+            {
+                "evidence_id": "PITFALL-BAD-1",
+                "source": "rejected_pitfall",
+                "mechanism": "错误归因不应进入 D4 根因",
+                "recommended_actions": ["避坑项"],
+            },
+            {
+                "evidence_id": "KB-01",
+                "source": "yms_process_kb",
+                "mechanism": "Focus Ring 磨损导致边缘环缺陷",
+                "recommended_actions": ["检查 Focus Ring"],
+            },
+        ],
+        vlm_result=None,
+        fallback_reason="test",
+    )
+    assert "PITFALL-BAD-1" not in fallback_rep["cited_evidence_ids"]
+    assert "KB-01" in fallback_rep["cited_evidence_ids"]
+    assert "错误归因不应进入 D4 根因" not in fallback_rep["eight_d_draft"]["d4_root_cause"]
+
+    # 4. Followup context exposes fdr_method & composite_unmasked and bounds bulky tool traces
+    bulky_rec = {
+        "analysis_id": "YMS-COMP-1",
+        "wafer_id": "W-COMP",
+        "lot_id": "LOT-COMP",
+        "yield_pct": 72.0,
+        "vision_route": "vlm_reviewed",
+        "final_pattern": "Edge-Ring+Scratch",
+        "status": "pending_review",
+        "report": {"defect_pattern": "Edge-Ring+Scratch", "executive_summary": "双腔室复合异常"},
+        "trace": [
+            {
+                "node": "commonality_engine",
+                "data": {
+                    "total_wafers": 25,
+                    "abnormal_wafers": 12,
+                    "normal_wafers": 13,
+                    "fdr_method": "benjamini_hochberg",
+                    "composite_unmasked": True,
+                    "suspects": [],
+                },
+            }
+        ]
+        + [
+            {
+                "node": "tool_call",
+                "data": {
+                    "tool": "run_readonly_sql",
+                    "arguments": {"sql": f"SELECT {i}"},
+                    "result": {"ok": True, "evidence_id": f"SQL-{i:02d}", "rows": [{"x": "A" * 400} for _ in range(5)]},
+                },
+            }
+            for i in range(1, 8)
+        ],
+    }
+    ctx_obj = json.loads(main_mod._build_followup_context(bulky_rec, max_chars=2000))
+    assert ctx_obj["evidence_trace"]["commonality"]["fdr_method"] == "benjamini_hochberg"
+    assert ctx_obj["evidence_trace"]["commonality"]["composite_unmasked"] is True
+    assert len(ctx_obj["evidence_trace"]["tool_evidences"]) == 4
+    assert ctx_obj["evidence_trace"]["tool_evidences_truncated"] is True

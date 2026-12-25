@@ -378,3 +378,106 @@ def test_sqlite_session_deterministic_close_indexes_and_usage_sanitization(tmp_p
     assert bad_item["completion_tokens"] == 0
     assert bad_item["llm_calls"] == 0
     assert bad_item["vlm_calls"] == 0
+
+
+def test_registry_and_benchmarks_mtime_caches_hit_isolate_and_invalidate(tmp_path: Path, monkeypatch) -> None:
+    from app.hub import registry as reg_mod
+
+    # 1. Registry mtime-keyed cache: cold read -> hit -> mutation isolation -> file update invalidation
+    reg_mod.clear_registry_cache()
+    reg_file = tmp_path / "agent_registry.json"
+    reg_file.write_text(
+        json.dumps({"platform_name": "Fab Hub v1", "agents": [{"id": "yms-agent", "kind": "builtin"}]}),
+        encoding="utf-8",
+    )
+
+    orig_read_text = Path.read_text
+    reg_reads = 0
+
+    def _counting_read_text(self: Path, *args, **kwargs):
+        nonlocal reg_reads
+        if self == reg_file:
+            reg_reads += 1
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _counting_read_text)
+
+    first = reg_mod.load_registry_config(reg_file)
+    second = reg_mod.load_registry_config(reg_file)
+    assert reg_reads == 1
+    assert first["platform_name"] == "Fab Hub v1"
+    assert second == first
+
+    # Mutating returned copy must not pollute cached dict
+    first["platform_name"] = "MUTATED"
+    third = reg_mod.load_registry_config(reg_file)
+    assert third["platform_name"] == "Fab Hub v1"
+    assert reg_reads == 1
+
+    # Updating file size/content invalidates cache immediately
+    reg_file.write_text(
+        json.dumps({"platform_name": "Fab Hub v2 Updated", "agents": []}),
+        encoding="utf-8",
+    )
+    updated = reg_mod.load_registry_config(reg_file)
+    assert reg_reads == 2
+    assert updated["platform_name"] == "Fab Hub v2 Updated"
+
+    # Negative: missing & corrupt files return {} safely without raising
+    assert reg_mod.load_registry_config(tmp_path / "missing_registry.json") == {}
+    bad_reg = tmp_path / "corrupt_registry.json"
+    bad_reg.write_text("{not-json", encoding="utf-8")
+    assert reg_mod.load_registry_config(bad_reg) == {}
+
+    # Bounded LRU eviction check
+    reg_mod.clear_registry_cache()
+    for idx in range(reg_mod._MAX_REGISTRY_CACHE_ENTRIES + 4):
+        p = tmp_path / f"reg_{idx}.json"
+        p.write_text(json.dumps({"platform_name": f"Hub-{idx}"}), encoding="utf-8")
+        assert reg_mod.load_registry_config(p)["platform_name"] == f"Hub-{idx}"
+    assert len(reg_mod._REGISTRY_CACHE) <= reg_mod._MAX_REGISTRY_CACHE_ENTRIES
+
+    # 2. Benchmarks report cache: cold read -> hit -> mutation isolation -> invalidation on update + corrupt fallback
+    main_mod.clear_benchmarks_cache()
+    rep_dir = tmp_path / "reports"
+    rep_dir.mkdir()
+    vision_path = rep_dir / "eval_vision_ablation.json"
+    vision_path.write_text(json.dumps({"accuracy": 0.975}), encoding="utf-8")
+    (rep_dir / "eval_e2e.json").write_text("{broken-json", encoding="utf-8")
+
+    bench_reads = 0
+
+    def _counting_bench_read(self: Path, *args, **kwargs):
+        nonlocal bench_reads
+        if self.parent == rep_dir:
+            bench_reads += 1
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _counting_bench_read)
+
+    b1 = main_mod._read_benchmarks_sync(reports_dir=rep_dir)
+    b2 = main_mod._read_benchmarks_sync(reports_dir=rep_dir)
+    assert bench_reads == 2  # only existing 2 files read on cold pass
+    assert b1["vision"] == {"accuracy": 0.975}
+    assert b1["e2e"] is None
+    assert b1["commonality"] is None
+    assert b2 == b1
+
+    # Mutation isolation
+    b1["vision"]["accuracy"] = 0.0
+    b3 = main_mod._read_benchmarks_sync(reports_dir=rep_dir)
+    assert b3["vision"]["accuracy"] == 0.975
+    assert bench_reads == 2
+
+    # Adding new report invalidates cache automatically
+    (rep_dir / "eval_commonality.json").write_text(json.dumps({"fpr": 0.0, "top1": 1.0}), encoding="utf-8")
+    b4 = main_mod._read_benchmarks_sync(reports_dir=rep_dir)
+    assert bench_reads == 5  # re-reads 3 existing files
+    assert b4["commonality"] == {"fpr": 0.0, "top1": 1.0}
+
+    # Live HTTP route contract check against real reports dir
+    main_mod.clear_benchmarks_cache()
+    client = TestClient(app)
+    resp = client.get("/api/hub/benchmarks")
+    assert resp.status_code == 200
+    assert set(resp.json().keys()) == {"vision", "commonality", "sql", "e2e", "load_test"}
