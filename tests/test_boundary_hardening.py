@@ -1791,4 +1791,310 @@ def test_sql_guard_lexical_cte_scoping_blocks_base_table_bypass(tmp_path) -> Non
         )
 
 
+def test_p1_20_multiturn_llm_quota_cors_hardening_and_fdc_case_resilience(tmp_path, monkeypatch) -> None:
+    from dataclasses import replace
+    from app.config import get_settings
+
+    ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    rec = ddb.get_wafer_record("LOT-202612-01-W01")
+    assert rec is not None
+    wafer_map = np.asarray(rec["wafer_map"], dtype=np.uint8)
+
+    valid_report = {
+        "defect_pattern": "Edge-Ring",
+        "is_composite": False,
+        "severity": "high",
+        "executive_summary": "ETCH-03 CH-B 边缘环异常，统计与相似晶圆实证一致。",
+        "root_cause_hypotheses": [
+            {
+                "step_id": "ETCH_MAIN",
+                "tool_id": "ETCH-03",
+                "chamber_id": "CH-B",
+                "confidence": 0.94,
+                "rationale": "STAT-01 & SIM-01 verified",
+                "evidence_ids": ["STAT-01", "SIM-01"],
+            }
+        ],
+        "cited_evidence_ids": ["ONNX-01", "STAT-01", "SIM-01"],
+        "eight_d_draft": {
+            "d2_problem": "Edge-Ring 异常",
+            "d3_containment": ["暂停 CH-B"],
+            "d4_root_cause": "聚焦环磨损",
+            "d5_corrective_actions": ["更换聚焦环"],
+            "d6_verification": ["控片验证"],
+        },
+    }
+
+    def _make_cfg(db_path, max_llm_calls: int):
+        return replace(
+            get_settings(),
+            deepseek_api_key="test-key",
+            deepseek_base_url="https://example.invalid/v1",
+            deepseek_model="deepseek-chat",
+            vlm_api_key="",
+            vision_vlm_enabled=False,
+            sqlite_path=db_path,
+            max_daily_llm_calls=max_llm_calls,
+            max_agent_steps=3,
+        )
+
+    # 1. Happy path + Write -> Read-Back: 3-call ReAct + Reflection aligns daily_usage.llm_calls == usage.llm_calls == 3
+    db_aligned = tmp_path / "p1_20_aligned.db"
+    sdb_aligned = YmsSqliteStore(db_aligned)
+    cfg_aligned = _make_cfg(db_aligned, max_llm_calls=5)
+    llm_calls_seen: list[int] = []
+
+    async def _fake_chat_3turns(messages, settings, with_tools=True, json_mode=False):
+        llm_calls_seen.append(len(llm_calls_seen) + 1)
+        idx = len(llm_calls_seen)
+        if idx == 1:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "tc-sim-1",
+                                    "type": "function",
+                                    "function": {"name": "find_similar_wafers", "arguments": '{"top_k": 2}'},
+                                }
+                            ],
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 30, "completion_tokens": 10, "total_tokens": 40},
+            }
+        if idx == 2:
+            bad_draft = {**valid_report, "cited_evidence_ids": ["ONNX-01", "FAKE-99"]}
+            return {
+                "choices": [{"message": {"role": "assistant", "content": json.dumps(bad_draft, ensure_ascii=False)}}],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 20, "total_tokens": 60},
+            }
+        return {
+            "choices": [{"message": {"role": "assistant", "content": json.dumps(valid_report, ensure_ascii=False)}}],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 25, "total_tokens": 75},
+        }
+
+    monkeypatch.setattr(graph_mod, "_call_deepseek_chat", _fake_chat_3turns)
+
+    async def _collect_stream(cfg, sdb):
+        evts = []
+        async for evt in graph_mod.stream_yms_analysis(
+            wafer_map=wafer_map,
+            wafer_id=rec["wafer_id"],
+            lot_id=rec["lot_id"],
+            force_deep=True,
+            settings=cfg,
+            duckdb_store=ddb,
+            sqlite_store=sdb,
+        ):
+            evts.append(evt)
+        return evts
+
+    evts_3 = asyncio.run(_collect_stream(cfg_aligned, sdb_aligned))
+    done_3 = next(e["data"] for e in evts_3 if e["event"] == "done")
+    assert len(llm_calls_seen) == 3
+    assert done_3["usage"]["llm_calls"] == 3
+    assert done_3["report"]["generation_mode"] == "deepseek_verified:deepseek-chat"
+
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg_aligned)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb_aligned)
+    client = TestClient(app)
+    obs = client.get("/api/hub/observability").json()
+    assert obs["daily_quota"]["llm_used"] == 3
+    assert obs["daily_quota"]["llm_remaining"] == 2
+    assert obs["recent_trend"][-1]["llm_calls"] == 3
+
+    # 2. Boundary: mid-ReAct circuit breaker halts before 2nd LLM call when max_daily_llm_calls=1
+    db_cb_loop = tmp_path / "p1_20_cb_loop.db"
+    sdb_cb_loop = YmsSqliteStore(db_cb_loop)
+    cfg_cb_loop = _make_cfg(db_cb_loop, max_llm_calls=1)
+    llm_calls_seen.clear()
+    evts_cb_loop = asyncio.run(_collect_stream(cfg_cb_loop, sdb_cb_loop))
+    done_cb_loop = next(e["data"] for e in evts_cb_loop if e["event"] == "done")
+    assert len(llm_calls_seen) == 1
+    assert done_cb_loop["usage"]["llm_calls"] == 1
+    assert done_cb_loop["report"]["generation_mode"] == "deterministic_fallback:daily_llm_circuit_breaker"
+    assert sdb_cb_loop.get_observability_summary(max_daily_llm_calls=1)["daily_quota"]["llm_used"] == 1
+
+    # 3. Boundary: circuit breaker before Reflection retry halts before retry LLM call when max_daily_llm_calls=1
+    db_cb_retry = tmp_path / "p1_20_cb_retry.db"
+    sdb_cb_retry = YmsSqliteStore(db_cb_retry)
+    cfg_cb_retry = _make_cfg(db_cb_retry, max_llm_calls=1)
+    retry_calls: list[int] = []
+
+    async def _fake_chat_bad_first(messages, settings, with_tools=True, json_mode=False):
+        retry_calls.append(len(retry_calls) + 1)
+        bad_draft = {**valid_report, "cited_evidence_ids": ["ONNX-01", "FAKE-99"]}
+        return {
+            "choices": [{"message": {"role": "assistant", "content": json.dumps(bad_draft, ensure_ascii=False)}}],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30},
+        }
+
+    monkeypatch.setattr(graph_mod, "_call_deepseek_chat", _fake_chat_bad_first)
+    evts_cb_retry = asyncio.run(_collect_stream(cfg_cb_retry, sdb_cb_retry))
+    done_cb_retry = next(e["data"] for e in evts_cb_retry if e["event"] == "done")
+    assert len(retry_calls) == 1
+    assert done_cb_retry["usage"]["llm_calls"] == 1
+    assert done_cb_retry["report"]["generation_mode"] == "deterministic_fallback:daily_llm_circuit_breaker"
+    assert sdb_cb_retry.get_observability_summary(max_daily_llm_calls=1)["daily_quota"]["llm_used"] == 1
+
+    # 4. CORS security hardening: default disables credentials with '*', explicit allowlist permits opt-in
+    monkeypatch.delenv("CORS_ALLOW_ORIGINS", raising=False)
+    monkeypatch.delenv("CORS_ALLOW_CREDENTIALS", raising=False)
+    get_settings.cache_clear()
+    try:
+        default_cors = main_mod.resolve_cors_config(get_settings())
+    finally:
+        get_settings.cache_clear()
+    assert default_cors["allow_origins"] == ["*"]
+    assert default_cors["allow_credentials"] is False
+
+    forced_off = main_mod.resolve_cors_config(
+        SimpleNamespace(cors_allow_origins=("*",), cors_allow_credentials=True)
+    )
+    assert forced_off["allow_credentials"] is False
+
+    explicit_on = main_mod.resolve_cors_config(
+        SimpleNamespace(cors_allow_origins=("https://fab.example.com",), cors_allow_credentials=True)
+    )
+    assert explicit_on["allow_origins"] == ["https://fab.example.com"]
+    assert explicit_on["allow_credentials"] is True
+
+    cors_resp = client.get("/health", headers={"Origin": "https://evil.example"})
+    assert cors_resp.status_code == 200
+    assert cors_resp.headers.get("access-control-allow-credentials") != "true"
+
+    # 5. hub_fdc_cases explicit disconnect passthrough & hub_fdc_revoke_case write-ahead archive + rollback
+    db_fdc = tmp_path / "p1_20_fdc.db"
+    sdb_fdc = YmsSqliteStore(db_fdc)
+    sdb_fdc.archive_fdc_case(
+        chunk_id="case-old-revoked",
+        title="旧作废案例",
+        subsystem="vacuum_pressure",
+        body="历史正文",
+        reason="旧归档",
+    )
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb_fdc)
+    monkeypatch.setattr(
+        main_mod,
+        "get_settings",
+        lambda: SimpleNamespace(
+            fdc_base_url="http://fdc.invalid:8001",
+            fdc_admin_api_key="adm-key",
+            sqlite_path=db_fdc,
+        ),
+    )
+
+    fdc_mode = "ok"
+    delete_calls: list[str] = []
+
+    class _MockResp:
+        def __init__(self, status_code: int, payload=None, text: str = "", bad_json: bool = False) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text
+            self._bad_json = bad_json
+
+        def json(self):
+            if self._bad_json:
+                raise ValueError("invalid json")
+            return self._payload
+
+    class _FakeFdcClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url: str, **kwargs):
+            if fdc_mode == "connect_err":
+                raise httpx.ConnectError("refused")
+            if fdc_mode == "http_500":
+                return _MockResp(500, text="internal err")
+            if fdc_mode == "bad_json":
+                return _MockResp(200, bad_json=True)
+            if fdc_mode == "non_list":
+                return _MockResp(200, payload={"unexpected": True})
+            return _MockResp(
+                200,
+                payload=[
+                    {
+                        "chunk_id": "case-safe-1",
+                        "title": "FDC 案例 1",
+                        "subsystem": "tcp_rf",
+                        "text": "射频匹配异常",
+                    }
+                ],
+            )
+
+        async def delete(self, url: str, **kwargs):
+            delete_calls.append(url)
+            if fdc_mode == "delete_500":
+                return _MockResp(500, text="delete boom")
+            if fdc_mode == "delete_timeout":
+                raise httpx.ReadTimeout("delete timeout")
+            return _MockResp(200, payload={"deleted": True})
+
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", _FakeFdcClient)
+
+    # Connected state
+    res_ok = client.get("/api/hub/fdc/cases").json()
+    assert res_ok["fdc_connected"] is True
+    assert res_ok["fdc_error"] is None
+    assert res_ok["active_count"] == 1
+    assert res_ok["revoked_count"] == 1
+
+    # Disconnected / malformed states expose fdc_connected=False + fdc_error while keeping local revoked list
+    for bad_mode, expected_substr in (
+        ("connect_err", "不可达"),
+        ("http_500", "HTTP 500"),
+        ("bad_json", "JSON"),
+        ("non_list", "格式异常"),
+    ):
+        fdc_mode = bad_mode
+        res_bad = client.get("/api/hub/fdc/cases")
+        assert res_bad.status_code == 200
+        body_bad = res_bad.json()
+        assert body_bad["fdc_connected"] is False
+        assert expected_substr in (body_bad["fdc_error"] or "")
+        assert body_bad["active"] == []
+        assert body_bad["revoked_count"] == 1
+
+    # Archive write failure MUST abort BEFORE calling FDC DELETE (zero irreversible case loss)
+    fdc_mode = "ok"
+    delete_calls.clear()
+    orig_archive = sdb_fdc.archive_fdc_case
+    monkeypatch.setattr(sdb_fdc, "archive_fdc_case", lambda **_kw: (_ for _ in ()).throw(RuntimeError("sqlite locked")))
+    arch_fail = client.post("/api/hub/fdc/cases/case-safe-1/revoke", json={"reason": "test"})
+    assert arch_fail.status_code == 500
+    assert "中止 FDC 索引摘除" in arch_fail.json()["detail"]
+    assert delete_calls == []
+
+    # Upstream DELETE failure rolls back newly written local archive row cleanly
+    monkeypatch.setattr(sdb_fdc, "archive_fdc_case", orig_archive)
+    for fail_mode, expected_status in (("delete_500", 500), ("delete_timeout", 502)):
+        fdc_mode = fail_mode
+        r_fail = client.post("/api/hub/fdc/cases/case-safe-1/revoke", json={"reason": "rollback test"})
+        assert r_fail.status_code == expected_status
+        assert sdb_fdc.get_archived_fdc_case("case-safe-1") is None
+        assert len(sdb_fdc.list_revoked_fdc_cases()) == 1
+
+    # Happy write -> read-back: revoke succeeds and persists into revoked archive
+    fdc_mode = "ok"
+    r_ok = client.post("/api/hub/fdc/cases/case-safe-1/revoke", json={"reason": "确认作废"})
+    assert r_ok.status_code == 200
+    assert r_ok.json()["case"]["chunk_id"] == "case-safe-1"
+    after_revoke = client.get("/api/hub/fdc/cases").json()
+    assert after_revoke["revoked_count"] == 2
+    assert any(c["chunk_id"] == "case-safe-1" for c in after_revoke["revoked"])
+
+
+
 

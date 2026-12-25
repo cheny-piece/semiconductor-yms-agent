@@ -489,8 +489,15 @@ async def stream_yms_analysis(
 
         raw_report_obj: dict[str, Any] | None = None
         last_assistant_draft = ""
+        budget_exhausted = False
         try:
             for step in range(cfg.max_agent_steps + 1):
+                if step > 0 and not await asyncio.to_thread(
+                    sdb.check_and_increment_usage, "llm", cfg.max_daily_llm_calls
+                ):
+                    budget_exhausted = True
+                    fallback_reason = "daily_llm_circuit_breaker"
+                    break
                 allow_tools = step < cfg.max_agent_steps
                 resp = await _call_deepseek_chat(
                     messages,
@@ -572,66 +579,73 @@ async def stream_yms_analysis(
                 break
 
             # --- Node 5: Deterministic Verification + Bounded Reflection Retry (<=1) ---
-            yield {"event": "stage", "data": {"analysis_id": analysis_id, "node": "verify_grounding", "message": "正在校验报告 Schema、引用证据 ID 与机台实体真实性..."}}
-            valid_entities = collect_valid_entities(
-                commonality=commonality,
-                evidence_catalog=executor.evidence_catalog,
-                routing=wafer_routing,
-            )
-            parsed, errors = verify_report(
-                raw_report_obj,
-                executor.valid_evidence_ids,
-                valid_entities=valid_entities,
-            )
-            if parsed is None and errors:
-                yield {"event": "verify", "data": {"passed": False, "attempt": 1, "errors": errors}}
-                if last_assistant_draft.strip():
-                    messages.append({"role": "assistant", "content": last_assistant_draft[:4000]})
-                elif messages and messages[-1].get("role") == "tool":
-                    messages.append({"role": "assistant", "content": "{}"})
-                entity_hint = (
-                    f"\n已验证实体列表 (step_id, tool_id, chamber_id): {sorted(valid_entities)}"
-                    if valid_entities
-                    else "\n当前分析无 MES 过站/共性/工具实测机台实体（例如独立 CSV 上传），请将 root_cause_hypotheses 设为 []，严禁编造任何机台或腔室。"
+            if not budget_exhausted:
+                yield {"event": "stage", "data": {"analysis_id": analysis_id, "node": "verify_grounding", "message": "正在校验报告 Schema、引用证据 ID 与机台实体真实性..."}}
+                valid_entities = collect_valid_entities(
+                    commonality=commonality,
+                    evidence_catalog=executor.evidence_catalog,
+                    routing=wafer_routing,
                 )
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            "你的 JSON 报告未通过后端证据校验，错误如下：\n"
-                            + "\n".join(f"- {e}" for e in errors)
-                            + f"\n请严格仅输出合法 JSON 对象（可用 evidence_ids: {sorted(executor.valid_evidence_ids)}{entity_hint}）。"
-                        ),
-                    }
-                )
-                retry_resp = await _call_deepseek_chat(
-                    messages, settings=cfg, with_tools=False, json_mode=True
-                )
-                usage_totals["llm_calls"] += 1
-                u = retry_resp.get("usage") if isinstance(retry_resp, dict) and isinstance(retry_resp.get("usage"), dict) else {}
-                usage_totals["prompt_tokens"] += _safe_nonneg_int(u.get("prompt_tokens"))
-                usage_totals["completion_tokens"] += _safe_nonneg_int(u.get("completion_tokens"))
-                t_tok = _safe_nonneg_int(u.get("total_tokens"))
-                usage_totals["total_tokens"] += t_tok
-                await asyncio.to_thread(sdb.add_tokens, t_tok)
-                raw_retry_choices = retry_resp.get("choices") if isinstance(retry_resp, dict) else []
-                retry_choices = raw_retry_choices if isinstance(raw_retry_choices, list) else []
-                first_retry = retry_choices[0] if retry_choices and isinstance(retry_choices[0], dict) else {}
-                retry_msg = first_retry.get("message") if isinstance(first_retry.get("message"), dict) else {}
-                retry_obj = _extract_json_obj(str(retry_msg.get("content") or ""))
                 parsed, errors = verify_report(
-                    retry_obj,
+                    raw_report_obj,
                     executor.valid_evidence_ids,
                     valid_entities=valid_entities,
                 )
+                if parsed is None and errors:
+                    yield {"event": "verify", "data": {"passed": False, "attempt": 1, "errors": errors}}
+                    if not await asyncio.to_thread(
+                        sdb.check_and_increment_usage, "llm", cfg.max_daily_llm_calls
+                    ):
+                        budget_exhausted = True
+                        fallback_reason = "daily_llm_circuit_breaker"
+                    else:
+                        if last_assistant_draft.strip():
+                            messages.append({"role": "assistant", "content": last_assistant_draft[:4000]})
+                        elif messages and messages[-1].get("role") == "tool":
+                            messages.append({"role": "assistant", "content": "{}"})
+                        entity_hint = (
+                            f"\n已验证实体列表 (step_id, tool_id, chamber_id): {sorted(valid_entities)}"
+                            if valid_entities
+                            else "\n当前分析无 MES 过站/共性/工具实测机台实体（例如独立 CSV 上传），请将 root_cause_hypotheses 设为 []，严禁编造任何机台或腔室。"
+                        )
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "你的 JSON 报告未通过后端证据校验，错误如下：\n"
+                                    + "\n".join(f"- {e}" for e in errors)
+                                    + f"\n请严格仅输出合法 JSON 对象（可用 evidence_ids: {sorted(executor.valid_evidence_ids)}{entity_hint}）。"
+                                ),
+                            }
+                        )
+                        retry_resp = await _call_deepseek_chat(
+                            messages, settings=cfg, with_tools=False, json_mode=True
+                        )
+                        usage_totals["llm_calls"] += 1
+                        u = retry_resp.get("usage") if isinstance(retry_resp, dict) and isinstance(retry_resp.get("usage"), dict) else {}
+                        usage_totals["prompt_tokens"] += _safe_nonneg_int(u.get("prompt_tokens"))
+                        usage_totals["completion_tokens"] += _safe_nonneg_int(u.get("completion_tokens"))
+                        t_tok = _safe_nonneg_int(u.get("total_tokens"))
+                        usage_totals["total_tokens"] += t_tok
+                        await asyncio.to_thread(sdb.add_tokens, t_tok)
+                        raw_retry_choices = retry_resp.get("choices") if isinstance(retry_resp, dict) else []
+                        retry_choices = raw_retry_choices if isinstance(raw_retry_choices, list) else []
+                        first_retry = retry_choices[0] if retry_choices and isinstance(retry_choices[0], dict) else {}
+                        retry_msg = first_retry.get("message") if isinstance(first_retry.get("message"), dict) else {}
+                        retry_obj = _extract_json_obj(str(retry_msg.get("content") or ""))
+                        parsed, errors = verify_report(
+                            retry_obj,
+                            executor.valid_evidence_ids,
+                            valid_entities=valid_entities,
+                        )
 
-            if parsed is not None:
-                verified_dict = parsed.model_dump()
-                verified_dict["generation_mode"] = f"deepseek_verified:{cfg.deepseek_model}"
-                yield {"event": "verify", "data": {"passed": True, "errors": []}}
-            else:
-                fallback_reason = f"verification_failed:{'; '.join(errors[:2])}"
-                yield {"event": "verify", "data": {"passed": False, "attempt": 2, "errors": errors}}
+                if parsed is not None:
+                    verified_dict = parsed.model_dump()
+                    verified_dict["generation_mode"] = f"deepseek_verified:{cfg.deepseek_model}"
+                    yield {"event": "verify", "data": {"passed": True, "errors": []}}
+                elif not budget_exhausted:
+                    fallback_reason = f"verification_failed:{'; '.join(errors[:2])}"
+                    yield {"event": "verify", "data": {"passed": False, "attempt": 2, "errors": errors}}
         except Exception as exc:
             fallback_reason = f"llm_runtime_error:{type(exc).__name__}"
 

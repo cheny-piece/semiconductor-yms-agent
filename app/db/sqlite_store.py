@@ -700,16 +700,53 @@ class YmsSqliteStore:
         }
 
     def list_verified_cases(self, limit: int = 30, status: str = "active") -> list[dict[str, Any]]:
+        safe_limit = 30 if isinstance(limit, bool) else max(1, min(int(limit), 200))
         with self._session() as conn:
             if status == "all":
+                # Query active and revoked buckets independently so >limit active cases never mask the revoked tab.
+                active_rows = conn.execute(
+                    """
+                    SELECT * FROM verified_cases
+                    WHERE COALESCE(NULLIF(TRIM(status), ''), 'active') = 'active'
+                    ORDER BY hit_count DESC, created_at DESC
+                    LIMIT ?
+                    """,
+                    (safe_limit,),
+                ).fetchall()
+                revoked_rows = conn.execute(
+                    """
+                    SELECT * FROM verified_cases
+                    WHERE status = 'revoked'
+                    ORDER BY COALESCE(revoked_at, created_at) DESC, created_at DESC
+                    LIMIT ?
+                    """,
+                    (safe_limit,),
+                ).fetchall()
+                return [dict(r) for r in active_rows] + [dict(r) for r in revoked_rows]
+            if status == "active":
                 rows = conn.execute(
-                    "SELECT * FROM verified_cases ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END, created_at DESC LIMIT ?",
-                    (limit,),
+                    """
+                    SELECT * FROM verified_cases
+                    WHERE COALESCE(NULLIF(TRIM(status), ''), 'active') = 'active'
+                    ORDER BY hit_count DESC, created_at DESC
+                    LIMIT ?
+                    """,
+                    (safe_limit,),
+                ).fetchall()
+            elif status == "revoked":
+                rows = conn.execute(
+                    """
+                    SELECT * FROM verified_cases
+                    WHERE status = 'revoked'
+                    ORDER BY COALESCE(revoked_at, created_at) DESC, created_at DESC
+                    LIMIT ?
+                    """,
+                    (safe_limit,),
                 ).fetchall()
             else:
                 rows = conn.execute(
                     "SELECT * FROM verified_cases WHERE status = ? ORDER BY hit_count DESC, created_at DESC LIMIT ?",
-                    (status, limit),
+                    (status, safe_limit),
                 ).fetchall()
             return [dict(r) for r in rows]
 
@@ -804,6 +841,30 @@ class YmsSqliteStore:
                 "UPDATE fdc_case_archive SET status = 'active', revoked_reason = NULL, revoked_at = NULL, updated_at = ? WHERE chunk_id = ?",
                 (now, chunk_id),
             )
+
+    def rollback_fdc_case_archive(self, chunk_id: str, previous_row: dict[str, Any] | None) -> None:
+        """Restore prior fdc_case_archive state (or delete newly written row) when upstream FDC delete fails."""
+        with self._session() as conn:
+            if previous_row is None:
+                conn.execute("DELETE FROM fdc_case_archive WHERE chunk_id = ?", (chunk_id,))
+            else:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO fdc_case_archive (
+                        chunk_id, title, subsystem, body, status, revoked_reason, revoked_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(previous_row.get("chunk_id") or chunk_id),
+                        str(previous_row.get("title") or chunk_id),
+                        str(previous_row.get("subsystem") or "vacuum_pressure"),
+                        str(previous_row.get("body") or ""),
+                        str(previous_row.get("status") or "active"),
+                        previous_row.get("revoked_reason"),
+                        previous_row.get("revoked_at"),
+                        str(previous_row.get("updated_at") or _utc_now()),
+                    ),
+                )
 
     def get_observability_summary(
         self,

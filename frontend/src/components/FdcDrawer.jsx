@@ -2,23 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { Activity, AlertTriangle, ExternalLink, Layers, Link2, Waves, X } from "lucide-react";
 import { readHttpError } from "../utils/httpError.js";
 import { sanitizeWaveformPoints } from "../utils/waveformSanitize.js";
-
-const SUBSYSTEM_ZH = {
-  vacuum_pressure: "真空压力子系统",
-  bottom_rf: "底部射频子系统",
-  top_rf: "顶部射频子系统",
-  gas_mfc: "气体流量子系统",
-  rf_match: "射频匹配器",
-  temperature: "腔室控温子系统",
-};
-
-const SHAPE_ZH = {
-  transient_spike: "瞬态尖峰",
-  step_shift: "台阶突变",
-  linear_ramp: "线性爬坡",
-  normal_flat: "平稳正常",
-  oscillation: "高频振荡",
-};
+import { SUBSYSTEM_ZH, SHAPE_ZH, formatFiniteNumber, formatZScore } from "../utils/fdcFormat.js";
 
 function MiniSparkline({ name, points }) {
   const sanitized = sanitizeWaveformPoints(points);
@@ -265,7 +249,7 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
                   <div className="text-[11px] text-slate-500 dark:text-slate-400">机台健康指数</div>
                   <div className="text-sm font-bold text-red-600 dark:text-red-400 mt-0.5">
-                    {data.health_index != null ? Number(data.health_index).toFixed(1) : "--"}
+                    {formatFiniteNumber(data.health_index, 1)}
                   </div>
                 </div>
                 <div className="col-span-2 sm:col-span-1 p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
@@ -293,7 +277,7 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
                   </span>
                   {data.pca?.t2 != null && (
                     <span className="ml-2 font-mono text-[11px] text-indigo-600 dark:text-indigo-300">
-                      (PCA T²={Number(data.pca.t2).toFixed(1)} / SPE={Number(data.pca.spe).toFixed(1)})
+                      (PCA T²={formatFiniteNumber(data.pca.t2, 1)} / SPE={formatFiniteNumber(data.pca.spe, 1)})
                     </span>
                   )}
                 </div>
@@ -334,7 +318,7 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
                           )}
                           {s.max_z != null && (
                             <span className="text-red-700 dark:text-red-300 font-semibold">
-                              Z={Number(s.max_z).toFixed(1)}σ
+                              Z={formatZScore(s.max_z, 1)}
                             </span>
                           )}
                         </div>
@@ -350,7 +334,7 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
                   <div className="flex flex-wrap gap-1.5">
                     {data.downstream_sensors.map((s, i) => (
                       <span key={i} className="px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-mono text-[11px]">
-                        {s.variable} {s.max_z != null ? `(${Number(s.max_z).toFixed(1)}σ)` : ""}
+                        {s.variable} {s.max_z != null ? `(${formatZScore(s.max_z, 1)})` : ""}
                       </span>
                     ))}
                   </div>

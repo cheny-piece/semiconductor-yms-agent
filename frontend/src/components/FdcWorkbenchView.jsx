@@ -29,26 +29,14 @@ import { encodeUtf8ToBase64 } from "../utils/base64.js";
 import { readHttpError } from "../utils/httpError.js";
 import { sanitizeWaveformPoints } from "../utils/waveformSanitize.js";
 import { readSseStream } from "../utils/sse.js";
-
-const SUBSYSTEM_ZH = {
-  vacuum_pressure: "真空压力子系统",
-  bottom_rf: "底部射频子系统",
-  top_rf: "顶部射频子系统",
-  tcp_rf: "顶部射频子系统",
-  gas_mfc: "气体流量子系统",
-  helium_chuck: "氦气背冷卡盘",
-  optical_oes: "光学终点/OES",
-  rf_match: "射频匹配器",
-  temperature: "腔室控温子系统",
-};
-
-const SHAPE_ZH = {
-  transient_spike: "瞬态尖峰",
-  step_shift: "台阶突变",
-  linear_ramp: "线性爬坡",
-  normal_flat: "平稳正常",
-  oscillation: "高频振荡",
-};
+import {
+  SUBSYSTEM_ZH,
+  SHAPE_ZH,
+  toFiniteNumber,
+  formatFiniteNumber,
+  formatZScore,
+  computeZBarPercent,
+} from "../utils/fdcFormat.js";
 
 const MODE_ZH = {
   react_agent: "ReAct 自主工具推理",
@@ -192,6 +180,8 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
   const [kbSettingsError, setKbSettingsError] = useState("");
   const [fdcCases, setFdcCases] = useState([]);
   const [fdcRevokedCases, setFdcRevokedCases] = useState([]);
+  const [fdcCasesConnected, setFdcCasesConnected] = useState(true);
+  const [fdcCasesError, setFdcCasesError] = useState("");
   const [fdcCaseTab, setFdcCaseTab] = useState("active");
   const [fdcCaseFilter, setFdcCaseFilter] = useState("");
   const [showAllFdcCases, setShowAllFdcCases] = useState(false);
@@ -343,9 +333,17 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
       const errors = [];
       if (casesRes.status === "fulfilled") {
         const d = casesRes.value || {};
+        const connected = d.fdc_connected !== false;
+        setFdcCasesConnected(connected);
+        setFdcCasesError(connected ? "" : d.fdc_error || "FDC 服务当前不可达，暂无法同步生效案例");
         setFdcCases((d.active || []).slice().reverse());
         setFdcRevokedCases(d.revoked || []);
+        if (!connected) {
+          errors.push(`生效案例同步异常（${d.fdc_error || "FDC 服务不可达"}）`);
+        }
       } else if (casesRes.reason?.name !== "AbortError") {
+        setFdcCasesConnected(false);
+        setFdcCasesError(casesRes.reason?.message || "案例列表加载失败");
         errors.push(casesRes.reason?.message || "案例列表加载失败");
       }
       if (settingsRes.status === "fulfilled") {
@@ -1224,12 +1222,25 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
                 </div>
               )}
 
+              {!fdcCasesConnected && fdcCasesError && (
+                <div
+                  role="alert"
+                  aria-live="polite"
+                  className="p-2 rounded-lg border bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-500/40 text-amber-800 dark:text-amber-200 text-xs flex items-center gap-1.5"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>FDC 服务断联：{fdcCasesError}（本地已作废归档仍可查看）</span>
+                </div>
+              )}
+
               {filteredFdcCases.length === 0 ? (
                 <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400 border border-dashed border-slate-300 dark:border-slate-700 rounded-lg">
                   {fdcCaseFilter.trim()
                     ? `没有匹配「${fdcCaseFilter.trim()}」的案例，请清空筛选词查看全部。`
                     : fdcCaseTab === "active"
-                    ? "暂无生效中的沉淀案例，可在单片诊断复核后点击「📌 沉淀案例」。"
+                    ? !fdcCasesConnected
+                      ? "FDC 服务当前断联，暂无法读取生效中案例，请确认 FDC 服务在线后点击刷新。"
+                      : "暂无生效中的沉淀案例，可在单片诊断复核后点击「📌 沉淀案例」。"
                     : "暂无已作废的 FDC 案例。"}
                 </div>
               ) : (
@@ -1566,25 +1577,25 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 shadow-sm">
                   <div className="text-[11px] text-slate-500">健康指数</div>
                   <div className="text-xl font-bold text-red-600 dark:text-red-400 mt-0.5">
-                    {det.health_index != null ? Number(det.health_index).toFixed(1) : "--"}
+                    {formatFiniteNumber(det.health_index, 1)}
                   </div>
                 </div>
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 shadow-sm">
                   <div className="text-[11px] text-slate-500">最大 |Z|</div>
                   <div className="text-xl font-bold text-amber-600 dark:text-amber-400 mt-0.5">
-                    {det.max_abs_z != null ? `${Number(det.max_abs_z).toFixed(2)}σ` : "--"}
+                    {formatZScore(det.max_abs_z, 2)}
                   </div>
                 </div>
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 shadow-sm">
                   <div className="text-[11px] text-slate-500">PCA T²</div>
                   <div className="text-xl font-bold text-sky-600 dark:text-sky-400 mt-0.5">
-                    {mv.t2 != null ? Number(mv.t2).toFixed(1) : "--"}
+                    {formatFiniteNumber(mv.t2, 1)}
                   </div>
                 </div>
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 shadow-sm">
                   <div className="text-[11px] text-slate-500">PCA SPE</div>
                   <div className="text-xl font-bold text-purple-600 dark:text-purple-400 mt-0.5">
-                    {mv.spe != null ? Number(mv.spe).toFixed(1) : "--"}
+                    {formatFiniteNumber(mv.spe, 1)}
                   </div>
                 </div>
               </div>
@@ -1603,15 +1614,15 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
                     <div className="flex flex-wrap items-center gap-3 font-mono text-[11px]">
                       <span className="text-sky-600 dark:text-sky-400">
                         SVID {mod.machine_pct}%
-                        {mod.machine_z != null ? ` (${Number(mod.machine_z).toFixed(1)}σ)` : ""}
+                        {toFiniteNumber(mod.machine_z) !== null ? ` (${formatZScore(mod.machine_z, 1)})` : ""}
                       </span>
                       <span className="text-purple-600 dark:text-purple-400">
                         RFM {mod.rfm_pct}%
-                        {mod.rfm_z != null ? ` (${Number(mod.rfm_z).toFixed(1)}σ)` : ""}
+                        {toFiniteNumber(mod.rfm_z) !== null ? ` (${formatZScore(mod.rfm_z, 1)})` : ""}
                       </span>
                       <span className="text-emerald-600 dark:text-emerald-400">
                         OES {mod.oes_pct}%
-                        {mod.oes_z != null ? ` (${Number(mod.oes_z).toFixed(1)}σ)` : ""}
+                        {toFiniteNumber(mod.oes_z) !== null ? ` (${formatZScore(mod.oes_z, 1)})` : ""}
                       </span>
                     </div>
                   </div>
@@ -1638,7 +1649,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
                                   : "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
                               }`}
                             >
-                              {mm.rfm.is_anomaly ? "超限异常" : "正常"} · {Number(mm.rfm.top5_rms_z || 0).toFixed(2)}σ
+                              {mm.rfm.is_anomaly ? "超限异常" : "正常"} · {formatZScore(mm.rfm.top5_rms_z, 2)}
                             </span>
                           ) : (
                             <span className="text-[10px] text-slate-400">无数据</span>
@@ -1647,7 +1658,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
                         {mm.rfm ? (
                           <>
                             <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-slate-500 dark:text-slate-400">
-                              <span>阈值 2.8σ · 瞬态峰值 {Number(mm.rfm.temporal?.temporal_peak_z || 0).toFixed(1)}σ</span>
+                              <span>阈值 2.8σ · 瞬态峰值 {formatZScore(mm.rfm.temporal?.temporal_peak_z, 1)}</span>
                               {mm.rfm.temporal?.transient_flag && (
                                 <span className="px-1.5 py-0.5 rounded bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-300 font-semibold">
                                   瞬态打火/尖峰
@@ -1656,8 +1667,9 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
                             </div>
                             <div className="space-y-1">
                               {(mm.rfm.top_channels || []).slice(0, 3).map((ch, idx) => {
-                                const absZ = Math.abs(Number(ch.z_score || 0));
-                                const pct = Math.min(100, Math.round((absZ / 6) * 100));
+                                const zNum = toFiniteNumber(ch?.z_score, null);
+                                const absZ = zNum === null ? 0 : Math.abs(zNum);
+                                const pct = computeZBarPercent(zNum, 6, 6);
                                 return (
                                   <div key={idx} className="space-y-0.5">
                                     <div className="flex items-center justify-between text-[11px] font-mono">
@@ -1665,13 +1677,13 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
                                         {ch.channel}
                                       </span>
                                       <span className={absZ >= 2.8 ? "text-red-600 dark:text-red-400 font-semibold" : "text-slate-500 dark:text-slate-400"}>
-                                        {Number(ch.z_score).toFixed(2)}σ
+                                        {formatZScore(ch?.z_score, 2)}
                                       </span>
                                     </div>
                                     <div className="w-full h-1 rounded-full bg-purple-200/60 dark:bg-purple-900/40 overflow-hidden">
                                       <div
                                         className={`h-full rounded-full ${absZ >= 2.8 ? "bg-red-500" : "bg-purple-500"}`}
-                                        style={{ width: `${Math.max(pct, 6)}%` }}
+                                        style={{ width: `${pct}%` }}
                                       />
                                     </div>
                                   </div>
@@ -1699,7 +1711,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
                                   : "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
                               }`}
                             >
-                              {mm.oes.is_anomaly ? "超限异常" : "正常"} · {Number(mm.oes.top5_rms_z || 0).toFixed(2)}σ
+                              {mm.oes.is_anomaly ? "超限异常" : "正常"} · {formatZScore(mm.oes.top5_rms_z, 2)}
                             </span>
                           ) : (
                             <span className="text-[10px] text-slate-400">无数据</span>
@@ -1709,7 +1721,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
                           <>
                             <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-slate-500 dark:text-slate-400">
                               <span>
-                                阈值 3.6σ · 光强斜率 {Number(mm.oes.temporal?.total_intensity_slope || 0).toFixed(1)}
+                                阈值 3.6σ · 光强斜率 {formatFiniteNumber(mm.oes.temporal?.total_intensity_slope, 1)}
                               </span>
                               {mm.oes.temporal?.transient_flag && (
                                 <span className="px-1.5 py-0.5 rounded bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-300 font-semibold">
@@ -1719,8 +1731,9 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
                             </div>
                             <div className="space-y-1.5">
                               {(mm.oes.top_channels || []).slice(0, 3).map((ch, idx) => {
-                                const absZ = Math.abs(Number(ch.z_score || 0));
-                                const pct = Math.min(100, Math.round((absZ / 6) * 100));
+                                const zNum = toFiniteNumber(ch?.z_score, null);
+                                const absZ = zNum === null ? 0 : Math.abs(zNum);
+                                const pct = computeZBarPercent(zNum, 6, 6);
                                 return (
                                   <div key={idx} className="space-y-0.5">
                                     <div className="flex items-center justify-between text-[11px] font-mono">
@@ -1733,13 +1746,13 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
                                         )}
                                       </span>
                                       <span className={absZ >= 3.6 ? "text-red-600 dark:text-red-400 font-semibold shrink-0 ml-1" : "text-slate-500 dark:text-slate-400 shrink-0 ml-1"}>
-                                        {Number(ch.z_score).toFixed(2)}σ
+                                        {formatZScore(ch?.z_score, 2)}
                                       </span>
                                     </div>
                                     <div className="w-full h-1 rounded-full bg-emerald-200/60 dark:bg-emerald-900/40 overflow-hidden">
                                       <div
                                         className={`h-full rounded-full ${absZ >= 3.6 ? "bg-red-500" : "bg-emerald-500"}`}
-                                        style={{ width: `${Math.max(pct, 6)}%` }}
+                                        style={{ width: `${pct}%` }}
                                       />
                                     </div>
                                   </div>
@@ -1777,7 +1790,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
                     <option value="">切换查看任意 18 通道...</option>
                     {(detail?.all_signals || []).map((s) => (
                       <option key={s.variable} value={s.variable}>
-                        {s.variable} ({Number(s.z_score).toFixed(2)}σ)
+                        {s.variable} ({formatZScore(s.z_score, 2)})
                       </option>
                     ))}
                   </select>
@@ -1786,7 +1799,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
                 {extraChannel?.series && (
                   <div className="mb-3">
                     <WaveformCard
-                      name={`${extraChannel.variable} (${SUBSYSTEM_ZH[extraChannel.subsystem] || extraChannel.subsystem} · ${Number(extraChannel.z_score).toFixed(2)}σ)`}
+                      name={`${extraChannel.variable} (${SUBSYSTEM_ZH[extraChannel.subsystem] || extraChannel.subsystem} · ${formatZScore(extraChannel.z_score, 2)})`}
                       points={extraChannel.series}
                       isDark={isDark}
                       highlight
@@ -1836,7 +1849,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
                       className="px-2 py-1 rounded-lg bg-slate-50 hover:bg-indigo-50 dark:bg-slate-950 dark:hover:bg-indigo-500/15 border border-slate-200 dark:border-slate-800 text-xs font-mono flex items-center gap-1.5"
                     >
                       <span className="font-bold text-slate-900 dark:text-slate-100">{c.variable}</span>
-                      <span className="text-red-600 dark:text-red-400">{Number(c.z_score).toFixed(1)}σ</span>
+                      <span className="text-red-600 dark:text-red-400">{formatZScore(c.z_score, 1)}</span>
                       {(c.shape_label || c.shape) && (
                         <span className="text-[10px] text-indigo-600 dark:text-indigo-300 font-sans">
                           {c.shape_label || SHAPE_ZH[c.shape] || c.shape}

@@ -225,11 +225,15 @@ def test_sqlite_case_counts_sql_aggregation_and_api_write_readback(tmp_path: Pat
     counts = sdb.get_verified_case_counts()
     assert counts == {"active_count": 205, "revoked_count": 3}
 
-    # Contract & invalid status fallback: page returns <=50 rows while counts reflect full SQL COUNT
+    # Contract & invalid status fallback: status=all budgets active & revoked independently (<=50 each) so active>50 never masks revoked
     all_resp = client.get("/api/yms/cases?status=invalid_status")
     assert all_resp.status_code == 200
     body = all_resp.json()
-    assert len(body["cases"]) == 50
+    active_rows = [c for c in body["cases"] if (c.get("status") or "active") == "active"]
+    revoked_rows = [c for c in body["cases"] if c.get("status") == "revoked"]
+    assert len(active_rows) == 50
+    assert len(revoked_rows) == 3
+    assert len(body["cases"]) == 53
     assert body["active_count"] == 205
     assert body["revoked_count"] == 3
 

@@ -94,13 +94,20 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+def resolve_cors_config(cfg: Any) -> dict[str, Any]:
+    """Build safe CORS middleware config: never enable allow_credentials when wildcard '*' origin is active."""
+    raw_origins = getattr(cfg, "cors_allow_origins", ("*",)) or ("*",)
+    origins = [o.strip() for o in raw_origins if isinstance(o, str) and o.strip()] or ["*"]
+    allow_credentials = bool(getattr(cfg, "cors_allow_credentials", False)) and ("*" not in origins)
+    return {
+        "allow_origins": origins,
+        "allow_credentials": allow_credentials,
+        "allow_methods": ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
+        "allow_headers": ["*"],
+    }
+
+
+app.add_middleware(CORSMiddleware, **resolve_cors_config(get_settings()))
 app.add_middleware(_SSESafeGZipAndCacheMiddleware, minimum_size=500)
 
 
@@ -367,12 +374,15 @@ async def export_8d_report(analysis_id: str) -> PlainTextResponse:
 
 
 @app.get("/api/yms/cases")
-async def list_cases(status: str = "all") -> dict[str, Any]:
+async def list_cases(
+    status: str = "all",
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
     sdb = YmsSqliteStore.from_settings()
     allowed = status if status in {"active", "revoked", "all"} else "all"
 
     def _query() -> dict[str, Any]:
-        cases = sdb.list_verified_cases(limit=50, status=allowed)
+        cases = sdb.list_verified_cases(limit=limit, status=allowed)
         counts = sdb.get_verified_case_counts()
         return {
             "cases": cases,
@@ -444,35 +454,40 @@ async def hub_fdc_cases() -> dict[str, Any]:
     cfg = get_settings()
     sdb = YmsSqliteStore.from_settings(cfg)
 
-    async def _fetch_active_cases() -> list[dict[str, Any]]:
+    async def _fetch_active_cases() -> tuple[list[dict[str, Any]], bool, str | None]:
         out: list[dict[str, Any]] = []
         try:
             async with borrow_async_client(timeout=httpx.Timeout(10.0, connect=3.0)) as client:
                 resp = await client.get(f"{cfg.fdc_base_url.rstrip('/')}/api/knowledge/chunks")
-                if resp.status_code == 200:
+                if resp.status_code != 200:
+                    return [], False, f"FDC 服务返回 HTTP {resp.status_code}"
+                try:
                     chunks = resp.json()
-                    if isinstance(chunks, list):
-                        for ch in chunks:
-                            if not isinstance(ch, dict):
-                                continue
-                            cid = str(ch.get("chunk_id") or "")
-                            if cid.startswith("case-"):
-                                body = str(ch.get("text") or ch.get("body") or "")
-                                out.append(
-                                    {
-                                        "chunk_id": cid,
-                                        "title": str(ch.get("title") or cid),
-                                        "subsystem": str(ch.get("subsystem") or "vacuum_pressure"),
-                                        "body": body,
-                                        "text": body,
-                                        "status": "active",
-                                    }
-                                )
-        except Exception:
-            pass
-        return out
+                except Exception:
+                    return [], False, "FDC 服务返回的案例列表非合法 JSON"
+                if not isinstance(chunks, list):
+                    return [], False, "FDC 服务返回的案例列表格式异常"
+                for ch in chunks:
+                    if not isinstance(ch, dict):
+                        continue
+                    cid = str(ch.get("chunk_id") or "")
+                    if cid.startswith("case-"):
+                        body = str(ch.get("text") or ch.get("body") or "")
+                        out.append(
+                            {
+                                "chunk_id": cid,
+                                "title": str(ch.get("title") or cid),
+                                "subsystem": str(ch.get("subsystem") or "vacuum_pressure"),
+                                "body": body,
+                                "text": body,
+                                "status": "active",
+                            }
+                        )
+                return out, True, None
+        except Exception as exc:
+            return [], False, f"FDC 服务不可达（{type(exc).__name__}）"
 
-    active_cases, revoked_cases = await asyncio.gather(
+    (active_cases, fdc_connected, fdc_error), revoked_cases = await asyncio.gather(
         _fetch_active_cases(),
         asyncio.to_thread(sdb.list_revoked_fdc_cases, limit=50),
     )
@@ -481,6 +496,8 @@ async def hub_fdc_cases() -> dict[str, Any]:
         "revoked": revoked_cases,
         "active_count": len(active_cases),
         "revoked_count": len(revoked_cases),
+        "fdc_connected": fdc_connected,
+        "fdc_error": fdc_error,
     }
 
 
@@ -513,22 +530,43 @@ async def hub_fdc_revoke_case(chunk_id: str, req: CaseRevokeRequest) -> dict[str
                 raise HTTPException(status_code=404, detail=f"未找到 FDC 案例 {chunk_id}。")
 
             body = str(target.get("text") or target.get("body") or "")
+            # Write-ahead archive BEFORE upstream delete so local SQLite errors never cause irreversible FDC case loss.
+            try:
+                prev_archived = await asyncio.to_thread(sdb.get_archived_fdc_case, chunk_id)
+                archived = await asyncio.to_thread(
+                    sdb.archive_fdc_case,
+                    chunk_id=chunk_id,
+                    title=str(target.get("title") or chunk_id),
+                    subsystem=str(target.get("subsystem") or "vacuum_pressure"),
+                    body=body,
+                    reason=req.reason or "误操作或结论已过时",
+                )
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"本地归档快照写入失败，已中止 FDC 索引摘除以防案例丢失：{exc}",
+                ) from exc
+
             del_headers = {"X-API-Key": cfg.fdc_admin_api_key} if cfg.fdc_admin_api_key else {}
-            del_resp = await client.delete(f"{base}/api/knowledge/chunks/{chunk_id}", headers=del_headers)
+            try:
+                del_resp = await client.delete(f"{base}/api/knowledge/chunks/{chunk_id}", headers=del_headers)
+            except Exception as exc:
+                try:
+                    await asyncio.to_thread(sdb.rollback_fdc_case_archive, chunk_id, prev_archived)
+                except Exception:
+                    pass
+                raise HTTPException(status_code=502, detail=f"FDC 案例作废失败：{exc}") from exc
+
             if del_resp.status_code not in (200, 204):
+                try:
+                    await asyncio.to_thread(sdb.rollback_fdc_case_archive, chunk_id, prev_archived)
+                except Exception:
+                    pass
                 err_status = del_resp.status_code if 400 <= del_resp.status_code < 600 else 502
                 raise HTTPException(
                     status_code=err_status,
                     detail=f"FDC 索引摘除失败：{del_resp.text[:200]}",
                 )
-            archived = await asyncio.to_thread(
-                sdb.archive_fdc_case,
-                chunk_id=chunk_id,
-                title=str(target.get("title") or chunk_id),
-                subsystem=str(target.get("subsystem") or "vacuum_pressure"),
-                body=body,
-                reason=req.reason or "误操作或结论已过时",
-            )
             return {"case": archived}
     except HTTPException:
         raise

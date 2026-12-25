@@ -1698,6 +1698,161 @@ def test_shared_sse_parser_all_zero_csv_guard_and_cross_panel_sync_contracts(tmp
         assert token in kb_view
 
 
+def _run_fdc_format_helper(fn_name: str, args: list) -> object:
+    node = _find_node()
+    if not node:
+        pytest.skip("Node.js runtime not found")
+    util_url = (FRONTEND_SRC / "utils" / "fdcFormat.js").resolve().as_uri()
+    script = (
+        f"import * as mod from '{util_url}';"
+        "const fnName = process.argv[1];"
+        "const args = JSON.parse(process.argv[2]);"
+        "if (fnName === 'SUBSYSTEM_ZH') { console.log(JSON.stringify(mod.SUBSYSTEM_ZH)); }"
+        "else { console.log(JSON.stringify(mod[fnName](...args))); }"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script, fn_name, json.dumps(args)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def test_p2_14_cases_revoked_pagination_fdc_subsystems_and_zscore_sanitization(tmp_path, monkeypatch) -> None:
+    # 1. Write -> Read-Back + Boundary: >50 active YMS cases MUST NOT mask revoked tab in /api/yms/cases?status=all
+    db_path = tmp_path / "p2_14_cases_pagination.db"
+    sdb = YmsSqliteStore(db_path)
+
+    for idx in range(55):
+        aid = f"ANA-ACT-{idx:03d}"
+        sdb.save_analysis(
+            analysis_id=aid,
+            wafer_id=f"LOT-ACT-W{idx:03d}",
+            lot_id="LOT-ACT",
+            vision_route="onnx_only",
+            final_pattern="Edge-Ring",
+            yield_pct=78.0,
+            status="pending_review",
+            report={
+                "defect_pattern": "Edge-Ring",
+                "executive_summary": f"Active case #{idx}",
+                "root_cause_hypotheses": [
+                    {"step_id": "ETCH_MAIN", "tool_id": f"ETCH-{idx:03d}", "chamber_id": "CH-A"}
+                ],
+                "eight_d_draft": {"d5_corrective_actions": [f"Action {idx}"]},
+            },
+            trace=[],
+            usage={},
+        )
+        sdb.submit_review(aid, decision="confirmed")
+
+    revoked_ids: list[str] = []
+    for idx in range(3):
+        aid = f"ANA-REV-{idx:03d}"
+        sdb.save_analysis(
+            analysis_id=aid,
+            wafer_id=f"LOT-REV-W{idx:03d}",
+            lot_id="LOT-REV",
+            vision_route="onnx_only",
+            final_pattern="Scratch",
+            yield_pct=81.0,
+            status="pending_review",
+            report={
+                "defect_pattern": "Scratch",
+                "executive_summary": f"Revoked case #{idx}",
+                "root_cause_hypotheses": [
+                    {"step_id": "CMP_MAIN", "tool_id": f"CMP-{idx:03d}", "chamber_id": "CH-R"}
+                ],
+                "eight_d_draft": {"d5_corrective_actions": [f"Revoke action {idx}"]},
+            },
+            trace=[],
+            usage={},
+        )
+        conf = sdb.submit_review(aid, decision="confirmed")
+        assert conf["case_id"] is not None
+        sdb.revoke_verified_case(conf["case_id"], reason=f"过时作废 #{idx}")
+        revoked_ids.append(conf["case_id"])
+
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    client = TestClient(app)
+
+    all_resp = client.get("/api/yms/cases?status=all")
+    assert all_resp.status_code == 200
+    all_body = all_resp.json()
+    assert all_body["active_count"] == 55
+    assert all_body["revoked_count"] == 3
+    active_items = [c for c in all_body["cases"] if c["status"] == "active"]
+    revoked_items = [c for c in all_body["cases"] if c["status"] == "revoked"]
+    assert len(active_items) == 50
+    assert len(revoked_items) == 3
+    assert {c["case_id"] for c in revoked_items} == set(revoked_ids)
+
+    # Boundary & negative query validation on /api/yms/cases
+    assert client.get("/api/yms/cases?status=revoked").json()["cases"] == revoked_items
+    assert client.get("/api/yms/cases?limit=0").status_code == 422
+    assert client.get("/api/yms/cases?limit=201").status_code == 422
+    assert len(sdb.list_verified_cases(limit=True, status="revoked")) == 3  # type: ignore[arg-type]
+
+    # 2. Node tests for fdcFormat.js: complete SUBSYSTEM_ZH + non-finite z_score & bar sanitization
+    sub_map = _run_fdc_format_helper("SUBSYSTEM_ZH", [])
+    assert sub_map["tcp_rf"] == "顶部射频子系统"
+    assert sub_map["helium_chuck"] == "氦气背冷卡盘"
+    assert sub_map["optical_oes"] == "光学终点/OES"
+    assert sub_map["vacuum_pressure"] == "真空压力子系统"
+
+    # Happy & boundary values
+    assert _run_fdc_format_helper("formatZScore", [3.456, 2]) == "3.46σ"
+    assert _run_fdc_format_helper("formatZScore", [-4.2, 1]) == "-4.2σ"
+    assert _run_fdc_format_helper("formatZScore", [0, 2]) == "0.00σ"
+    assert _run_fdc_format_helper("formatZScore", ["2.5", 2]) == "2.50σ"
+    assert _run_fdc_format_helper("computeZBarPercent", [-3.0, 6, 6]) == 50
+    assert _run_fdc_format_helper("computeZBarPercent", [12.0, 6, 6]) == 100
+    assert _run_fdc_format_helper("computeZBarPercent", [0.01, 6, 6]) == 6
+
+    # Negative / malformed / non-finite values must NEVER produce "NaNσ", "Infinityσ", or NaN widths
+    for bad_val in (None, "", "   ", "NaN", "Infinity", "abc", True, False, {}):
+        assert _run_fdc_format_helper("formatZScore", [bad_val, 2]) == "--"
+        assert _run_fdc_format_helper("formatFiniteNumber", [bad_val, 1]) == "--"
+        assert _run_fdc_format_helper("computeZBarPercent", [bad_val, 6, 6]) == 0
+
+    # 3. Frontend contracts for FdcDrawer.jsx and FdcWorkbenchView.jsx
+    fdc_drawer = (FRONTEND_SRC / "components" / "FdcDrawer.jsx").read_text(encoding="utf-8")
+    fdc_view = (FRONTEND_SRC / "components" / "FdcWorkbenchView.jsx").read_text(encoding="utf-8")
+
+    for token in (
+        'from "../utils/fdcFormat.js"',
+        "formatFiniteNumber(data.health_index, 1)",
+        "formatZScore(s.max_z, 1)",
+    ):
+        assert token in fdc_drawer
+    assert "Number(s.max_z).toFixed" not in fdc_drawer
+    assert "Number(data.health_index).toFixed" not in fdc_drawer
+
+    for token in (
+        'from "../utils/fdcFormat.js"',
+        "fdcCasesConnected",
+        "fdcCasesError",
+        "d.fdc_connected !== false",
+        "FDC 服务当前断联",
+        "formatZScore(ch?.z_score, 2)",
+        "formatZScore(s.z_score, 2)",
+        "formatZScore(extraChannel.z_score, 2)",
+        "formatZScore(c.z_score, 1)",
+        "computeZBarPercent(zNum, 6, 6)",
+    ):
+        assert token in fdc_view
+    for unsafe_expr in (
+        "Number(ch.z_score).toFixed",
+        "Number(s.z_score).toFixed",
+        "Number(extraChannel.z_score).toFixed",
+        "Number(c.z_score).toFixed",
+    ):
+        assert unsafe_expr not in fdc_view
+
+
+
 
 
 

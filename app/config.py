@@ -34,6 +34,13 @@ def _as_int(value: str | None, default: int) -> int:
         return default
 
 
+def _as_csv_tuple(value: str | None, default: tuple[str, ...]) -> tuple[str, ...]:
+    if value is None or not value.strip():
+        return default
+    parts = tuple(item.strip() for item in value.split(",") if item.strip())
+    return parts or default
+
+
 def _resolve_path(raw: str | None, default_rel: str) -> Path:
     val = (raw or default_rel).strip()
     p = Path(val)
@@ -71,6 +78,8 @@ class Settings:
     max_daily_vlm_calls: int
     normal_yield_fast_pass_threshold: float = 96.0
     max_agent_steps: int = 4
+    cors_allow_origins: tuple[str, ...] = ("*",)
+    cors_allow_credentials: bool = False
 
 
 @lru_cache(maxsize=1)
@@ -97,4 +106,6 @@ def get_settings() -> Settings:
         fdc_admin_api_key=os.getenv("FDC_ADMIN_API_KEY", "").strip(),
         max_daily_llm_calls=_as_int(os.getenv("MAX_DAILY_LLM_CALLS"), 500),
         max_daily_vlm_calls=_as_int(os.getenv("MAX_DAILY_VLM_CALLS"), 200),
+        cors_allow_origins=_as_csv_tuple(os.getenv("CORS_ALLOW_ORIGINS"), ("*",)),
+        cors_allow_credentials=_as_bool(os.getenv("CORS_ALLOW_CREDENTIALS"), False),
     )
