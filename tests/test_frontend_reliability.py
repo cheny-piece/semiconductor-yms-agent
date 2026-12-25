@@ -1998,6 +1998,186 @@ def test_round57_perspective_e_ui_ux_dark_mode_a11y_and_safe_diagnosis_rendering
     assert obs["routing_and_hitl"]["total_analyses"] == 1
 
 
+def _run_build_local_fdc_csv_preview(csv_text, filename: str = "sample.csv") -> dict | None:
+    node = _find_node()
+    if not node:
+        pytest.skip("Node.js runtime not found")
+    util_url = (FRONTEND_SRC / "utils" / "fdcCsvPreview.js").resolve().as_uri()
+    script = (
+        f"import {{ buildLocalFdcCsvPreview }} from '{util_url}';"
+        "const text = JSON.parse(process.argv[1]);"
+        "const filename = process.argv[2];"
+        "console.log(JSON.stringify(buildLocalFdcCsvPreview(text, filename)));"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script, json.dumps(csv_text), filename],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def test_round58_perspective_a_e2e_stream_eof_isolated_csv_preview_review_jump_and_drawer_retry(
+    tmp_path, monkeypatch
+) -> None:
+    # 1. Happy path: Node verification of buildLocalFdcCsvPreview with preferred & custom sensor CSVs
+    fdc_csv = (
+        '\ufeff"Time","Step","Pressure","RF Pwr","Vat Valve"\n'
+        "0,4,10.2,300,45.0\n"
+        "1,4,10.8,305,46.2\n"
+        "2,4,11.4,310,47.5\n"
+    )
+    preview = _run_build_local_fdc_csv_preview(fdc_csv, "lam9600_test.csv")
+    assert preview is not None
+    assert preview["wafer_id"] == "upload:lam9600_test.csv"
+    assert preview["is_local_preview"] is True
+    # Must isolate all prior-wafer metrics cleanly
+    assert preview["detection"] == {}
+    assert preview["multivariate"] == {}
+    assert preview["modality_breakdown"] == {}
+    assert preview["causal_analysis"] == {}
+    assert preview["top_contributors"] == []
+    assert preview["all_signals"] == []
+    assert set(preview["plot_series"].keys()) == {"Pressure", "RF Pwr", "Vat Valve"}
+    assert len(preview["plot_series"]["Pressure"]) == 3
+    assert preview["plot_series"]["Pressure"][1]["value"] == 10.8
+
+    custom_sensor_csv = "Time,ChuckTemp,HeFlow\n0,60.0,12.5\n1,60.0,12.5\n2,60.0,12.5\n"
+    custom_preview = _run_build_local_fdc_csv_preview(custom_sensor_csv, "custom.csv")
+    assert custom_preview is not None
+    assert set(custom_preview["plot_series"].keys()) == {"ChuckTemp", "HeFlow"}
+    # Constant series falls back safely to std=1 -> ref_std=0.35 (finite, non-zero)
+    assert custom_preview["plot_series"]["ChuckTemp"][0]["ref_std"] == pytest.approx(0.35)
+
+    # 2. Boundary & empty states
+    for empty_or_short in ("", "   \n", None, "Time,Pressure\n0,10.0\n"):
+        assert _run_build_local_fdc_csv_preview(empty_or_short, "short.csv") is None
+
+    sparse_csv = "Time,Pressure\n0,10.0\n1,NaN\n2,12.0\n"
+    sparse_preview = _run_build_local_fdc_csv_preview(sparse_csv, "sparse.csv")
+    assert sparse_preview is not None
+    assert len(sparse_preview["plot_series"]["Pressure"]) == 2
+
+    # 3. Negative / user misoperation: YMS wafer-map CSVs and garbage text must NOT render bogus FDC plots
+    assert _run_build_local_fdc_csv_preview("0,1,2\n1,2,1\n0,1,0\n", "wafer_matrix.csv") is None
+    assert (
+        _run_build_local_fdc_csv_preview(
+            "x,y,status\n0,0,pass\n1,0,fail\n0,1,pass\n", "wafer_coords.csv"
+        )
+        is None
+    )
+    assert _run_build_local_fdc_csv_preview("foo,bar\nabc,def\nghi,jkl\n", "bad.csv") is None
+
+    # 4. Frontend E2E contracts across App, FdcWorkbenchView, YmsCaseKnowledgeView, and FdcDrawer
+    app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
+    fdc_view = (FRONTEND_SRC / "components" / "FdcWorkbenchView.jsx").read_text(encoding="utf-8")
+    kb_view = (FRONTEND_SRC / "components" / "YmsCaseKnowledgeView.jsx").read_text(encoding="utf-8")
+    fdc_drawer = (FRONTEND_SRC / "components" / "FdcDrawer.jsx").read_text(encoding="utf-8")
+
+    for token in (
+        "pendingCsvRollbackRef",
+        "receivedTerminal",
+        "分析流提前中断，未收到完整归因结论，请重试。",
+        'setYmsFollowupInput("")',
+        'tc.tool === "find_similar_wafers"',
+        "casesError",
+        "casesError={casesError}",
+        "reviewFeedback",
+        "focusCaseTarget",
+        "前往案例库查看",
+        "return { ok: true };",
+        "return { ok: false, error: e.message };",
+    ):
+        assert token in app_jsx
+
+    for token in (
+        'from "../utils/fdcCsvPreview.js"',
+        "buildLocalFdcCsvPreview(text, file.name)",
+        "pendingUploadRollbackRef",
+        "FDC 分析流提前中断，未收到完整排障结论，请重试。",
+        "上传分析流提前中断，未收到完整排障结论，请重试。",
+        'setFollowupInput("")',
+        'setErr("")',
+        "if (fdcCaseBusy) return;",
+    ):
+        assert token in fdc_view
+
+    for token in (
+        "casesError = \"\"",
+        "focusCaseTarget = null",
+        "openingAnalysisId",
+        "handleOpenInWorkbench",
+        "if (actionBusy) return;",
+        "setAuditActionMsg((prev) => (prev.isError ? { text: \"\", isError: false } : prev))",
+        "matched.status === \"revoked\" ? \"revoked\" : \"active\"",
+    ):
+        assert token in kb_view
+
+    for token in (
+        "retryTick",
+        "setRetryTick((t) => t + 1)",
+        "重新查询",
+    ):
+        assert token in fdc_drawer
+
+    # 5. Write -> Read-Back closed loop: confirm -> case_id -> reject -> revoked_case_ids -> bucket read-back
+    db_path = tmp_path / "round58_review_feedback.db"
+    sdb = YmsSqliteStore(db_path)
+    sdb.save_analysis(
+        analysis_id="YMS-R58-001",
+        wafer_id="LOT-202612-01-W01",
+        lot_id="LOT-202612-01",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=78.0,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "Round 58 确认沉淀与驳回联动闭环测试",
+            "root_cause_hypotheses": [
+                {
+                    "step_id": "ETCH_MAIN",
+                    "tool_id": "ETCH-03",
+                    "chamber_id": "CH-B",
+                    "rationale": "边缘环高显著共性",
+                    "evidence_ids": ["STAT-01"],
+                }
+            ],
+            "eight_d_draft": {"d5_corrective_actions": ["检查并更换聚焦环"]},
+        },
+        trace=[],
+        usage={"llm_calls": 1, "vlm_calls": 0, "total_tokens": 150, "total_latency_ms": 180},
+    )
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    client = TestClient(app)
+
+    confirm_resp = client.post(
+        "/api/yms/analyses/YMS-R58-001/review",
+        json={"decision": "confirmed"},
+    )
+    assert confirm_resp.status_code == 200
+    confirm_data = confirm_resp.json()
+    cid = confirm_data.get("case_id")
+    assert cid and confirm_data.get("merged") is False
+
+    cases_after_confirm = client.get("/api/yms/cases?status=all").json()["cases"]
+    assert any(c["case_id"] == cid and (c.get("status") or "active") == "active" for c in cases_after_confirm)
+
+    reject_resp = client.post(
+        "/api/yms/analyses/YMS-R58-001/review",
+        json={"decision": "rejected", "rejection_reason": "视觉误判"},
+    )
+    assert reject_resp.status_code == 200
+    reject_data = reject_resp.json()
+    assert cid in (reject_data.get("revoked_case_ids") or [])
+
+    cases_after_reject = client.get("/api/yms/cases?status=all").json()["cases"]
+    assert any(c["case_id"] == cid and c.get("status") == "revoked" for c in cases_after_reject)
+
+
+
 
 
 

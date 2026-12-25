@@ -58,11 +58,13 @@ function formatLocalTime(isoStr) {
 
 export default function YmsCaseKnowledgeView({
   casesData,
+  casesError = "",
   onRefreshCases,
   active = true,
   onOpenAnalysisInWorkbench,
   onAnalysisReviewed,
   externalReviewSync,
+  focusCaseTarget = null,
 }) {
   const [caseTab, setCaseTab] = useState("active");
   const [caseFilter, setCaseFilter] = useState("");
@@ -88,6 +90,7 @@ export default function YmsCaseKnowledgeView({
   const [rejectTargetId, setRejectTargetId] = useState(null);
   const [rejectReason, setRejectReason] = useState(REJECT_REASONS[0]);
   const [auditBusyId, setAuditBusyId] = useState(null);
+  const [openingAnalysisId, setOpeningAnalysisId] = useState(null);
   const [auditActionMsg, setAuditActionMsg] = useState({ text: "", isError: false });
 
   const [replayOpen, setReplayOpen] = useState(false);
@@ -229,6 +232,7 @@ export default function YmsCaseKnowledgeView({
       const list = d.analyses || [];
       setRecentAnalyses(list);
       if (d.summary) setAuditSummary(d.summary);
+      setAuditActionMsg((prev) => (prev.isError ? { text: "", isError: false } : prev));
       return list;
     } catch (e) {
       if (e.name !== "AbortError" && auditAbortRef.current === controller) {
@@ -371,6 +375,7 @@ export default function YmsCaseKnowledgeView({
   });
 
   const handleRevoke = async (caseId) => {
+    if (actionBusy) return;
     setActionBusy(true);
     setActionMsg({ text: "", isError: false });
     try {
@@ -398,6 +403,7 @@ export default function YmsCaseKnowledgeView({
   };
 
   const handleRestore = async (caseId) => {
+    if (actionBusy) return;
     setActionBusy(true);
     setActionMsg({ text: "", isError: false });
     try {
@@ -491,6 +497,28 @@ export default function YmsCaseKnowledgeView({
     }
   };
 
+  const handleOpenInWorkbench = async (analysisId) => {
+    if (!onOpenAnalysisInWorkbench || !analysisId || openingAnalysisId) return;
+    setOpeningAnalysisId(analysisId);
+    setAuditActionMsg((prev) => (prev.isError ? { text: "", isError: false } : prev));
+    try {
+      const res = await onOpenAnalysisInWorkbench(analysisId);
+      if (res && res.ok === false && !res.aborted) {
+        setAuditActionMsg({
+          text: `工作台回看加载失败：${res.error || "未知错误"}`,
+          isError: true,
+        });
+      }
+    } catch (e) {
+      setAuditActionMsg({
+        text: `工作台回看加载失败：${e.message || e}`,
+        isError: true,
+      });
+    } finally {
+      setOpeningAnalysisId(null);
+    }
+  };
+
   const locateCase = (caseId) => {
     if (!caseId) return;
     const isRevoked = revokedCases.some((c) => c.case_id === caseId);
@@ -569,14 +597,28 @@ export default function YmsCaseKnowledgeView({
   const displayedAnalyses = isPinnedExtra ? [pinnedAnalysis, ...recentAnalyses] : recentAnalyses;
 
   useEffect(() => {
+    if (active && focusCaseTarget?.caseId) {
+      locateCase(focusCaseTarget.caseId);
+    }
+  }, [active, focusCaseTarget]);
+
+  useEffect(() => {
     const targetId = pendingScrollCaseRef.current;
     if (!targetId) return;
+    const matched = allCases.find((c) => c.case_id === targetId);
+    if (matched) {
+      const targetTab = matched.status === "revoked" ? "revoked" : "active";
+      if (caseTab !== targetTab) {
+        setCaseTab(targetTab);
+        return;
+      }
+    }
     const el = caseCardRefs.current[targetId];
     if (el) {
       pendingScrollCaseRef.current = null;
       el.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
-  }, [highlightCaseId, caseTab, caseFilter, visibleCases.length]);
+  }, [highlightCaseId, caseTab, caseFilter, casesData, visibleCases.length]);
 
   useEffect(() => {
     const targetId = pendingScrollAnalysisRef.current;
@@ -760,6 +802,23 @@ export default function YmsCaseKnowledgeView({
             placeholder="按案例号 / 缺陷模式 / 机台筛选..."
             className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500"
           />
+
+          {casesError && (
+            <div
+              role="alert"
+              aria-live="assertive"
+              className="p-2.5 rounded-lg border bg-red-50 dark:bg-red-950/40 border-red-300 dark:border-red-500/40 text-xs text-red-700 dark:text-red-200 flex flex-wrap items-center justify-between gap-2"
+            >
+              <span>{casesError}</span>
+              <button
+                type="button"
+                onClick={() => onRefreshCases?.()}
+                className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 text-[11px] font-medium hover:bg-red-100 dark:hover:bg-red-900/40"
+              >
+                重试
+              </button>
+            </div>
+          )}
 
           {actionMsg.text && (
             <div
@@ -1315,11 +1374,12 @@ export default function YmsCaseKnowledgeView({
                           {onOpenAnalysisInWorkbench && (
                             <button
                               type="button"
-                              onClick={() => onOpenAnalysisInWorkbench(item.analysis_id)}
-                              className="text-indigo-600 dark:text-indigo-400 hover:underline font-medium flex items-center gap-0.5"
+                              disabled={Boolean(openingAnalysisId)}
+                              onClick={() => handleOpenInWorkbench(item.analysis_id)}
+                              className="text-indigo-600 dark:text-indigo-400 hover:underline font-medium flex items-center gap-0.5 disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                               <ArrowUpRight className="w-3 h-3" />
-                              工作台回看
+                              {openingAnalysisId === item.analysis_id ? "加载中..." : "工作台回看"}
                             </button>
                           )}
                         </div>
@@ -1534,11 +1594,12 @@ export default function YmsCaseKnowledgeView({
                           {onOpenAnalysisInWorkbench && (
                             <button
                               type="button"
-                              onClick={() => onOpenAnalysisInWorkbench(a.analysis_id)}
-                              className="px-2 py-1 rounded-md bg-indigo-50 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 border border-indigo-200 dark:border-indigo-500/40 text-indigo-700 dark:text-indigo-300 font-medium flex items-center gap-1"
+                              disabled={Boolean(openingAnalysisId)}
+                              onClick={() => handleOpenInWorkbench(a.analysis_id)}
+                              className="px-2 py-1 rounded-md bg-indigo-50 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 border border-indigo-200 dark:border-indigo-500/40 text-indigo-700 dark:text-indigo-300 font-medium flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                               <ArrowUpRight className="w-3 h-3" />
-                              工作台回看
+                              {openingAnalysisId === a.analysis_id ? "加载中..." : "工作台回看"}
                             </button>
                           )}
                         </div>

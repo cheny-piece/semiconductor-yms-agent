@@ -122,6 +122,10 @@ function ToolCallCard({ tc }) {
     if (tc.tool === "inspect_commonality_detail") {
       return `拉取 ${res.step_id}/${res.tool_id} 近期 ${(res.recent_records || []).length} 条 PM 与良率记录`;
     }
+    if (tc.tool === "find_similar_wafers") {
+      const matched = Array.isArray(res.similar_wafers) ? res.similar_wafers.length : 0;
+      return `检索到 ${matched} 片历史相似晶圆`;
+    }
     if (tc.tool === "search_yms_knowledge") {
       const titles = (res.documents || []).map((d) => `${d.evidence_id}:${d.defect_type}`).join("、");
       return `命中 ${(res.documents || []).length} 条工艺机理/案例（${titles || "无"}）`;
@@ -242,13 +246,17 @@ export default function App() {
 
   const [reviewStatus, setReviewStatus] = useState("");
   const [reviewBusy, setReviewBusy] = useState(false);
+  const [reviewFeedback, setReviewFeedback] = useState({ text: "", caseId: null });
   const [rejectReason, setRejectReason] = useState("视觉误判");
   const [showRejectBox, setShowRejectBox] = useState(false);
   const [casesData, setCasesData] = useState({ cases: [], active_count: 0, revoked_count: 0 });
+  const [casesError, setCasesError] = useState("");
+  const [focusCaseTarget, setFocusCaseTarget] = useState(null);
   const [ymsSubTab, setYmsSubTab] = useState("diagnose");
 
   const fileInputRef = useRef(null);
   const pendingWaferRef = useRef(null);
+  const pendingCsvRollbackRef = useRef(null);
   const rejectTriggerRef = useRef(null);
   const rejectSelectRef = useRef(null);
   const abortRef = useRef(null);
@@ -362,20 +370,24 @@ export default function App() {
   };
 
   const refreshCases = () => {
+    setCasesError("");
     return fetch("/api/yms/cases?status=all")
-      .then((r) => {
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      .then(async (r) => {
+        if (!r.ok) throw new Error(await readHttpError(r));
         return r.json();
       })
       .then((d) => {
         const list = d.cases || [];
+        setCasesError("");
         setCasesData({
           cases: list,
           active_count: d.active_count ?? list.filter((x) => (x.status || "active") === "active").length,
           revoked_count: d.revoked_count ?? list.filter((x) => x.status === "revoked").length,
         });
       })
-      .catch(() => {});
+      .catch((e) => {
+        setCasesError(`案例库列表加载失败：${e.message}`);
+      });
   };
 
   useEffect(() => {
@@ -480,8 +492,10 @@ export default function App() {
     setDoneData(null);
     setErrorMsg("");
     setReviewStatus("");
+    setReviewFeedback({ text: "", caseId: null });
     setShowRejectBox(false);
     setYmsFollowups([]);
+    setYmsFollowupInput("");
   };
 
   const cancelYmsStream = () => {
@@ -489,12 +503,17 @@ export default function App() {
       abortRef.current.abort();
       abortRef.current = null;
     }
+    if (pendingCsvRollbackRef.current) {
+      const rollback = pendingCsvRollbackRef.current;
+      pendingCsvRollbackRef.current = null;
+      rollback();
+    }
     setRunning(false);
     setStageMsg("");
     setErrorMsg("已手动中止当前归因分析。");
   };
 
-  const runStreamAnalysis = async (payload) => {
+  const runStreamAnalysis = async (payload, options = {}) => {
     if (replayAbortRef.current) {
       replayAbortRef.current.abort();
       replayAbortRef.current = null;
@@ -504,6 +523,19 @@ export default function App() {
     const controller = new AbortController();
     abortRef.current = controller;
     const timeoutId = setTimeout(() => controller.abort(), 55000);
+    let receivedClassify = false;
+    let receivedTerminal = false;
+    const rollbackIfUnaccepted = () => {
+      if (!receivedClassify) {
+        if (pendingCsvRollbackRef.current) {
+          const rollback = pendingCsvRollbackRef.current;
+          pendingCsvRollbackRef.current = null;
+          rollback();
+        } else if (typeof options.onRejected === "function") {
+          options.onRejected();
+        }
+      }
+    };
 
     setRunning(true);
     try {
@@ -521,24 +553,38 @@ export default function App() {
         (eventName, data) => {
           if (abortRef.current !== controller) return;
           if (eventName === "stage") setStageMsg(data.message || "");
-          else if (eventName === "classify") setClassifyData(data);
-          else if (eventName === "vlm_review") setVlmData(data);
+          else if (eventName === "classify") {
+            receivedClassify = true;
+            pendingCsvRollbackRef.current = null;
+            setClassifyData(data);
+          } else if (eventName === "vlm_review") setVlmData(data);
           else if (eventName === "commonality") setCommonalityData(data);
           else if (eventName === "tool_call") setToolCalls((prev) => [...prev, data]);
           else if (eventName === "verify") setVerifyEvents((prev) => [...prev, data]);
           else if (eventName === "done") {
+            receivedClassify = true;
+            receivedTerminal = true;
+            pendingCsvRollbackRef.current = null;
             setDoneData(data);
             setReviewStatus(data.status || "pending_review");
             setStageMsg("");
           } else if (eventName === "error") {
+            receivedTerminal = true;
+            rollbackIfUnaccepted();
             setErrorMsg(data.error || "分析流发生错误");
             setStageMsg("");
           }
         },
         () => abortRef.current !== controller
       );
+      if (abortRef.current === controller && !receivedTerminal) {
+        rollbackIfUnaccepted();
+        setErrorMsg("分析流提前中断，未收到完整归因结论，请重试。");
+        setStageMsg("");
+      }
     } catch (e) {
       if (abortRef.current !== controller) return;
+      rollbackIfUnaccepted();
       if (e.name === "AbortError") setErrorMsg("分析请求超时或已中止。");
       else setErrorMsg(String(e.message || e));
       setStageMsg("");
@@ -546,6 +592,7 @@ export default function App() {
       clearTimeout(timeoutId);
       if (abortRef.current === controller) {
         abortRef.current = null;
+        pendingCsvRollbackRef.current = null;
         setRunning(false);
         setStageMsg("");
       }
@@ -621,13 +668,14 @@ export default function App() {
     reader.onload = () => {
       const csvText = String(reader.result || "");
       const parsed = parseWaferCsvLocal(csvText);
-      runStreamAnalysis({
-        csv_text: csvText,
-        wafer_id: uploadedWaferId,
-        lot_id: "CUSTOM_UPLOAD",
-        force_deep: forceDeep,
-      });
+      const detailBeforeUpload = waferDetail;
+      const onRejected = () => {
+        if (detailBeforeUpload) {
+          setWaferDetail(detailBeforeUpload);
+        }
+      };
       if (parsed) {
+        pendingCsvRollbackRef.current = onRejected;
         setWaferDetail({
           wafer_id: uploadedWaferId,
           lot_id: "CUSTOM_UPLOAD",
@@ -635,7 +683,18 @@ export default function App() {
           yield_pct: parsed.yieldPct,
           wafer_map: parsed.waferMap,
         });
+      } else {
+        pendingCsvRollbackRef.current = null;
       }
+      runStreamAnalysis(
+        {
+          csv_text: csvText,
+          wafer_id: uploadedWaferId,
+          lot_id: "CUSTOM_UPLOAD",
+          force_deep: forceDeep,
+        },
+        { onRejected }
+      );
     };
     reader.readAsText(file);
     e.target.value = "";
@@ -651,6 +710,7 @@ export default function App() {
     const controller = new AbortController();
     followupAbortRef.current = controller;
     setYmsFollowupBusy(true);
+    setErrorMsg("");
     try {
       const history = ymsFollowups.slice(-5).flatMap((turn) => [
         { role: "user", content: turn.q },
@@ -743,9 +803,13 @@ export default function App() {
       });
       setReviewStatus(rec.status || "pending_review");
       setYmsSubTab("diagnose");
+      return { ok: true };
     } catch (e) {
-      if (e.name === "AbortError" || replayAbortRef.current !== controller) return;
+      if (e.name === "AbortError" || replayAbortRef.current !== controller) {
+        return { ok: false, aborted: true };
+      }
       setErrorMsg(`工作台回看加载失败: ${e.message}`);
+      return { ok: false, error: e.message };
     } finally {
       if (replayAbortRef.current === controller) {
         replayAbortRef.current = null;
@@ -762,6 +826,8 @@ export default function App() {
     const controller = new AbortController();
     reviewAbortRef.current = controller;
     setReviewBusy(true);
+    setErrorMsg("");
+    setReviewFeedback({ text: "", caseId: null });
     try {
       const resp = await fetch(`/api/yms/analyses/${encodeURIComponent(aid)}/review`, {
         method: "POST",
@@ -783,6 +849,25 @@ export default function App() {
       if (reviewAbortRef.current !== controller) return;
       setReviewStatus(decision);
       setDoneData((prev) => (prev && prev.analysis_id === aid ? { ...prev, status: decision } : prev));
+      if (decision === "confirmed") {
+        setReviewFeedback({
+          text: d.case_id
+            ? d.merged
+              ? `已确认并去重合并至生效案例 ${d.case_id}（命中次数 +1）。`
+              : `已确认并沉淀为新案例 ${d.case_id}，已即时进入 Case Memory 召回库。`
+            : "已确认归因结论。",
+          caseId: d.case_id || null,
+        });
+      } else {
+        const revokedHint =
+          Array.isArray(d.revoked_case_ids) && d.revoked_case_ids.length > 0
+            ? `，并同步作废关联生效案例 ${d.revoked_case_ids.join(" / ")} 防记忆污染`
+            : "";
+        setReviewFeedback({
+          text: `已提交驳回标注（${rejectReason}）${revokedHint}。`,
+          caseId: null,
+        });
+      }
       setWorkbenchReviewSync({
         analysisId: aid,
         decision,
@@ -1033,11 +1118,13 @@ export default function App() {
           <div className={ymsSubTab === "kb_cases" ? "flex-1" : "hidden"}>
             <YmsCaseKnowledgeView
               casesData={casesData}
+              casesError={casesError}
               onRefreshCases={refreshCases}
               active={activeView === "yms" && ymsSubTab === "kb_cases"}
               onOpenAnalysisInWorkbench={handleOpenAnalysisInWorkbench}
               onAnalysisReviewed={handleExternalAnalysisReviewed}
               externalReviewSync={workbenchReviewSync}
+              focusCaseTarget={focusCaseTarget}
             />
           </div>
 
@@ -1546,6 +1633,28 @@ export default function App() {
                           驳回
                         </button>
                       </div>
+                      {reviewFeedback.text && (
+                        <div
+                          role="status"
+                          aria-live="polite"
+                          className="w-full p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-500/30 text-xs text-emerald-800 dark:text-emerald-200 flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <span>{reviewFeedback.text}</span>
+                          {reviewFeedback.caseId && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFocusCaseTarget({ caseId: reviewFeedback.caseId, seq: Date.now() });
+                                setYmsSubTab("kb_cases");
+                                refreshCases();
+                              }}
+                              className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-600 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 shrink-0"
+                            >
+                              前往案例库查看 {reviewFeedback.caseId}
+                            </button>
+                          )}
+                        </div>
+                      )}
                       {showRejectBox && (
                         <div
                           id="yms-workbench-reject-panel"

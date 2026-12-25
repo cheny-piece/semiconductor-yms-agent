@@ -45,6 +45,7 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState(null);
   const [err, setErr] = useState("");
+  const [retryTick, setRetryTick] = useState(0);
   const dialogRef = useRef(null);
   const closeBtnRef = useRef(null);
   const previousFocusRef = useRef(null);
@@ -145,7 +146,7 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [target]);
+  }, [target, retryTick]);
 
   if (!target) return null;
 
@@ -211,17 +212,37 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
             <div
               role="alert"
               aria-live="assertive"
-              className="p-3 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-300 dark:border-red-500/40 text-red-700 dark:text-red-200"
+              className="p-3 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-300 dark:border-red-500/40 text-red-700 dark:text-red-200 flex flex-wrap items-center justify-between gap-2"
             >
-              查询失败：{err}
+              <span>查询失败：{err}</span>
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => setRetryTick((t) => t + 1)}
+                className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 text-[11px] font-medium hover:bg-red-100 dark:hover:bg-red-900/40 disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
+              >
+                重新查询
+              </button>
             </div>
           )}
 
           {data && !data.connected && (
             <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-500/40 text-amber-900 dark:text-amber-200 space-y-2">
-              <div className="font-semibold flex items-center gap-1.5">
-                <AlertTriangle className="w-4 h-4" />
-                {data.status === "not_connected" ? "该工序暂未接入 FDC 探针（可插拔扩展）" : "FDC 服务当前不可达"}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-semibold flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4" />
+                  {data.status === "not_connected" ? "该工序暂未接入 FDC 探针（可插拔扩展）" : "FDC 服务当前不可达"}
+                </div>
+                {data.status !== "not_connected" && (
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() => setRetryTick((t) => t + 1)}
+                    className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 text-[11px] font-medium hover:bg-amber-100 dark:hover:bg-amber-900/40 disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
+                  >
+                    重新查询
+                  </button>
+                )}
               </div>
               <p className="leading-relaxed opacity-90">{data.message}</p>
             </div>

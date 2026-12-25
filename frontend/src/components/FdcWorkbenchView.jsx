@@ -29,6 +29,7 @@ import { encodeUtf8ToBase64 } from "../utils/base64.js";
 import { readHttpError } from "../utils/httpError.js";
 import { sanitizeWaveformPoints } from "../utils/waveformSanitize.js";
 import { readSseStream } from "../utils/sse.js";
+import { buildLocalFdcCsvPreview } from "../utils/fdcCsvPreview.js";
 import {
   SUBSYSTEM_ZH,
   SHAPE_ZH,
@@ -202,6 +203,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
   const fileInputRef = useRef(null);
   const abortRef = useRef(null);
   const streamingWaferRef = useRef(null);
+  const pendingUploadRollbackRef = useRef(null);
   const selectedWaferRef = useRef(selectedWafer);
   selectedWaferRef.current = selectedWafer;
   const skipNextWaferResetRef = useRef(null);
@@ -376,6 +378,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
   };
 
   const handleFdcRevoke = async (chunkId) => {
+    if (fdcCaseBusy) return;
     setFdcCaseBusy(true);
     setFdcCaseMsg({ text: "", isError: false });
     try {
@@ -403,6 +406,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
   };
 
   const handleFdcRestore = async (chunkId) => {
+    if (fdcCaseBusy) return;
     setFdcCaseBusy(true);
     setFdcCaseMsg({ text: "", isError: false });
     try {
@@ -477,6 +481,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
       setAnalysisResult(null);
       setToolTrace([]);
       setFollowups([]);
+      setFollowupInput("");
       setReviewMsg({ text: "", isError: false });
     }
     fetch(`/fdc-proxy/api/wafers/${encodeURIComponent(selectedWafer)}`, { signal: controller.signal })
@@ -486,7 +491,12 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
         }
         return r.json();
       })
-      .then(setDetail)
+      .then((d) => {
+        if (!controller.signal.aborted) {
+          setErr("");
+          setDetail(d);
+        }
+      })
       .catch((e) => {
         if (e.name !== "AbortError") setErr(`加载晶圆失败: ${e.message}`);
       });
@@ -517,6 +527,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
       }
       const channelData = await r.json();
       if (channelAbortRef.current === controller) {
+        setErr("");
         setExtraChannel(channelData);
       }
     } catch (e) {
@@ -536,6 +547,11 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
       abortRef.current = null;
     }
     streamingWaferRef.current = null;
+    if (pendingUploadRollbackRef.current) {
+      const rollback = pendingUploadRollbackRef.current;
+      pendingUploadRollbackRef.current = null;
+      rollback();
+    }
     if (uploadDetailAbortRef.current) {
       uploadDetailAbortRef.current.abort();
       uploadDetailAbortRef.current = null;
@@ -558,13 +574,16 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
     const controller = new AbortController();
     abortRef.current = controller;
     streamingWaferRef.current = wid;
+    pendingUploadRollbackRef.current = null;
     const timeoutId = setTimeout(() => controller.abort(), 38000);
+    let receivedTerminal = false;
 
     setStreaming(true);
     setErr("");
     setToolTrace([]);
     setAnalysisResult(null);
     setFollowups([]);
+    setFollowupInput("");
     setReviewMsg({ text: "", isError: false });
     setStageMsg("正在连接 FDC SSE 推理流...");
 
@@ -589,15 +608,21 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
           } else if (evt.stage === "tool_call") {
             setToolTrace((prev) => [...prev, evt]);
           } else if (evt.stage === "done") {
+            receivedTerminal = true;
             setAnalysisResult(evt.result);
             setStageMsg("");
           } else if (evt.stage === "error") {
+            receivedTerminal = true;
             setErr(evt.message || "FDC 流式分析失败");
             setStageMsg("");
           }
         },
         () => abortRef.current !== controller
       );
+      if (abortRef.current === controller && !receivedTerminal) {
+        setErr("FDC 分析流提前中断，未收到完整排障结论，请重试。");
+        setStageMsg("");
+      }
     } catch (e) {
       if (abortRef.current !== controller) return;
       if (e.name === "AbortError") {
@@ -641,50 +666,24 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
       const b64 = encodeUtf8ToBase64(text);
       const detailBeforeUpload = detail;
       let uploadAcceptedByServer = false;
+      let receivedTerminal = false;
       let detectedUploadedWaferId = null;
-
-      // 1. Instant local CSV preview (<5ms) so waveforms render IMMEDIATELY before LLM finishes
-      try {
-        const lines = text.trim().split(/\r?\n/).filter((l) => l.trim());
-        if (lines.length >= 3) {
-          const headers = lines[0].split(",").map((h) => h.trim());
-          const timeIdx = headers.findIndex((h) => h.toLowerCase().includes("time"));
-          const stepIdx = headers.findIndex((h) => h.toLowerCase() === "step");
-          const rows = lines.slice(1).map((l) => l.split(",").map((v) => Number(v.trim())));
-          const preferred = ["Pressure", "RF Btm Rfl Pwr", "RF Pwr", "Vat Valve", "BCl3 Flow", "Cl2 Flow"];
-          const sensorCols = preferred
-            .map((name) => headers.indexOf(name))
-            .filter((idx) => idx >= 0)
-            .slice(0, 4);
-          if (sensorCols.length === 0) {
-            for (let i = 0; i < headers.length && sensorCols.length < 4; i++) {
-              if (i !== timeIdx && i !== stepIdx && !Number.isNaN(rows[0][i])) sensorCols.push(i);
-            }
-          }
-          const previewPlots = {};
-          for (const ci of sensorCols) {
-            const vals = rows.map((r) => r[ci]).filter((v) => !Number.isNaN(v));
-            const mean = vals.reduce((a, b) => a + b, 0) / Math.max(vals.length, 1);
-            const std = Math.sqrt(vals.reduce((a, b) => a + (b - mean) ** 2, 0) / Math.max(vals.length, 1)) || 1;
-            previewPlots[headers[ci]] = rows.map((r, ri) => ({
-              time: timeIdx >= 0 && !Number.isNaN(r[timeIdx]) ? r[timeIdx] : ri,
-              step: stepIdx >= 0 ? r[stepIdx] : 4,
-              value: r[ci],
-              ref: mean,
-              ref_std: std * 0.35,
-            }));
-          }
-          if (Object.keys(previewPlots).length > 0) {
-            setExtraChannel(null);
-            setDetail((prev) => ({
-              ...(prev || {}),
-              wafer_id: `upload:${file.name}`,
-              plot_series: previewPlots,
-            }));
-          }
+      const rollbackUploadPreview = () => {
+        if (!uploadAcceptedByServer && detailBeforeUpload) {
+          setDetail(detailBeforeUpload);
         }
-      } catch {
-        // ignore local preview parse errors; server will validate authoritatively
+        pendingUploadRollbackRef.current = null;
+      };
+
+      // 1. Instant isolated local CSV preview (<5ms) without mixing previous wafer metrics
+      const localPreview = buildLocalFdcCsvPreview(text, file.name);
+      if (localPreview) {
+        setExtraChannel(null);
+        setSelectedChannelVar("");
+        setDetail(localPreview);
+        pendingUploadRollbackRef.current = rollbackUploadPreview;
+      } else {
+        pendingUploadRollbackRef.current = null;
       }
 
       // 2. Stream real SSE analysis from /fdc-proxy/api/uploads/analyze/stream
@@ -703,8 +702,13 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
       setToolTrace([]);
       setAnalysisResult(null);
       setFollowups([]);
+      setFollowupInput("");
       setReviewMsg({ text: "", isError: false });
-      setStageMsg(`已实时渲染 ${file.name} 曲线，正在流式执行 FDC 检测与排障...`);
+      setStageMsg(
+        localPreview
+          ? `已实时渲染 ${file.name} 曲线，正在流式执行 FDC 检测与排障...`
+          : `正在上传 ${file.name} 并执行 FDC 检测与排障...`
+      );
       setErr("");
       try {
         const resp = await fetch("/fdc-proxy/api/uploads/analyze/stream", {
@@ -720,6 +724,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
             if (abortRef.current !== controller || !evt || typeof evt !== "object") return;
             if (evt.stage === "detect") {
               uploadAcceptedByServer = true;
+              pendingUploadRollbackRef.current = null;
               if (evt.wafer_id) detectedUploadedWaferId = evt.wafer_id;
               setStageMsg(`上传检测完成：健康度 ${evt.health_index} · Top1 ${evt.top1}`);
               setDetail((prev) => ({
@@ -740,6 +745,8 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
               setToolTrace((prev) => [...prev, evt]);
             } else if (evt.stage === "done") {
               uploadAcceptedByServer = true;
+              receivedTerminal = true;
+              pendingUploadRollbackRef.current = null;
               setAnalysisResult(evt.result);
               const uploadedId = evt.result?.wafer_id || detectedUploadedWaferId;
               if (uploadedId) {
@@ -766,20 +773,22 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
               }
               setStageMsg("");
             } else if (evt.stage === "error") {
-              if (!uploadAcceptedByServer && detailBeforeUpload) {
-                setDetail(detailBeforeUpload);
-              }
+              receivedTerminal = true;
+              rollbackUploadPreview();
               setErr(evt.message || "上传流式分析失败");
               setStageMsg("");
             }
           },
           () => abortRef.current !== controller
         );
+        if (abortRef.current === controller && !receivedTerminal) {
+          rollbackUploadPreview();
+          setErr("上传分析流提前中断，未收到完整排障结论，请重试。");
+          setStageMsg("");
+        }
       } catch (ex) {
         if (abortRef.current !== controller) return;
-        if (!uploadAcceptedByServer && detailBeforeUpload) {
-          setDetail(detailBeforeUpload);
-        }
+        rollbackUploadPreview();
         if (ex.name === "AbortError") setErr("上传分析超时或已中止。");
         else setErr(`CSV 上传分析失败: ${ex.message}`);
         setStageMsg("");
@@ -787,6 +796,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
         clearTimeout(timeoutId);
         if (abortRef.current === controller) {
           abortRef.current = null;
+          pendingUploadRollbackRef.current = null;
           setStreaming(false);
           setStageMsg("");
         }
@@ -806,6 +816,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
     const controller = new AbortController();
     followupAbortRef.current = controller;
     setFollowupBusy(true);
+    setErr("");
     try {
       const resp = await fetch(`/fdc-proxy/api/analyses/${encodeURIComponent(aid)}/followup`, {
         method: "POST",
