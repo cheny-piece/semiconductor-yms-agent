@@ -912,3 +912,239 @@ def test_fdc_client_all_alarm_selection_and_error_branches(tmp_path, monkeypatch
     sync_timeout = query_fdc_equipment_sync("ETCH_MAIN", "ETCH-02", "CH-B")
     assert sync_timeout["connected"] is False
     assert sync_timeout["status"] == "fdc_unreachable"
+
+
+def test_round78_fdc_case_query_non_empty_and_related_cases_compaction(tmp_path, monkeypatch) -> None:
+    # 1. Unit query builder: extracts sensor/subsystem/upstream root terms, falls back to tool/exp, empty when absent
+    assert (
+        fdc_client._build_fdc_case_query(
+            {"top_variable": "Vat Valve", "subsystem": "vacuum_pressure"},
+            detail={"causal_analysis": {"likely_upstream_roots": ["vacuum_pressure", "gas_flow"]}},
+            tool_id="ETCH-02",
+            exp_name="l31",
+        )
+        == "Vat Valve vacuum_pressure gas_flow"
+    )
+    assert fdc_client._build_fdc_case_query({}, detail={}, tool_id="ETCH-03", exp_name="l29") == "ETCH-03 l29"
+    assert fdc_client._build_fdc_case_query(None, detail=None, tool_id="", exp_name="") == ""
+
+    # 2. Live-like FDC mock: /api/knowledge/cases returns [] if q is blank (matching real :8001 behavior!)
+    seen_case_queries: list[str] = []
+    long_case_body = "BCl3 质量流量计漂移排查记录：" + ("检查阀门开度与腔室真空度曲线。" * 60)
+    async_minimal_alarm = False
+
+    def _cases_response(params: dict | None) -> _MockResponse:
+        q_val = str((params or {}).get("q") or "")
+        seen_case_queries.append(q_val)
+        if not q_val.strip():
+            return _MockResponse([])
+        # Simulate real FDC case index: generic tool/exp query misses while sensor/subsystem query hits
+        if not any(tok in q_val.lower() for tok in ("vat", "vacuum", "bcl3", "gas_flow")):
+            return _MockResponse([])
+        return _MockResponse(
+            [
+                "ignore-non-dict",
+                {
+                    "chunk_id": "case-vat-01",
+                    "title": "Vat Valve 阶跃漂移根因案例",
+                    "subsystem": "vacuum_pressure",
+                    "body": long_case_body,
+                    "score": 0.92,
+                },
+                {
+                    "chunk_id": "case-vat-02",
+                    "title": "真空腔室节流阀卡滞案例",
+                    "subsystem": "vacuum_pressure",
+                    "body": long_case_body,
+                    "score": 0.85,
+                },
+                {
+                    "chunk_id": "case-vat-03",
+                    "title": "气体流量联动告警案例",
+                    "subsystem": "gas_flow",
+                    "body": long_case_body,
+                    "score": 0.78,
+                },
+            ]
+        )
+
+    class _SyncCasesClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def get(self, url: str, params=None):
+            if url.endswith("/api/alarms"):
+                return _MockResponse(
+                    [
+                        {
+                            "wafer_id": "l3120",
+                            "experiment": "l31",
+                            "chamber_id": "CH-B",
+                            "health_index": 24.0,
+                            "top_variable": "Vat Valve",
+                            "subsystem": "vacuum_pressure",
+                        }
+                    ]
+                )
+            if url.endswith("/api/wafers/l3120"):
+                return _MockResponse(
+                    {
+                        "top_contributors": [
+                            {"variable": "Vat Valve", "subsystem": "vacuum_pressure", "step": 4, "z_score": 8.4},
+                            {"variable": "Pressure", "subsystem": "vacuum_pressure", "step": 4, "z_score": 7.1},
+                            {"variable": "RF Tuner", "subsystem": "rf_match", "step": 5, "z_score": 5.2},
+                            {"variable": "Endpt A", "subsystem": "optical_oes", "step": 5, "z_score": 4.8},
+                        ],
+                        "causal_analysis": {
+                            "likely_upstream_roots": ["vacuum_pressure"],
+                            "likely_downstream_symptoms": ["rf_match", "optical_oes"],
+                        },
+                        "multivariate": {"t2": 48.2, "spe": 12.1, "is_mv_anomaly": True},
+                    }
+                )
+            if url.endswith("/api/knowledge/cases"):
+                return _cases_response(params)
+            raise AssertionError(url)
+
+    class _AsyncCasesClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url: str, params=None):
+            if url.endswith("/api/alarms"):
+                if async_minimal_alarm:
+                    return _MockResponse([{"wafer_id": "l3120", "experiment": "l31", "chamber_id": "CH-B"}])
+                return _MockResponse(
+                    [
+                        {
+                            "wafer_id": "l3120",
+                            "experiment": "l31",
+                            "chamber_id": "CH-B",
+                            "health_index": 24.0,
+                            "top_variable": "Vat Valve",
+                            "subsystem": "vacuum_pressure",
+                        }
+                    ]
+                )
+            if url.endswith("/api/wafers/l3120"):
+                return _MockResponse(
+                    {
+                        "top_contributors": [
+                            {"variable": "BCl3 Flow", "subsystem": "gas_flow", "step": 3, "z_score": 7.9},
+                        ],
+                        "causal_analysis": {"likely_upstream_roots": ["gas_flow"]},
+                        "multivariate": {"t2": 36.0, "spe": 9.5, "is_mv_anomaly": True},
+                    }
+                )
+            if url.endswith("/api/knowledge/cases"):
+                return _cases_response(params)
+            raise AssertionError(url)
+
+    monkeypatch.setattr(fdc_client.httpx, "Client", _SyncCasesClient)
+    monkeypatch.setattr(fdc_client.httpx, "AsyncClient", _AsyncCasesClient)
+
+    sync_res = query_fdc_equipment_sync("ETCH_MAIN", "ETCH-02", "CH-B")
+    assert sync_res["status"] == "anomaly_detected"
+    assert len(sync_res["related_cases"]) == 3
+    assert sync_res["related_cases"][0]["chunk_id"] == "case-vat-01"
+    assert "Vat Valve" in seen_case_queries[-1] and "vacuum_pressure" in seen_case_queries[-1]
+
+    async_res = asyncio.run(query_fdc_equipment_async("ETCH_MAIN", "ETCH-02", "CH-B"))
+    assert len(async_res["related_cases"]) == 3
+    assert "Vat Valve" in seen_case_queries[-1]
+
+    # Boundary: minimal alarm without top_variable/subsystem still resolves query from wafer detail
+    async_minimal_alarm = True
+    async_min_res = asyncio.run(query_fdc_equipment_async("ETCH_MAIN", "ETCH-02", "CH-B"))
+    assert len(async_min_res["related_cases"]) == 3
+    assert "gas_flow" in seen_case_queries[-1] and "BCl3 Flow" in seen_case_queries[-1]
+
+    # 3. LLM tool compaction & follow-up compaction bound bulky FDC related_cases without losing core signals
+    fdc_payload = {"ok": True, "evidence_id": "FDC-01", **sync_res}
+    formatted_str = graph_mod._format_tool_result_for_llm(fdc_payload, max_chars=1500)
+    formatted_obj = json.loads(formatted_str)
+    assert formatted_obj["evidence_id"] == "FDC-01"
+    assert formatted_obj["pca"]["t2"] == 48.2
+    assert formatted_obj["causal_summary"]["likely_upstream_roots"] == ["vacuum_pressure"]
+    assert len(formatted_obj["related_cases"]) <= 3
+    assert all(len(c.get("body", "")) <= 200 for c in formatted_obj["related_cases"])
+    assert len(formatted_str) < len(json.dumps(fdc_payload, ensure_ascii=False))
+
+    # 4. Write -> Read-Back: persisted FDC-01 related_cases appear in 8D report.md and keep SQL-01 intact in follow-up context
+    sdb = YmsSqliteStore(tmp_path / "round78_fdc_cases.db")
+    sdb.save_analysis(
+        analysis_id="YMS-R78-FDC",
+        wafer_id="LOT-202612-01-W01",
+        lot_id="LOT-202612-01",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=78.4,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "ETCH-02 CH-B 真空阀漂移导致边缘环异常",
+            "root_cause_hypotheses": [
+                {
+                    "step_id": "ETCH_MAIN",
+                    "tool_id": "ETCH-02",
+                    "chamber_id": "CH-B",
+                    "confidence": 0.93,
+                    "rationale": "SQL-01 + FDC-01",
+                    "evidence_ids": ["SQL-01", "FDC-01"],
+                }
+            ],
+            "cited_evidence_ids": ["ONNX-01", "SQL-01", "FDC-01"],
+            "eight_d_draft": {
+                "d2_problem": "Edge-Ring 良率跌至 78.4%",
+                "d3_containment": ["隔离 CH-B"],
+                "d4_root_cause": "Vat Valve 漂移",
+                "d5_corrective_actions": ["校准节流阀"],
+                "d6_verification": ["控片验证"],
+            },
+        },
+        trace=[
+            {
+                "node": "tool_call",
+                "data": {
+                    "tool": "run_readonly_sql",
+                    "arguments": {"sql": "SELECT chamber_id, AVG(contact_res_ohm) FROM v_wat_metrics"},
+                    "result": {"ok": True, "evidence_id": "SQL-01", "rows": [{"chamber_id": "CH-B", "avg_res": 49.1}]},
+                },
+            },
+            {
+                "node": "tool_call",
+                "data": {
+                    "tool": "query_fdc_equipment_health",
+                    "arguments": {"step_id": "ETCH_MAIN", "tool_id": "ETCH-02", "chamber_id": "CH-B"},
+                    "result": fdc_payload,
+                },
+            },
+        ],
+        usage={"llm_calls": 2},
+    )
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _c=None: sdb)
+    client = TestClient(app)
+
+    md_resp = client.get("/api/yms/analyses/YMS-R78-FDC/report.md")
+    assert md_resp.status_code == 200
+    assert "关联 FDC 历史案例" in md_resp.text
+    assert "Vat Valve 阶跃漂移根因案例" in md_resp.text
+
+    fu_ctx = json.loads(main_mod._build_followup_context(sdb.get_analysis("YMS-R78-FDC"), max_chars=4000))
+    tool_eids = [t["result"].get("evidence_id") for t in fu_ctx["evidence_trace"]["tool_evidences"]]
+    assert "SQL-01" in tool_eids and "FDC-01" in tool_eids
+    fdc_te = next(t["result"] for t in fu_ctx["evidence_trace"]["tool_evidences"] if t["result"].get("evidence_id") == "FDC-01")
+    assert all(len(c.get("body", "")) <= 220 for c in fdc_te["related_cases"])
+

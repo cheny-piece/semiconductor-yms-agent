@@ -386,41 +386,50 @@ _CHINESE_DEFECT_ALIAS_PHRASES: tuple[tuple[str, str], ...] = tuple(
 )
 
 
-def _infer_defect_parts_from_query(query: str) -> tuple[set[str], list[str]]:
-    """Detect exact boundary-delimited English defect names and unambiguous Chinese defect aliases in query."""
+def _scan_defect_phrases_in_query(query: str) -> list[tuple[str, str]]:
+    """Scan boundary-delimited English defect names and unambiguous Chinese defect aliases in query."""
     low = query.strip().lower()
     if not low:
-        return set(), []
-    matched: set[str] = set()
-    matched_phrases: list[str] = []
+        return []
+    matched_pairs: list[tuple[str, str]] = []
     covered_spans: list[tuple[int, int]] = []
     for name, pat in _CANONICAL_DEFECT_PATTERNS:
         for m in pat.finditer(low):
             start, end = m.span()
             if any(start >= cs and end <= ce for cs, ce in covered_spans):
                 continue
-            matched.add(name)
-            matched_phrases.append(m.group(0))
+            matched_pairs.append((name, m.group(0)))
             covered_spans.append((start, end))
     for name, phrase in _CHINESE_DEFECT_ALIAS_PHRASES:
         start = low.find(phrase)
         while start != -1:
             end = start + len(phrase)
             if not any(start < ce and end > cs for cs, ce in covered_spans):
-                matched.add(name)
-                matched_phrases.append(phrase)
+                matched_pairs.append((name, phrase))
                 covered_spans.append((start, end))
             start = low.find(phrase, start + 1)
-    return matched, matched_phrases
+    return matched_pairs
+
+
+def _infer_defect_parts_from_query(query: str) -> tuple[set[str], list[str]]:
+    """Detect exact boundary-delimited English defect names and unambiguous Chinese defect aliases in query."""
+    pairs = _scan_defect_phrases_in_query(query)
+    if not pairs:
+        return set(), []
+    return {name for name, _ in pairs}, [phrase for _, phrase in pairs]
 
 
 def _resolve_defect_filter(query: str, defect_type: str) -> tuple[frozenset[str], list[str], frozenset[str]]:
     """Compute effective exact defect parts and query-only terms/tokens stripped of defect sub-tokens."""
     defect_parts = _parse_defect_parts(defect_type)
-    inferred_phrases: list[str] = []
+    scanned_pairs = _scan_defect_phrases_in_query(query)
     if not defect_parts:
-        inferred_set, inferred_phrases = _infer_defect_parts_from_query(query)
-        defect_parts = frozenset(inferred_set)
+        defect_parts = frozenset(name for name, _ in scanned_pairs)
+        inferred_phrases = [phrase for _, phrase in scanned_pairs]
+    else:
+        # Also strip Chinese/English alias phrases in query that refer to the SAME explicit defect_type
+        # so e.g. query="边缘环", defect_type="Edge-Ring" does not leak "边缘" into Edge-Loc/Center mismatches.
+        inferred_phrases = [phrase for name, phrase in scanned_pairs if name in defect_parts]
     defect_source_parts = sorted(defect_parts)
     if defect_type.strip() and defect_parts:
         defect_source_parts.append(defect_type.strip().lower())

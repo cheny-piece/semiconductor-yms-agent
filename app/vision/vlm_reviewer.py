@@ -11,7 +11,7 @@ import numpy as np
 
 from app.config import Settings, get_settings
 from app.http_pool import borrow_async_client
-from app.utils import extract_json_object as _extract_json_object
+from app.utils import extract_json_object as _extract_json_object, sanitize_json_value
 from app.vision.features import DEFECT_CLASSES, render_wafer_png_base64
 from app.vision.onnx_infer import VisionPrediction
 
@@ -21,6 +21,46 @@ for _cls in DEFECT_CLASSES:
     _norm = re.sub(r"[\s_]+", "-", _cls.strip().lower())
     _CANONICAL_DEFECT_MAP[_norm] = _cls
     _CANONICAL_DEFECT_MAP[_norm.replace("-", "")] = _cls
+
+for _zh_alias, _zh_canonical in (
+    ("边缘环状缺陷", "Edge-Ring"),
+    ("边缘环缺陷", "Edge-Ring"),
+    ("边缘环", "Edge-Ring"),
+    ("中心聚集缺陷", "Center"),
+    ("中心聚集", "Center"),
+    ("中心不良", "Center"),
+    ("中心区域失效", "Center"),
+    ("机械手划伤", "Scratch"),
+    ("弧形划痕", "Scratch"),
+    ("线状划痕", "Scratch"),
+    ("微划痕", "Scratch"),
+    ("划痕", "Scratch"),
+    ("划伤", "Scratch"),
+    ("甜甜圈中环缺陷", "Donut"),
+    ("甜甜圈", "Donut"),
+    ("中环缺陷", "Donut"),
+    ("圆环失效", "Donut"),
+    ("单侧边缘局部缺陷", "Edge-Loc"),
+    ("单侧边缘局部", "Edge-Loc"),
+    ("单侧边缘失效", "Edge-Loc"),
+    ("边缘局部", "Edge-Loc"),
+    ("边沿局部", "Edge-Loc"),
+    ("非中心局部块状缺陷", "Loc"),
+    ("局部块状", "Loc"),
+    ("局部团块", "Loc"),
+    ("全片随机分布缺陷", "Random"),
+    ("随机缺陷", "Random"),
+    ("随机散点", "Random"),
+    ("全片散点", "Random"),
+    ("均匀散点", "Random"),
+    ("整片大面积失效", "Near-full"),
+    ("整片失效", "Near-full"),
+    ("整片不良", "Near-full"),
+    ("全片失效", "Near-full"),
+    ("正常", "none"),
+    ("无缺陷", "none"),
+):
+    _CANONICAL_DEFECT_MAP[_zh_alias] = _zh_canonical
 
 
 def _normalize_defect_label(raw: Any) -> str | None:
@@ -78,7 +118,11 @@ def _parse_vlm_labels(
     else:
         is_composite = bool(raw_comp)
 
-    if secondary_label is not None:
+    if final_label == "none" and secondary_label is not None:
+        final_label = secondary_label
+        secondary_label = None
+        is_composite = False
+    elif secondary_label is not None:
         is_composite = True
     elif final_label == "none":
         is_composite = False
@@ -123,7 +167,7 @@ async def review_wafer_with_vlm(
         f"本地ONNX小模型初筛结果：Top1={onnx_pred.top1_label} ({onnx_pred.top1_prob:.2f})，"
         f"Top2={onnx_pred.top2_label} ({onnx_pred.top2_prob:.2f})，"
         f"触发复核原因={', '.join(onnx_pred.vlm_trigger_reasons)}。\n"
-        f"空间统计摘要：{json.dumps(onnx_pred.feature_summary, ensure_ascii=False)}\n"
+        f"空间统计摘要：{json.dumps(sanitize_json_value(onnx_pred.feature_summary), ensure_ascii=False, allow_nan=False)}\n"
         f"请从以下9类中给出最终主类别：{', '.join(DEFECT_CLASSES)}，并判断是否属于复合缺陷（例如边缘环+划痕叠加）。\n"
         "严格仅返回JSON对象（不要Markdown围栏）：\n"
         '{"final_label":"<9类之一>","is_composite":true/false,"secondary_label":"<无则null>","visual_observation":"<40字以内中文描述红点空间形态与方位>","confidence":0.85}'
@@ -156,7 +200,9 @@ async def review_wafer_with_vlm(
             resp.raise_for_status()
             data = resp.json()
         raw_content = _normalize_message_content(data["choices"][0]["message"]["content"])
-        parsed = _extract_json_object(raw_content) or {}
+        parsed = _extract_json_object(raw_content)
+        if parsed is None:
+            return _text_feature_fallback(onnx_pred, reason="vlm_invalid_json")
         default_composite = onnx_pred.feature_summary.get("composite_score", 0) >= 0.5
         final_label, secondary_label, is_composite = _parse_vlm_labels(
             parsed=parsed,

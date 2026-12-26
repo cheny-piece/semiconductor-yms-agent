@@ -57,7 +57,7 @@ SYSTEM_PROMPT = f"""你是半导体晶圆厂资深 YMS（良率管理系统）�
 - 当 `is_composite` 为 `true` 时，请在 `root_cause_hypotheses` 中尽量分别归因各缺陷分量对应的嫌疑工序/机台/腔室（每条假设的 `step_id`/`tool_id`/`chamber_id` 必须严格属于当前晶圆 `wafer_routing` 实际过站腔室）；若当前为独立 CSV 上传（`lot_id == 'CUSTOM_UPLOAD'`），即使调用了跨批次 SQL/历史/FDC 工具作背景参考，也因无当前晶圆 MES 过站路由而必须将 `root_cause_hypotheses` 设为 `[]`，严禁将跨批次或虚构机台/腔室写入根因假设。
 - 当收集够证据后，直接输出**严格 JSON 对象**（不要 Markdown 代码块，不要多余解释），字段结构如下：
 {{
-  "defect_pattern": "<最终缺陷模式>",
+  "defect_pattern": "<标准英文缺陷类别：Center|Donut|Edge-Loc|Edge-Ring|Loc|Random|Scratch|Near-full|none；复合缺陷用 + 连接如 Edge-Ring+Scratch，严禁附加中文括号说明>",
   "is_composite": true/false,
   "severity": "normal|medium|high|critical",
   "executive_summary": "<80字以内中文核心结论>",
@@ -83,6 +83,32 @@ SYSTEM_PROMPT = f"""你是半导体晶圆厂资深 YMS（良率管理系统）�
 """
 
 
+def _compact_related_cases_for_llm(
+    cases: list[Any],
+    *,
+    max_items: int = 3,
+    max_body_chars: int = 200,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for item in cases:
+        if not isinstance(item, dict):
+            continue
+        entry: dict[str, Any] = {}
+        for k in ("chunk_id", "title", "subsystem", "score"):
+            if item.get(k) is not None and item.get(k) != "":
+                entry[k] = item[k]
+        body_raw = item.get("body") if item.get("body") is not None else item.get("text")
+        if body_raw is not None:
+            body_str = str(body_raw).strip()
+            if body_str:
+                entry["body"] = body_str[:max_body_chars]
+        if entry:
+            out.append(entry)
+        if len(out) >= max_items:
+            break
+    return out
+
+
 def _format_tool_result_for_llm(tool_res: dict[str, Any], max_chars: int = 2400) -> str:
     """Condense tool payloads cleanly without breaking JSON or losing evidence_id/causal_summary."""
     ordered: dict[str, Any] = {}
@@ -99,7 +125,15 @@ def _format_tool_result_for_llm(tool_res: dict[str, Any], max_chars: int = 2400)
         return raw
 
     compact = dict(ordered)
-    for list_key, keep_n in (("rows", 5), ("recent_records", 5), ("matches", 4), ("alarms", 3), ("top_sensors", 5)):
+    for list_key, keep_n in (
+        ("rows", 5),
+        ("recent_records", 5),
+        ("matches", 4),
+        ("alarms", 3),
+        ("top_sensors", 5),
+        ("root_cause_sensors", 4),
+        ("downstream_sensors", 2),
+    ):
         val = compact.get(list_key)
         if isinstance(val, list) and len(val) > keep_n:
             compact[list_key] = val[:keep_n]
@@ -113,15 +147,34 @@ def _format_tool_result_for_llm(tool_res: dict[str, Any], max_chars: int = 2400)
             max_mechanism_chars=200,
         )
 
+    if isinstance(compact.get("related_cases"), list):
+        orig_cases = compact["related_cases"]
+        compact["related_cases"] = _compact_related_cases_for_llm(
+            orig_cases,
+            max_items=3,
+            max_body_chars=200,
+        )
+        if len(orig_cases) > len(compact["related_cases"]):
+            compact["related_cases_truncated"] = True
+
     raw = json.dumps(compact, ensure_ascii=False)
     if len(raw) <= max_chars:
         return raw
 
-    for list_key in ("rows", "recent_records", "matches", "alarms", "top_sensors"):
+    for list_key in ("rows", "recent_records", "matches", "alarms", "top_sensors", "root_cause_sensors", "downstream_sensors"):
         val = compact.get(list_key)
         if isinstance(val, list) and len(val) > 2:
             compact[list_key] = val[:2]
             compact[f"{list_key}_truncated"] = True
+    if isinstance(compact.get("related_cases"), list):
+        orig_len = len(compact["related_cases"])
+        compact["related_cases"] = _compact_related_cases_for_llm(
+            compact["related_cases"],
+            max_items=2,
+            max_body_chars=120,
+        )
+        if orig_len > len(compact["related_cases"]):
+            compact["related_cases_truncated"] = True
     return json.dumps(compact, ensure_ascii=False)
 
 

@@ -252,10 +252,63 @@ def _build_no_active_alarms_result(
 
 def _extract_cases_from_payload(raw_cases: Any) -> list[dict[str, Any]]:
     if isinstance(raw_cases, list):
-        return raw_cases[:3]
+        return [c for c in raw_cases if isinstance(c, dict)][:3]
     if isinstance(raw_cases, dict):
-        return (raw_cases.get("cases") or raw_cases.get("items") or [])[:3]
+        items = raw_cases.get("cases") or raw_cases.get("items") or []
+        return [c for c in items if isinstance(c, dict)][:3] if isinstance(items, list) else []
     return []
+
+
+def _build_fdc_case_query(
+    top_alarm: dict[str, Any] | None,
+    *,
+    detail: dict[str, Any] | None = None,
+    tool_id: str = "",
+    exp_name: str = "",
+) -> str:
+    """Build a non-empty semantic query from detected FDC anomaly signals so /api/knowledge/cases actually recalls."""
+    terms: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: Any) -> None:
+        if not isinstance(val, (str, int, float)) or isinstance(val, bool):
+            return
+        cleaned = str(val).strip()
+        if not cleaned:
+            return
+        key = cleaned.lower()
+        if key not in seen:
+            seen.add(key)
+            terms.append(cleaned)
+
+    if isinstance(top_alarm, dict):
+        _add(top_alarm.get("top_variable"))
+        _add(top_alarm.get("subsystem"))
+
+    if isinstance(detail, dict):
+        raw_causal = detail.get("causal_analysis") or detail.get("causal_summary")
+        if isinstance(raw_causal, dict):
+            raw_roots = raw_causal.get("likely_upstream_roots")
+            if isinstance(raw_roots, list):
+                for root in raw_roots[:2]:
+                    _add(root)
+        raw_contribs = detail.get("top_contributors") or detail.get("anomalies")
+        if isinstance(raw_contribs, list):
+            for item in raw_contribs[:2]:
+                if isinstance(item, dict):
+                    _add(item.get("variable") or item.get("sensor"))
+                    _add(item.get("subsystem"))
+        raw_top_subs = detail.get("top_subsystems")
+        if isinstance(raw_top_subs, list) and raw_top_subs:
+            _add(raw_top_subs[0])
+        elif isinstance(raw_top_subs, str):
+            _add(raw_top_subs)
+
+    if not terms:
+        _add(tool_id)
+        _add(exp_name)
+
+    return " ".join(terms[:4])[:200]
 
 
 def _pick_finite_float(*values: Any) -> float | None:
@@ -464,12 +517,19 @@ def query_fdc_equipment_sync(
             detail = wafer_resp.json()
 
             cases: list[dict[str, Any]] = []
-            try:
-                c_resp = client.get(f"{base}/api/knowledge/cases", params={"q": ""})
-                if c_resp.status_code == 200:
-                    cases = _extract_cases_from_payload(c_resp.json())
-            except Exception:
-                cases = []
+            case_query = _build_fdc_case_query(
+                top_alarm,
+                detail=detail if isinstance(detail, dict) else None,
+                tool_id=mapping["tool_id"],
+                exp_name=exp_name,
+            )
+            if case_query:
+                try:
+                    c_resp = client.get(f"{base}/api/knowledge/cases", params={"q": case_query})
+                    if c_resp.status_code == 200:
+                        cases = _extract_cases_from_payload(c_resp.json())
+                except Exception:
+                    cases = []
 
         return _build_fdc_anomaly_result(
             step_id=step_id,
@@ -544,16 +604,35 @@ async def query_fdc_equipment_async(
                 w_resp.raise_for_status()
                 return w_resp.json()
 
-            async def _fetch_related_cases() -> list[dict[str, Any]]:
+            async def _fetch_related_cases(query_str: str) -> list[dict[str, Any]]:
+                if not query_str:
+                    return []
                 try:
-                    c_resp = await client.get(f"{base}/api/knowledge/cases", params={"q": ""})
+                    c_resp = await client.get(f"{base}/api/knowledge/cases", params={"q": query_str})
                     if c_resp.status_code == 200:
                         return _extract_cases_from_payload(c_resp.json())
                 except Exception:
                     pass
                 return []
 
-            detail, cases = await asyncio.gather(_fetch_wafer_detail(), _fetch_related_cases())
+            initial_query = _build_fdc_case_query(
+                top_alarm,
+                tool_id=mapping["tool_id"],
+                exp_name=exp_name,
+            )
+            detail, cases = await asyncio.gather(
+                _fetch_wafer_detail(),
+                _fetch_related_cases(initial_query),
+            )
+            if not cases and isinstance(detail, dict):
+                detail_query = _build_fdc_case_query(
+                    top_alarm,
+                    detail=detail,
+                    tool_id=mapping["tool_id"],
+                    exp_name=exp_name,
+                )
+                if detail_query and detail_query != initial_query:
+                    cases = await _fetch_related_cases(detail_query)
 
         return _build_fdc_anomaly_result(
             step_id=step_id,

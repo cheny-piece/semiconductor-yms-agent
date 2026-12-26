@@ -3471,6 +3471,266 @@ def test_round72_p1_28_un_lotted_entity_leakage_empty_draft_retry_and_custom_upl
     assert replay_res["items"][0]["replay_top_suspect"] is None
 
 
+def test_round78_rag_explicit_defect_chinese_alias_isolation_and_vlm_resilience(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from app.agent.knowledge import search_rejected_pitfalls
+    from app.vision import vlm_reviewer
+    from app.vision.onnx_infer import VisionPrediction, WaferOnnxClassifier
+
+    # 1. RAG: explicit defect_type + same-defect Chinese alias in query MUST NOT leak sub-tokens like "边缘" to Edge-Loc/Center
+    db_path = tmp_path / "round78_rag_vlm.db"
+    sdb = YmsSqliteStore(db_path)
+
+    # Seed an Edge-Loc rejected pitfall & an Edge-Loc confirmed case mentioning "边缘"
+    sdb.save_analysis(
+        analysis_id="YMS-R78-ELOC-REJ",
+        wafer_id="LOT-202612-02-W01",
+        lot_id="LOT-202612-02",
+        vision_route="onnx_only",
+        final_pattern="Edge-Loc",
+        yield_pct=84.0,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Loc",
+            "executive_summary": "单侧边缘局部失效误判",
+            "root_cause_hypotheses": [{"step_id": "LITHO_DUV", "tool_id": "SCAN-04", "chamber_id": "STAGE-1"}],
+        },
+        trace=[],
+        usage={},
+    )
+    sdb.submit_review(
+        "YMS-R78-ELOC-REJ",
+        decision="rejected",
+        rejection_reason="视觉误判",
+        reviewer_note="单侧边缘位置与 EBR 偏心无关",
+    )
+    sdb.save_analysis(
+        analysis_id="YMS-R78-ELOC-OK",
+        wafer_id="LOT-202612-02-W02",
+        lot_id="LOT-202612-02",
+        vision_route="onnx_only",
+        final_pattern="Edge-Loc",
+        yield_pct=83.0,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Loc",
+            "executive_summary": "单侧边缘局部 EBR 偏心确认",
+            "root_cause_hypotheses": [{"step_id": "LITHO_DUV", "tool_id": "SCAN-04", "chamber_id": "STAGE-1"}],
+            "eight_d_draft": {"d5_corrective_actions": ["校准涂胶机边缘去边喷嘴"]},
+        },
+        trace=[],
+        usage={},
+    )
+    sdb.submit_review("YMS-R78-ELOC-OK", decision="confirmed")
+
+    # Happy & isolation: query="边缘环缺陷" with defect_type="Edge-Ring" returns ONLY KB-01 (no Edge-Loc / Center / pitfall leak)
+    er_hits = search_knowledge_and_cases(
+        query="边缘环缺陷",
+        defect_type="Edge-Ring",
+        sqlite_store=sdb,
+        top_k=6,
+        include_pitfalls=True,
+    )
+    assert [h["evidence_id"] for h in er_hits] == ["KB-01"]
+    assert (
+        search_rejected_pitfalls(
+            query="边缘环缺陷",
+            defect_type="Edge-Ring",
+            sqlite_store=sdb,
+            top_k=3,
+        )
+        == []
+    )
+
+    # Mechanism terms alongside Chinese defect alias still work cleanly
+    mech_hits = search_knowledge_and_cases(
+        query="边缘环 聚焦环磨损 接触电阻",
+        defect_type="Edge-Ring",
+        sqlite_store=sdb,
+        top_k=4,
+    )
+    assert mech_hits[0]["evidence_id"] == "KB-01"
+
+    # Intentional cross-defect query ("划痕 机械手" with defect_type="Edge-Ring") still recalls KB-03 (Scratch)
+    cross_hits = search_knowledge_and_cases(
+        query="划痕 机械手",
+        defect_type="Edge-Ring",
+        sqlite_store=None,
+        top_k=4,
+    )
+    assert {"KB-01", "KB-03"} <= {h["evidence_id"] for h in cross_hits}
+
+    # API contract on /api/yms/knowledge/search
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _c=None: sdb)
+    client = TestClient(app)
+    api_er = client.get("/api/yms/knowledge/search", params={"q": "边缘环缺陷", "defect_type": "Edge-Ring", "top_k": 6})
+    assert api_er.status_code == 200
+    assert [r["evidence_id"] for r in api_er.json()["results"]] == ["KB-01"]
+
+    # 2. VLM reviewer: Chinese label normalization, none+secondary promotion, NaN summary guard, and non-JSON fallback (no 0.80 inflation)
+    assert vlm_reviewer._parse_vlm_labels(
+        {"final_label": "边缘环+划痕", "is_composite": True},
+        fallback_label="Random",
+        default_composite=False,
+    ) == ("Edge-Ring", "Scratch", True)
+    assert vlm_reviewer._parse_vlm_labels(
+        {"final_label": "甜甜圈", "secondary_label": "无", "is_composite": False},
+        fallback_label="Random",
+        default_composite=False,
+    ) == ("Donut", None, False)
+    assert vlm_reviewer._parse_vlm_labels(
+        {"final_label": "none", "secondary_label": "Scratch", "is_composite": True},
+        fallback_label="Edge-Ring",
+        default_composite=False,
+    ) == ("Scratch", None, False)
+
+    low_pred = VisionPrediction(
+        top1_label="Edge-Ring",
+        top1_prob=0.58,
+        top2_label="Scratch",
+        top2_prob=0.31,
+        margin=0.27,
+        probabilities={"Edge-Ring": 0.58, "Scratch": 0.31},
+        needs_vlm_review=True,
+        vlm_trigger_reasons=["low_confidence"],
+        inference_ms=1.1,
+        feature_summary={
+            "yield_pct": 81.0,
+            "radial_ring_fail_rates": [0.02, 0.03, 0.05, 0.10, 0.65],
+            "edge_coverage_ratio": 0.72,
+            "scratch_line_peak": float("nan"),
+            "composite_score": 0.25,
+        },
+        feature_vector=[0.1] * 28,
+    )
+    vlm_cfg = SimpleNamespace(
+        vision_vlm_enabled=True,
+        vlm_api_key="test-vlm-key",
+        vlm_base_url="https://vlm.invalid/v1",
+        vlm_model="glm-4v-flash",
+    )
+
+    vlm_reply_text = "抱歉，我无法识别该图像。"
+    sent_vlm_prompts: list[str] = []
+
+    class _VlmResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "choices": [{"message": {"content": vlm_reply_text}}],
+                "usage": {"total_tokens": 18},
+            }
+
+    class _VlmClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url: str, headers=None, json=None):
+            sent_vlm_prompts.append(str(json["messages"][0]["content"][0]["text"]))
+            return _VlmResp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", _VlmClient)
+    wm = np.ones((16, 16), dtype=np.uint8)
+    wm[0, :] = 2
+
+    # Non-JSON refusal text MUST degrade to text_fallback without inflating confidence to 0.80
+    res_refusal = asyncio.run(vlm_reviewer.review_wafer_with_vlm(wm, low_pred, settings=vlm_cfg))
+    assert res_refusal["route"] == "text_fallback"
+    assert "vlm_invalid_json" in res_refusal["visual_observation"]
+    assert res_refusal["confidence"] == 0.58
+    assert "NaN" not in sent_vlm_prompts[-1]
+
+    # Empty VLM text also degrades cleanly
+    vlm_reply_text = "   "
+    res_empty = asyncio.run(vlm_reviewer.review_wafer_with_vlm(wm, low_pred, settings=vlm_cfg))
+    assert res_empty["route"] == "text_fallback"
+    assert "vlm_invalid_json" in res_empty["visual_observation"]
+
+    # Valid Chinese JSON response succeeds as vlm_reviewed with canonical English labels
+    vlm_reply_text = json.dumps(
+        {
+            "final_label": "边缘环",
+            "is_composite": True,
+            "secondary_label": "划痕",
+            "visual_observation": "外环红点叠加斜向划痕",
+            "confidence": 0.91,
+        },
+        ensure_ascii=False,
+    )
+    res_zh = asyncio.run(vlm_reviewer.review_wafer_with_vlm(wm, low_pred, settings=vlm_cfg))
+    assert res_zh["route"] == "vlm_reviewed"
+    assert res_zh["final_label"] == "Edge-Ring"
+    assert res_zh["secondary_label"] == "Scratch"
+    assert res_zh["is_composite"] is True
+    assert res_zh["confidence"] == 0.91
+
+    # Prompt canonical label contract
+    assert "Edge-Ring+Scratch" in graph_mod.SYSTEM_PROMPT
+    assert "严禁附加中文括号说明" in graph_mod.SYSTEM_PROMPT
+
+    # 3. Write -> Read-Back E2E: non-JSON VLM reply inside stream_yms_analysis persists vision_route=text_fallback & vlm_calls=0
+    vlm_reply_text = "非结构化说明文本，无 JSON"
+    monkeypatch.setattr(WaferOnnxClassifier, "predict", lambda _self, _wm, settings=None: low_pred)
+    ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    cfg = SimpleNamespace(
+        deepseek_api_key="",
+        deepseek_base_url="https://example.invalid/v1",
+        deepseek_model="deepseek-chat",
+        vlm_api_key="test-vlm-key",
+        vlm_base_url="https://vlm.invalid/v1",
+        vlm_model="glm-4v-flash",
+        vision_vlm_enabled=True,
+        vision_vlm_confidence_threshold=0.78,
+        vision_vlm_margin_threshold=0.18,
+        onnx_model_path=BASE_DIR / "models" / "wafer_classifier.onnx",
+        duckdb_path=BASE_DIR / "data" / "yms_analytics.duckdb",
+        sqlite_path=db_path,
+        registry_path=BASE_DIR / "config" / "agent_registry.json",
+        fdc_base_url="http://127.0.0.1:8001",
+        fdc_admin_api_key="",
+        max_daily_llm_calls=50,
+        max_daily_vlm_calls=50,
+        normal_yield_fast_pass_threshold=96.0,
+        max_agent_steps=2,
+    )
+
+    async def _run_vlm_bad_json() -> list[dict]:
+        out = []
+        async for ev in graph_mod.stream_yms_analysis(
+            wafer_map=wm,
+            wafer_id="CUSTOM-R78-VLM",
+            lot_id="CUSTOM_UPLOAD",
+            force_deep=True,
+            settings=cfg,
+            duckdb_store=ddb,
+            sqlite_store=sdb,
+        ):
+            out.append(ev)
+        return out
+
+    evts = asyncio.run(_run_vlm_bad_json())
+    vlm_evt = next(e["data"] for e in evts if e["event"] == "vlm_review")
+    assert vlm_evt["route"] == "text_fallback"
+    done_evt = next(e["data"] for e in evts if e["event"] == "done")
+    assert done_evt["vision_route"] == "text_fallback"
+    assert done_evt["usage"]["vlm_calls"] == 0
+
+    persisted = client.get(f"/api/yms/analyses/{done_evt['analysis_id']}").json()
+    assert persisted["vision_route"] == "text_fallback"
+    assert persisted["usage"]["vlm_calls"] == 0
+
+
+
 
 
 

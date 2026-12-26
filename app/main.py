@@ -776,7 +776,7 @@ def _compact_tool_result(result: dict[str, Any], row_limit: int = 8) -> dict[str
     for k, v in result.items():
         if k in {"sparklines", "feature_vector"}:
             continue
-        if k in {"rows", "recent_records", "matches", "alarms", "top_sensors"} and isinstance(v, list):
+        if k in {"rows", "recent_records", "matches", "alarms", "top_sensors", "root_cause_sensors", "downstream_sensors"} and isinstance(v, list):
             out[k] = v[:row_limit]
         elif k == "documents" and isinstance(v, list):
             out[k] = compact_documents_for_llm(
@@ -785,6 +785,27 @@ def _compact_tool_result(result: dict[str, Any], row_limit: int = 8) -> dict[str
                 max_pitfalls=2,
                 max_mechanism_chars=220,
             )
+        elif k == "related_cases" and isinstance(v, list):
+            case_limit = min(3, max(1, row_limit))
+            body_limit = 220 if row_limit >= 3 else 120
+            compact_cases: list[dict[str, Any]] = []
+            for item in v:
+                if not isinstance(item, dict):
+                    continue
+                entry: dict[str, Any] = {}
+                for ck in ("chunk_id", "title", "subsystem", "score"):
+                    if item.get(ck) is not None and item.get(ck) != "":
+                        entry[ck] = item[ck]
+                body_raw = item.get("body") if item.get("body") is not None else item.get("text")
+                if body_raw is not None:
+                    body_str = str(body_raw).strip()
+                    if body_str:
+                        entry["body"] = body_str[:body_limit]
+                if entry:
+                    compact_cases.append(entry)
+                if len(compact_cases) >= case_limit:
+                    break
+            out[k] = compact_cases
         else:
             out[k] = v
     return out
