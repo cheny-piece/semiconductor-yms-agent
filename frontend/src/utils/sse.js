@@ -58,27 +58,49 @@ export async function readSseStream(resp, onEvent, shouldStop = () => false) {
   const reader = resp.body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
-  while (true) {
-    const { done, value } = await reader.read();
-    if (shouldStop()) break;
-    if (done) {
-      buffer += decoder.decode();
-      consumeSseBuffer(
+  let streamDone = false;
+  try {
+    while (true) {
+      if (shouldStop()) break;
+      const { done, value } = await reader.read();
+      if (done) {
+        streamDone = true;
+        if (!shouldStop()) {
+          buffer += decoder.decode();
+          consumeSseBuffer(
+            buffer,
+            (eventName, data) => {
+              if (!shouldStop()) onEvent(eventName, data);
+            },
+            true
+          );
+        }
+        break;
+      }
+      if (shouldStop()) break;
+      buffer += decoder.decode(value, { stream: true });
+      buffer = consumeSseBuffer(
         buffer,
         (eventName, data) => {
           if (!shouldStop()) onEvent(eventName, data);
         },
-        true
+        false
       );
-      break;
     }
-    buffer += decoder.decode(value, { stream: true });
-    buffer = consumeSseBuffer(
-      buffer,
-      (eventName, data) => {
-        if (!shouldStop()) onEvent(eventName, data);
-      },
-      false
-    );
+  } finally {
+    if (!streamDone && typeof reader.cancel === "function") {
+      try {
+        await reader.cancel();
+      } catch {
+        // Ignore stream cancellation errors during abort/early exit
+      }
+    }
+    if (typeof reader.releaseLock === "function") {
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore if stream lock was already released
+      }
+    }
   }
 }

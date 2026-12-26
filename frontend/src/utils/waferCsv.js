@@ -11,6 +11,11 @@ function cleanCsvCell(cell) {
   return val;
 }
 
+function parseStrictNumber(cleaned) {
+  if (!cleaned) return Number.NaN;
+  return Number(cleaned);
+}
+
 export function parseWaferCsvLocal(csvText, maxDim = 128, maxCoordRows = maxDim * maxDim) {
   if (typeof csvText !== "string" || maxDim < 1 || maxCoordRows < 1) return null;
   const lines = csvText
@@ -43,8 +48,8 @@ export function parseWaferCsvLocal(csvText, maxDim = 128, maxCoordRows = maxDim 
     for (const ln of lines.slice(1)) {
       const parts = ln.split(",").map((p) => cleanCsvCell(p));
       if (parts.length < 3) continue;
-      const fx = Number(parts[0]);
-      const fy = Number(parts[1]);
+      const fx = parseStrictNumber(parts[0]);
+      const fy = parseStrictNumber(parts[1]);
       if (!Number.isFinite(fx) || !Number.isFinite(fy)) return null;
       const x = Math.trunc(fx);
       const y = Math.trunc(fy);
@@ -56,7 +61,7 @@ export function parseWaferCsvLocal(csvText, maxDim = 128, maxCoordRows = maxDim 
       } else if (valRaw === "pass" || valRaw === "p" || valRaw === "ok" || valRaw === "1") {
         v = 1;
       } else {
-        const fv = Number(valRaw);
+        const fv = parseStrictNumber(valRaw);
         if (!Number.isFinite(fv)) return null;
         const iv = Math.trunc(fv);
         v = iv >= 2 ? 2 : iv === 1 ? 1 : 0;

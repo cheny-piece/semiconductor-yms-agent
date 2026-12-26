@@ -264,6 +264,7 @@ export default function App() {
   const followupAbortRef = useRef(null);
   const reviewAbortRef = useRef(null);
   const hubAbortRef = useRef(null);
+  const casesAbortRef = useRef(null);
   const doneDataRef = useRef(null);
   doneDataRef.current = doneData;
 
@@ -274,6 +275,8 @@ export default function App() {
       followupAbortRef.current?.abort();
       reviewAbortRef.current?.abort();
       hubAbortRef.current?.abort();
+      casesAbortRef.current?.abort();
+      pendingCsvRollbackRef.current = null;
     };
   }, []);
 
@@ -370,13 +373,19 @@ export default function App() {
   };
 
   const refreshCases = () => {
+    if (casesAbortRef.current) {
+      casesAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    casesAbortRef.current = controller;
     setCasesError("");
-    return fetch("/api/yms/cases?status=all")
+    return fetch("/api/yms/cases?status=all", { signal: controller.signal })
       .then(async (r) => {
         if (!r.ok) throw new Error(await readHttpError(r));
         return r.json();
       })
       .then((d) => {
+        if (casesAbortRef.current !== controller) return;
         const list = d.cases || [];
         setCasesError("");
         setCasesData({
@@ -386,7 +395,14 @@ export default function App() {
         });
       })
       .catch((e) => {
-        setCasesError(`案例库列表加载失败：${e.message}`);
+        if (e.name !== "AbortError" && casesAbortRef.current === controller) {
+          setCasesError(`案例库列表加载失败：${e.message}`);
+        }
+      })
+      .finally(() => {
+        if (casesAbortRef.current === controller) {
+          casesAbortRef.current = null;
+        }
       });
   };
 
@@ -473,6 +489,7 @@ export default function App() {
   }, [selectedWaferId, waferReloadTick, catalogReloadTick]);
 
   const resetAnalysis = () => {
+    pendingCsvRollbackRef.current = null;
     if (followupAbortRef.current) {
       followupAbortRef.current.abort();
       followupAbortRef.current = null;
@@ -522,6 +539,8 @@ export default function App() {
     if (abortRef.current) abortRef.current.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    pendingCsvRollbackRef.current =
+      typeof options.onRejected === "function" ? options.onRejected : null;
     const timeoutId = setTimeout(() => controller.abort(), 55000);
     let receivedClassify = false;
     let receivedTerminal = false;
@@ -608,6 +627,7 @@ export default function App() {
     if (abortRef.current) {
       abortRef.current.abort();
       abortRef.current = null;
+      pendingCsvRollbackRef.current = null;
       setRunning(false);
     }
     resetAnalysis();
@@ -623,6 +643,7 @@ export default function App() {
     if (abortRef.current) {
       abortRef.current.abort();
       abortRef.current = null;
+      pendingCsvRollbackRef.current = null;
       setRunning(false);
     }
     resetAnalysis();
@@ -675,7 +696,6 @@ export default function App() {
         }
       };
       if (parsed) {
-        pendingCsvRollbackRef.current = onRejected;
         setWaferDetail({
           wafer_id: uploadedWaferId,
           lot_id: "CUSTOM_UPLOAD",
@@ -683,8 +703,6 @@ export default function App() {
           yield_pct: parsed.yieldPct,
           wafer_map: parsed.waferMap,
         });
-      } else {
-        pendingCsvRollbackRef.current = null;
       }
       runStreamAnalysis(
         {
@@ -693,7 +711,7 @@ export default function App() {
           lot_id: "CUSTOM_UPLOAD",
           force_deep: forceDeep,
         },
-        { onRejected }
+        parsed ? { onRejected } : {}
       );
     };
     reader.readAsText(file);
@@ -745,6 +763,7 @@ export default function App() {
     if (abortRef.current) {
       abortRef.current.abort();
       abortRef.current = null;
+      pendingCsvRollbackRef.current = null;
       setRunning(false);
     }
     if (replayAbortRef.current) {
@@ -896,6 +915,7 @@ export default function App() {
     });
     if (doneDataRef.current?.analysis_id === analysisId) {
       setReviewStatus(decision);
+      setReviewFeedback({ text: "", caseId: null });
       setShowRejectBox(false);
     }
   };
@@ -1221,8 +1241,14 @@ export default function App() {
                 const a = document.createElement("a");
                 a.href = url;
                 a.download = `${waferDetail.wafer_id || "sample_wafer"}_map.csv`;
-                a.click();
-                URL.revokeObjectURL(url);
+                a.style.display = "none";
+                document.body.appendChild(a);
+                try {
+                  a.click();
+                } finally {
+                  a.remove();
+                  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+                }
               }}
               disabled={!waferDetail?.wafer_map}
               className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed border border-slate-300 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 flex items-center gap-1"

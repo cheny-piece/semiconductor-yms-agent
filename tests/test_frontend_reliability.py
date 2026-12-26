@@ -2177,6 +2177,216 @@ def test_round58_perspective_a_e2e_stream_eof_isolated_csv_preview_review_jump_a
     assert any(c["case_id"] == cid and c.get("status") == "revoked" for c in cases_after_reject)
 
 
+def _run_sse_lifecycle_probe(scenario: str) -> dict:
+    node = _find_node()
+    if not node:
+        pytest.skip("Node.js runtime not found")
+    util_url = (FRONTEND_SRC / "utils" / "sse.js").resolve().as_uri()
+    script = (
+        f"import {{ readSseStream }} from '{util_url}';"
+        "const scenario = process.argv[1];"
+        "const enc = new TextEncoder();"
+        "const chunks = ["
+        "  enc.encode('event: stage\\ndata: {\"seq\":1}\\n\\n'),"
+        "  enc.encode('event: stage\\ndata: {\"seq\":2}\\n\\n'),"
+        "  enc.encode('event: done\\ndata: {\"seq\":3}\\n\\n'),"
+        "];"
+        "let idx = 0, readCalls = 0, cancelCalls = 0, releaseCalls = 0;"
+        "const fakeResp = {"
+        "  body: {"
+        "    getReader() {"
+        "      return {"
+        "        async read() {"
+        "          readCalls += 1;"
+        "          if (idx < chunks.length) return { done: false, value: chunks[idx++] };"
+        "          return { done: true, value: undefined };"
+        "        },"
+        "        async cancel() {"
+        "          cancelCalls += 1;"
+        "          if (scenario === 'callback_throws_and_cancel_rejects') throw new Error('cancel boom');"
+        "        },"
+        "        releaseLock() { releaseCalls += 1; },"
+        "      };"
+        "    }"
+        "  }"
+        "};"
+        "const events = [];"
+        "let threw = null;"
+        "try {"
+        "  if (scenario === 'normal') {"
+        "    await readSseStream(fakeResp, (ev, data) => events.push({ ev, data }));"
+        "  } else if (scenario === 'early_stop_after_one') {"
+        "    await readSseStream(fakeResp, (ev, data) => events.push({ ev, data }), () => events.length >= 1);"
+        "  } else if (scenario === 'stopped_before_start') {"
+        "    await readSseStream(fakeResp, (ev, data) => events.push({ ev, data }), () => true);"
+        "  } else if (scenario === 'callback_throws_and_cancel_rejects') {"
+        "    await readSseStream(fakeResp, (ev, data) => { events.push({ ev, data }); throw new Error('handler boom'); });"
+        "  }"
+        "} catch (e) {"
+        "  threw = String(e.message || e);"
+        "}"
+        "console.log(JSON.stringify({ events, readCalls, cancelCalls, releaseCalls, threw }));"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script, scenario],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def test_round62_p1_24_frontend_state_races_sse_cleanup_and_csv_empty_cell_guard(
+    tmp_path, monkeypatch
+) -> None:
+    from dataclasses import replace
+    from app.config import get_settings
+
+    # 1. Happy path + Boundary + Negative: sse.js reader cancel & releaseLock lifecycle
+    normal = _run_sse_lifecycle_probe("normal")
+    assert normal["threw"] is None
+    assert len(normal["events"]) == 3
+    assert normal["cancelCalls"] == 0
+    assert normal["releaseCalls"] == 1
+
+    early = _run_sse_lifecycle_probe("early_stop_after_one")
+    assert early["threw"] is None
+    assert early["events"] == [{"ev": "stage", "data": {"seq": 1}}]
+    assert early["cancelCalls"] == 1
+    assert early["releaseCalls"] == 1
+
+    pre_stopped = _run_sse_lifecycle_probe("stopped_before_start")
+    assert pre_stopped["threw"] is None
+    assert pre_stopped["events"] == []
+    assert pre_stopped["readCalls"] == 0
+    assert pre_stopped["cancelCalls"] == 1
+    assert pre_stopped["releaseCalls"] == 1
+
+    thrown = _run_sse_lifecycle_probe("callback_throws_and_cancel_rejects")
+    assert thrown["threw"] == "handler boom"
+    assert thrown["cancelCalls"] == 1
+    assert thrown["releaseCalls"] == 1
+
+    # 2. CSV empty-cell guard (Number("") === 0 bug) in fdcCsvPreview.js
+    fdc_with_blanks = (
+        'Time,Step,Pressure,RF Pwr,Notes\n'
+        '0,4,0.0,300,""\n'
+        ',,,305,\n'
+        '2,5,10.0,"",\n'
+        '3,5,20.0,315,\n'
+    )
+    fdc_preview = _run_build_local_fdc_csv_preview(fdc_with_blanks, "blanks.csv")
+    assert fdc_preview is not None
+    # Notes column has only empty cells -> must NOT be picked as fake zero sensor
+    assert "Notes" not in fdc_preview["plot_series"]
+    assert set(fdc_preview["plot_series"].keys()) == {"Pressure", "RF Pwr"}
+    # Pressure: genuine 0.0 at row 0 preserved, blank at row 1 skipped (NOT turned into 0)
+    pressure_pts = fdc_preview["plot_series"]["Pressure"]
+    assert [p["value"] for p in pressure_pts] == [0.0, 10.0, 20.0]
+    assert pressure_pts[0]["ref"] == pytest.approx(10.0)
+    # RF Pwr: blank at row 2 skipped; row 1 with blank Time/Step falls back to rowIdx=1 and step=4 (NOT 0)
+    rf_pts = fdc_preview["plot_series"]["RF Pwr"]
+    assert [p["value"] for p in rf_pts] == [300.0, 305.0, 315.0]
+    assert rf_pts[1]["time"] == 1
+    assert rf_pts[1]["step"] == 4
+    # Negative: sensor CSV whose data cells are all empty must return null (no fake zero plot)
+    assert _run_build_local_fdc_csv_preview("Time,Pressure,RF Pwr\n0,,\n1,,\n2,,\n", "empty_vals.csv") is None
+
+    # 3. CSV empty-cell guard (Number("") === 0 bug) in waferCsv.js + backend parse_wafer_csv parity
+    valid_zero_coord = "x,y,status\n0,0,0\n1,0,pass\n0,1,fail\n"
+    local_valid = _run_parse_wafer_csv_local(valid_zero_coord)
+    assert local_valid is not None
+    assert local_valid["waferMap"] == parse_wafer_csv(valid_zero_coord).tolist()
+    assert local_valid["yieldPct"] == 50.0
+
+    for malformed_coord_csv in (
+        "x,y,status\n,1,fail\n1,1,pass\n",
+        "x,y,status\n1,,fail\n1,1,pass\n",
+        "x,y,status\n0,0,\n1,0,pass\n",
+        'x,y,status\n"","1","fail"\n1,1,pass\n',
+        'x,y,status\n1,1,""\n0,0,pass\n',
+    ):
+        assert _run_parse_wafer_csv_local(malformed_coord_csv) is None
+        with pytest.raises(ValueError):
+            parse_wafer_csv(malformed_coord_csv)
+
+    # 4. Frontend App.jsx / sse.js / CSV parser contracts for YMS-P1-24
+    app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
+    sse_js = (FRONTEND_SRC / "utils" / "sse.js").read_text(encoding="utf-8")
+    fdc_csv_js = (FRONTEND_SRC / "utils" / "fdcCsvPreview.js").read_text(encoding="utf-8")
+    wafer_csv_js = (FRONTEND_SRC / "utils" / "waferCsv.js").read_text(encoding="utf-8")
+
+    for token in (
+        "casesAbortRef",
+        "casesAbortRef.current?.abort()",
+        "fetch(\"/api/yms/cases?status=all\", { signal: controller.signal })",
+        "casesAbortRef.current !== controller",
+        "pendingCsvRollbackRef.current = null;",
+        "typeof options.onRejected === \"function\" ? options.onRejected : null",
+        "parsed ? { onRejected } : {}",
+        "window.setTimeout(() => URL.revokeObjectURL(url), 1000);",
+    ):
+        assert token in app_jsx
+    # Ensure external inline review clears stale workbench reviewFeedback
+    ext_idx = app_jsx.index("const handleExternalAnalysisReviewed")
+    ext_block = app_jsx[ext_idx : ext_idx + 450]
+    assert 'setReviewFeedback({ text: "", caseId: null });' in ext_block
+    # Ensure synchronous revokeObjectURL right after a.click() is gone
+    assert "a.click();\n                URL.revokeObjectURL(url);" not in app_jsx
+
+    for token in ("finally {", "reader.cancel()", "reader.releaseLock()"):
+        assert token in sse_js
+    assert "parseStrictNumber" in fdc_csv_js
+    assert "parseStrictNumber" in wafer_csv_js
+
+    # 5. Write -> Read-Back closed loop: backend rejects empty-coord CSV (422), accepts genuine-zero CSV,
+    # confirms review, and returns active case via GET /api/yms/cases?status=all
+    db_path = tmp_path / "round62_p1_24.db"
+    sdb = YmsSqliteStore(db_path)
+    cfg = replace(
+        get_settings(),
+        deepseek_api_key="",
+        vlm_api_key="",
+        vision_vlm_enabled=False,
+        sqlite_path=db_path,
+    )
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    client = TestClient(app)
+
+    bad_coord_resp = client.post(
+        "/api/yms/analyses/stream",
+        json={"csv_text": "x,y,status\n,1,fail\n1,1,pass\n", "wafer_id": "BAD-EMPTY-COORD"},
+    )
+    assert bad_coord_resp.status_code == 422
+
+    ok_coord_resp = client.post(
+        "/api/yms/analyses/stream",
+        json={
+            "csv_text": valid_zero_coord,
+            "wafer_id": "VALID-ZERO-COORD",
+            "lot_id": "CUSTOM_UPLOAD",
+        },
+    )
+    assert ok_coord_resp.status_code == 200
+    parsed_events = _run_sse_helper("chunks", {"chunks": [ok_coord_resp.text], "flush": True})["events"]
+    done_evts = [e["data"] for e in parsed_events if e["event"] == "done"]
+    assert len(done_evts) == 1
+    aid = done_evts[0]["analysis_id"]
+    assert aid
+
+    rev = client.post(f"/api/yms/analyses/{aid}/review", json={"decision": "confirmed"})
+    assert rev.status_code == 200
+    cid = rev.json()["case_id"]
+    assert cid
+
+    cases_payload = client.get("/api/yms/cases?status=all").json()
+    assert cases_payload["active_count"] >= 1
+    assert any(c["case_id"] == cid and (c.get("status") or "active") == "active" for c in cases_payload["cases"])
+
+
+
 
 
 

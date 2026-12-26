@@ -23,6 +23,12 @@ function cleanHeaderCell(cell) {
   return val;
 }
 
+function parseStrictNumber(cell) {
+  const cleaned = cleanHeaderCell(cell);
+  if (!cleaned) return Number.NaN;
+  return Number(cleaned);
+}
+
 function isWaferMapHeader(headers) {
   if (!headers.length) return true;
   const lower = headers.map((h) => h.toLowerCase());
@@ -58,7 +64,7 @@ export function buildLocalFdcCsvPreview(text, filename = "custom.csv", maxCols =
 
   const timeIdx = headers.findIndex((h) => h.toLowerCase().includes("time"));
   const stepIdx = headers.findIndex((h) => h.toLowerCase() === "step");
-  const rows = lines.slice(1).map((l) => l.split(",").map((v) => Number(cleanHeaderCell(v))));
+  const rows = lines.slice(1).map((l) => l.split(",").map(parseStrictNumber));
 
   const sensorCols = PREFERRED_FDC_SENSORS.map((name) => headers.indexOf(name))
     .filter((idx) => idx >= 0)
