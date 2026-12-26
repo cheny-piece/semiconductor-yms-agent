@@ -8,7 +8,7 @@ import math
 import re
 import threading
 from typing import Any, Literal, Optional
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlparse
 
 import duckdb
 import numpy as np
@@ -533,11 +533,120 @@ async def hub_fdc_cases() -> dict[str, Any]:
 _CASE_CHUNK_ID_RE = re.compile(r"^case-[A-Za-z0-9_-]{1,80}$")
 
 
+def _normalize_origin_host_port(host_value: str, scheme: str) -> str:
+    raw = (host_value or "").strip()
+    if not raw or any(ch in raw for ch in ("/", "\\", "@", " ", "\t", "\r", "\n")):
+        return ""
+    scheme_norm = (scheme or "http").strip().lower()
+    try:
+        parsed = urlparse(f"{scheme_norm}://{raw}")
+        hostname = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return ""
+    if not hostname:
+        return ""
+    default_port = 443 if scheme_norm == "https" else 80
+    eff_port = port if port is not None else default_port
+    host_fmt = f"[{hostname}]" if ":" in hostname else hostname
+    return f"{host_fmt}:{eff_port}"
+
+
+def _assert_same_origin_for_admin_mutation(request: Request, cfg: Any) -> None:
+    """Prevent untrusted cross-origin browser pages from triggering admin-key-elevated FDC mutations."""
+    raw_origin = request.headers.get("origin")
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+
+    explicit_origins: set[str] = set()
+    for item in (getattr(cfg, "cors_allow_origins", ()) or ()):
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip().rstrip("/")
+        if not cleaned or cleaned == "*":
+            continue
+        p = urlparse(cleaned)
+        if (
+            p.scheme.lower() in ("http", "https")
+            and p.netloc
+            and not p.path
+            and not p.query
+            and not p.fragment
+            and p.username is None
+            and p.password is None
+        ):
+            norm_hp = _normalize_origin_host_port(p.netloc, p.scheme)
+            if norm_hp:
+                explicit_origins.add(f"{p.scheme.lower()}://{norm_hp}")
+
+    if raw_origin is None:
+        if sec_fetch_site == "cross-site":
+            raise HTTPException(
+                status_code=403,
+                detail="禁止跨站调用受保护的管理变更接口（缺少可信同源 Origin）。",
+            )
+        return
+
+    origin = raw_origin.strip().rstrip("/")
+    if not origin or origin.lower() == "null":
+        raise HTTPException(
+            status_code=403,
+            detail="禁止来自匿名或非法 Origin 的受保护管理变更请求。",
+        )
+    parsed_origin = urlparse(origin)
+    origin_scheme = parsed_origin.scheme.lower()
+    if (
+        origin_scheme not in ("http", "https")
+        or not parsed_origin.netloc
+        or parsed_origin.path
+        or parsed_origin.query
+        or parsed_origin.fragment
+        or parsed_origin.username is not None
+        or parsed_origin.password is not None
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="禁止来自非法 Origin 的受保护管理变更请求。",
+        )
+    origin_hp = _normalize_origin_host_port(parsed_origin.netloc, origin_scheme)
+    if not origin_hp:
+        raise HTTPException(
+            status_code=403,
+            detail="禁止来自非法 Origin 的受保护管理变更请求。",
+        )
+    if f"{origin_scheme}://{origin_hp}" in explicit_origins:
+        return
+
+    req_host = (request.headers.get("host") or request.url.netloc or "").strip()
+    req_proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip().lower()
+    if req_proto not in ("http", "https"):
+        req_proto = "http"
+    req_hp = _normalize_origin_host_port(req_host, req_proto)
+    req_hp_origin_scheme = _normalize_origin_host_port(req_host, origin_scheme)
+    if req_host and (
+        (req_hp and origin_hp == req_hp and origin_scheme == req_proto)
+        or (
+            req_hp_origin_scheme
+            and origin_hp == req_hp_origin_scheme
+            and req_proto == "http"
+            and origin_scheme == "https"
+            and parsed_origin.port is None
+            and ":" not in req_host
+        )
+    ):
+        return
+
+    raise HTTPException(
+        status_code=403,
+        detail="禁止跨源调用受保护的管理变更接口，请通过同源工作台或在 CORS_ALLOW_ORIGINS 显式配置可信来源。",
+    )
+
+
 @app.post("/api/hub/fdc/cases/{chunk_id}/revoke")
-async def hub_fdc_revoke_case(chunk_id: str, req: CaseRevokeRequest) -> dict[str, Any]:
+async def hub_fdc_revoke_case(chunk_id: str, req: CaseRevokeRequest, request: Request) -> dict[str, Any]:
+    cfg = get_settings()
+    _assert_same_origin_for_admin_mutation(request, cfg)
     if not _CASE_CHUNK_ID_RE.fullmatch(chunk_id):
         raise HTTPException(status_code=400, detail="仅允许作废格式合法的沉淀案例（case-*），不允许删除内置设备手册。")
-    cfg = get_settings()
     sdb = YmsSqliteStore.from_settings(cfg)
     base = cfg.fdc_base_url.rstrip("/")
     try:
@@ -604,10 +713,11 @@ async def hub_fdc_revoke_case(chunk_id: str, req: CaseRevokeRequest) -> dict[str
 
 
 @app.post("/api/hub/fdc/cases/{chunk_id}/restore")
-async def hub_fdc_restore_case(chunk_id: str) -> dict[str, Any]:
+async def hub_fdc_restore_case(chunk_id: str, request: Request) -> dict[str, Any]:
+    cfg = get_settings()
+    _assert_same_origin_for_admin_mutation(request, cfg)
     if not _CASE_CHUNK_ID_RE.fullmatch(chunk_id):
         raise HTTPException(status_code=400, detail="案例编号格式非法。")
-    cfg = get_settings()
     sdb = YmsSqliteStore.from_settings(cfg)
     archived = await asyncio.to_thread(sdb.get_archived_fdc_case, chunk_id)
     if archived is None:
@@ -1124,6 +1234,8 @@ async def fdc_reverse_proxy(request: Request, subpath: str = "") -> Response:
     method = request.method.upper()
     subpath = _validate_fdc_proxy_target(method, subpath)
     cfg = get_settings()
+    if (method, subpath) in _FDC_PROXY_ADMIN_KEY_ROUTES:
+        _assert_same_origin_for_admin_mutation(request, cfg)
     base = cfg.fdc_base_url.rstrip("/")
     query_str = request.url.query
     # Fix P0 #3: /api/knowledge/cases requires query param `q` on :8001; inject default q= if missing

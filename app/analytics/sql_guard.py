@@ -224,8 +224,54 @@ def _iter_or_disjuncts(expr: exp.Expression) -> list[exp.Expression]:
     return [unwrapped]
 
 
+def _iter_and_conjuncts(expr: exp.Expression) -> list[exp.Expression]:
+    unwrapped = _unwrap_parens(expr)
+    if isinstance(unwrapped, exp.And):
+        out: list[exp.Expression] = []
+        if isinstance(unwrapped.this, exp.Expression):
+            out.extend(_iter_and_conjuncts(unwrapped.this))
+        if isinstance(unwrapped.expression, exp.Expression):
+            out.extend(_iter_and_conjuncts(unwrapped.expression))
+        return out
+    return [unwrapped]
+
+
+def _is_cross_table_join_predicate(expr: exp.Expression) -> bool:
+    """Return True iff expr is an equality predicate relating columns across distinct tables."""
+    node = _unwrap_parens(expr)
+    if isinstance(node, exp.Or):
+        disjuncts = _iter_or_disjuncts(node)
+        return bool(disjuncts) and all(_branch_has_cross_table_join(d) for d in disjuncts)
+    if not isinstance(node, (exp.EQ, exp.NullSafeEQ)):
+        return False
+    if not isinstance(node.left, exp.Expression) or not isinstance(node.right, exp.Expression):
+        return False
+    left = _unwrap_parens(node.left)
+    right = _unwrap_parens(node.right)
+    if left == right:
+        return False
+    left_cols = _collect_direct_columns(left)
+    right_cols = _collect_direct_columns(right)
+    if not left_cols or not right_cols:
+        return False
+    left_tables = {c.table.lower() for c in left_cols if c.table}
+    right_tables = {c.table.lower() for c in right_cols if c.table}
+    left_has_unq = any(not c.table for c in left_cols)
+    right_has_unq = any(not c.table for c in right_cols)
+    if not left_has_unq and not right_has_unq:
+        return len(left_tables | right_tables) >= 2 and left_tables != right_tables
+    left_names = {(c.name or "").lower() for c in left_cols}
+    right_names = {(c.name or "").lower() for c in right_cols}
+    return bool(left_names) and bool(right_names) and left_names != right_names
+
+
+def _branch_has_cross_table_join(branch: exp.Expression) -> bool:
+    conjuncts = _iter_and_conjuncts(branch)
+    return any(_is_cross_table_join_predicate(c) for c in conjuncts)
+
+
 def _validate_join_on_condition(on_expr: exp.Expression) -> None:
-    """Reject constant, tautological, or single-table JOIN ON predicates that cause Cartesian products."""
+    """Reject constant, tautological, self-equal, or non-equi/single-table JOIN ON predicates that cause Cartesian products."""
     for branch in _iter_or_disjuncts(on_expr):
         unwrapped = _unwrap_parens(branch)
         direct_cols = _collect_direct_columns(unwrapped)
@@ -234,19 +280,17 @@ def _validate_join_on_condition(on_expr: exp.Expression) -> None:
                 "JOIN ON clause cannot be a constant or tautological predicate (Cartesian product guard)."
             )
         if (
-            isinstance(unwrapped, exp.EQ)
+            isinstance(unwrapped, (exp.EQ, exp.NullSafeEQ))
             and isinstance(unwrapped.left, exp.Expression)
             and isinstance(unwrapped.right, exp.Expression)
-            and unwrapped.left == unwrapped.right
+            and _unwrap_parens(unwrapped.left) == _unwrap_parens(unwrapped.right)
         ):
             raise SqlGuardError(
                 "JOIN ON clause cannot compare a column to itself (Cartesian product guard)."
             )
-        tables = {c.table.lower() for c in direct_cols if c.table}
-        has_unqualified = any(not c.table for c in direct_cols)
-        if not has_unqualified and len(tables) < 2:
+        if not _branch_has_cross_table_join(unwrapped):
             raise SqlGuardError(
-                "JOIN ON clause must relate columns from at least two tables (Cartesian product guard)."
+                "JOIN ON clause must contain a cross-table equality predicate relating distinct tables (Cartesian product guard)."
             )
 
 

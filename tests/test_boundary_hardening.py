@@ -3059,6 +3059,245 @@ def test_round64_p1_21_duckdb_hard_timeout_amplifiers_cartesian_and_keyword_lite
     assert rb_body["report"]["eight_d_draft"]["d5_corrective_actions"] == ["更换 CH-B 聚焦环"]
 
 
+def test_round70_p0_08_admin_origin_guard_and_sql_cartesian_bypass_closure(tmp_path, monkeypatch) -> None:
+    """Round 70 P0-08: block cross-origin FDC admin-key elevation under wildcard CORS & close SQL Cartesian bypasses."""
+    import duckdb
+
+    upstream_calls: list[tuple[str, str, dict]] = []
+    fdc_chunks: list[dict] = [
+        {
+            "chunk_id": "case-r70-sec-01",
+            "title": "RF Reflected Power Drift",
+            "subsystem": "rf_power",
+            "text": "更换匹配网络电容后反射功率恢复正常。",
+        }
+    ]
+
+    class _FakeResp:
+        def __init__(self, status_code: int = 200, payload=None, text: str = "") -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text
+            self.headers = {"content-type": "application/json"}
+            self.content = (
+                json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                if payload is not None
+                else text.encode("utf-8")
+            )
+
+        def json(self):
+            return self._payload
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def request(self, method: str, url: str, headers=None, content=None):
+            upstream_calls.append((method, url, dict(headers or {})))
+            return _FakeResp(200, {"ok": True, "updated": True})
+
+        async def get(self, url: str, headers=None, **kwargs):
+            upstream_calls.append(("GET", url, dict(headers or {})))
+            if url.endswith("/api/knowledge/chunks"):
+                return _FakeResp(200, list(fdc_chunks))
+            return _FakeResp(200, [])
+
+        async def delete(self, url: str, headers=None, **kwargs):
+            upstream_calls.append(("DELETE", url, dict(headers or {})))
+            cid = url.rsplit("/", 1)[-1]
+            fdc_chunks[:] = [c for c in fdc_chunks if c["chunk_id"] != cid]
+            return _FakeResp(200, {"deleted": cid})
+
+        async def post(self, url: str, headers=None, json=None, **kwargs):
+            upstream_calls.append(("POST", url, dict(headers or {})))
+            if isinstance(json, dict) and json.get("chunk_id"):
+                fdc_chunks.append(
+                    {
+                        "chunk_id": json["chunk_id"],
+                        "title": json.get("title", ""),
+                        "subsystem": json.get("subsystem", "vacuum_pressure"),
+                        "text": json.get("body", ""),
+                    }
+                )
+            return _FakeResp(201, {"created": True})
+
+    db_path = tmp_path / "r70_p0_08.db"
+    sdb = YmsSqliteStore(db_path)
+    cfg_wildcard = SimpleNamespace(
+        fdc_base_url="http://fdc.invalid:8001",
+        fdc_admin_api_key="prod-fdc-secret-key",
+        cors_allow_origins=("*",),
+        cors_allow_credentials=False,
+        sqlite_path=db_path,
+    )
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg_wildcard)
+
+    client = TestClient(app, base_url="http://47.117.110.79:8002")
+
+    # 1. Negative / adversarial: cross-origin, different-port, null, malformed Origin, and Sec-Fetch-Site: cross-site
+    #    MUST be blocked with 403 across all 3 admin-key-elevated routes with ZERO upstream calls or SQLite writes.
+    adversarial_headers = [
+        {"Origin": "https://evil.example"},
+        {"Origin": "http://47.117.110.79:9999"},
+        {"Origin": "https://47.117.110.79:8002"},
+        {"Origin": "null"},
+        {"Origin": "javascript:alert(1)"},
+        {"Origin": "http://47.117.110.79:8002/evil-path"},
+        {"Origin": "http://user:pass@47.117.110.79:8002"},
+        {"Sec-Fetch-Site": "cross-site"},
+    ]
+    for hdrs in adversarial_headers:
+        r_put = client.put("/fdc-proxy/api/settings", json={"z_threshold": 6.0}, headers=hdrs)
+        assert r_put.status_code == 403, f"PUT settings not blocked for {hdrs}: {r_put.status_code}"
+        assert isinstance(r_put.json().get("detail"), str) and r_put.json()["detail"]
+
+        r_rev = client.post(
+            "/api/hub/fdc/cases/case-r70-sec-01/revoke",
+            json={"reason": "cross-origin attack"},
+            headers=hdrs,
+        )
+        assert r_rev.status_code == 403, f"revoke not blocked for {hdrs}: {r_rev.status_code}"
+
+        r_res = client.post("/api/hub/fdc/cases/case-r70-sec-01/restore", headers=hdrs)
+        assert r_res.status_code == 403, f"restore not blocked for {hdrs}: {r_res.status_code}"
+
+    assert upstream_calls == []
+    assert sdb.list_revoked_fdc_cases() == []
+
+    # Non-admin read proxy remains accessible with Origin header (no admin key injected)
+    r_read = client.get("/fdc-proxy/api/alarms", headers={"Origin": "https://dashboard.example"})
+    assert r_read.status_code == 200
+    assert upstream_calls[-1][0] == "GET"
+    assert not any(k.lower() == "x-api-key" for k in upstream_calls[-1][2])
+
+    # 2. Happy path + Write -> Read-Back closed loop:
+    #    same-origin PUT settings, same-origin revoke -> SQLite archived -> cross-origin restore blocked ->
+    #    same-origin restore -> active again; plus explicit CORS_ALLOW_ORIGINS & TLS-proxy same-host.
+    same_origin_hdrs = {"Origin": "http://47.117.110.79:8002"}
+    ok_put = client.put("/fdc-proxy/api/settings", json={"z_threshold": 5.2}, headers=same_origin_hdrs)
+    assert ok_put.status_code == 200
+    assert upstream_calls[-1][2].get("X-API-Key") == "prod-fdc-secret-key"
+
+    ok_rev = client.post(
+        "/api/hub/fdc/cases/case-r70-sec-01/revoke",
+        json={"reason": "同源人工核销"},
+        headers=same_origin_hdrs,
+    )
+    assert ok_rev.status_code == 200
+    assert ok_rev.json()["case"]["chunk_id"] == "case-r70-sec-01"
+    assert any(m == "DELETE" and h.get("X-API-Key") == "prod-fdc-secret-key" for m, _, h in upstream_calls)
+
+    # Read-back via GET /api/hub/fdc/cases confirms revoked state persisted
+    cases_after_rev = client.get("/api/hub/fdc/cases").json()
+    assert cases_after_rev["revoked_count"] == 1
+    assert cases_after_rev["active_count"] == 0
+    assert cases_after_rev["revoked"][0]["chunk_id"] == "case-r70-sec-01"
+
+    # Cross-origin restore attempt is blocked and leaves case revoked
+    calls_before = len(upstream_calls)
+    blk_res = client.post(
+        "/api/hub/fdc/cases/case-r70-sec-01/restore",
+        headers={"Origin": "https://evil.example"},
+    )
+    assert blk_res.status_code == 403
+    assert len(upstream_calls) == calls_before
+
+    # Same-origin restore succeeds and read-back shows restored active case
+    ok_res = client.post(
+        "/api/hub/fdc/cases/case-r70-sec-01/restore",
+        headers=same_origin_hdrs,
+    )
+    assert ok_res.status_code == 200
+    assert ok_res.json() == {"restored": "case-r70-sec-01", "status": "active"}
+    cases_after_res = client.get("/api/hub/fdc/cases").json()
+    assert cases_after_res["revoked_count"] == 0
+    assert cases_after_res["active_count"] == 1
+    assert cases_after_res["active"][0]["chunk_id"] == "case-r70-sec-01"
+
+    # Boundary: explicit CORS_ALLOW_ORIGINS (with trailing slash & uppercase) and HTTPS proxy Host match succeed
+    cfg_explicit = SimpleNamespace(
+        fdc_base_url="http://fdc.invalid:8001",
+        fdc_admin_api_key="prod-fdc-secret-key",
+        cors_allow_origins=("HTTPS://Fab-UI.Example:443/",),
+        cors_allow_credentials=True,
+        sqlite_path=db_path,
+    )
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg_explicit)
+    ok_explicit = client.put(
+        "/fdc-proxy/api/settings",
+        json={"z_threshold": 5.0},
+        headers={"Origin": "https://fab-ui.example"},
+    )
+    assert ok_explicit.status_code == 200
+    proxy_client = TestClient(app, base_url="http://fab.internal")
+    ok_tls_proxy = proxy_client.put(
+        "/fdc-proxy/api/settings",
+        json={"z_threshold": 4.8},
+        headers={"Origin": "https://fab.internal"},
+    )
+    assert ok_tls_proxy.status_code == 200
+
+    # 3. SQL Guard Cartesian product bypass closure (negative + positive DuckDB execution)
+    blocked_bypasses = [
+        "SELECT a.wafer_id FROM v_lot_routing a JOIN v_lot_routing b ON a.wafer_id IS NOT NULL AND b.wafer_id IS NOT NULL",
+        "SELECT a.wafer_id FROM v_lot_routing a JOIN v_lot_routing b ON a.wafer_id = a.wafer_id AND b.wafer_id = b.wafer_id",
+        "SELECT w.wafer_id FROM v_wafer_summary w JOIN v_wat_metrics m ON slot_no IS NOT NULL",
+        "SELECT w.wafer_id FROM v_wafer_summary w JOIN v_lot_routing r ON w.wafer_id != r.wafer_id",
+        "SELECT w.wafer_id FROM v_wafer_summary w JOIN v_lot_routing r ON w.wafer_id > r.wafer_id",
+        "SELECT a.wafer_id FROM v_lot_routing a JOIN v_lot_routing b ON a.wafer_id = a.lot_id AND b.wafer_id = b.lot_id",
+        "SELECT w.wafer_id FROM v_wafer_summary w JOIN v_wat_metrics m ON w.slot_no = slot_no",
+        "SELECT w.wafer_id FROM v_wafer_summary w JOIN v_lot_routing r ON (w.wafer_id = r.wafer_id OR 1 = 1) AND w.lot_id = 'LOT-1'",
+        "SELECT w.wafer_id FROM v_wafer_summary w JOIN v_lot_routing r ON w.wafer_id = r.wafer_id OR r.chamber_id IS NOT NULL",
+        "SELECT w.wafer_id FROM v_wafer_summary w JOIN v_lot_routing r ON (w.wafer_id = w.wafer_id) AND r.step_id = 'ETCH_MAIN'",
+        "WITH c AS (SELECT a.wafer_id FROM v_lot_routing a JOIN v_lot_routing b ON a.wafer_id IS NOT NULL AND b.wafer_id IS NOT NULL) SELECT * FROM c",
+    ]
+    for bad_sql in blocked_bypasses:
+        with pytest.raises(SqlGuardError, match="Cartesian product guard"):
+            validate_and_rewrite_sql(bad_sql)
+
+    # Positive real DuckDB queries with legitimate joins (equi, NullSafeEQ, function-wrapped, AND filters, nested OR)
+    ddb_path = tmp_path / "r70_sql_guard.duckdb"
+    conn = duckdb.connect(str(ddb_path))
+    conn.execute(
+        """
+        CREATE TABLE wafers (wafer_id VARCHAR, lot_id VARCHAR, slot_no INTEGER, yield_pct DOUBLE, created_date VARCHAR);
+        CREATE TABLE lot_routing (lot_id VARCHAR, wafer_id VARCHAR, step_seq INTEGER, step_id VARCHAR, tool_id VARCHAR, chamber_id VARCHAR);
+        CREATE TABLE tool_history (stat_date VARCHAR, step_id VARCHAR, tool_id VARCHAR, chamber_id VARCHAR, avg_yield_pct DOUBLE);
+        CREATE TABLE wat_metrics (wafer_id VARCHAR, lot_id VARCHAR, contact_res_ohm DOUBLE);
+        CREATE VIEW v_wafer_summary AS SELECT * FROM wafers;
+        CREATE VIEW v_lot_routing AS SELECT * FROM lot_routing;
+        CREATE VIEW v_tool_history AS SELECT * FROM tool_history;
+        CREATE VIEW v_wat_metrics AS SELECT * FROM wat_metrics;
+        INSERT INTO wafers VALUES ('W1', 'L1', 1, 80.5, '2026-12-26');
+        INSERT INTO lot_routing VALUES ('L1', 'W1', 10, 'ETCH_MAIN', 'ETCH-03', 'CH-B');
+        INSERT INTO tool_history VALUES ('2026-12-26', 'ETCH_MAIN', 'ETCH-03', 'CH-B', 81.0);
+        INSERT INTO wat_metrics VALUES ('W1', 'L1', 19.2);
+        """
+    )
+    conn.close()
+    ddb = YmsDuckDBStore(ddb_path)
+
+    valid_queries = [
+        "SELECT w.wafer_id, r.chamber_id FROM v_wafer_summary w JOIN v_lot_routing r ON w.wafer_id = r.wafer_id AND r.chamber_id IS NOT NULL",
+        "SELECT w.wafer_id, r.chamber_id FROM v_wafer_summary w JOIN v_lot_routing r ON LOWER(w.wafer_id) = LOWER(r.wafer_id)",
+        "SELECT w.wafer_id, m.contact_res_ohm FROM v_wafer_summary w LEFT JOIN v_wat_metrics m ON w.wafer_id IS NOT DISTINCT FROM m.wafer_id",
+        "SELECT w.wafer_id, r.chamber_id FROM v_wafer_summary w JOIN v_lot_routing r ON (w.wafer_id = r.wafer_id OR w.lot_id = r.lot_id) AND r.step_id = 'ETCH_MAIN'",
+        "SELECT w.wafer_id, h.avg_yield_pct FROM v_wafer_summary w JOIN v_tool_history h ON created_date = stat_date",
+    ]
+    for q in valid_queries:
+        res = ddb.execute_readonly_sql(q)
+        assert res["row_count"] == 1, f"Valid join query returned unexpected rows for: {q}"
+
+
+
 
 
 
