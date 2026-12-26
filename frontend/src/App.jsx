@@ -42,6 +42,7 @@ import { readHttpError } from "./utils/httpError.js";
 import { persistTheme, readStoredTheme } from "./utils/theme.js";
 import { readSseStream } from "./utils/sse.js";
 import { resolveNextTabIndex } from "./utils/tablistNav.js";
+import { FOCUSABLE_SELECTOR, getNextFocusTrapIndex } from "./utils/focusTrap.js";
 
 const ROUTE_BADGE = {
   onnx_fast_pass: {
@@ -265,6 +266,7 @@ export default function App() {
 
   const fileInputRef = useRef(null);
   const mobileMenuBtnRef = useRef(null);
+  const asideDrawerRef = useRef(null);
   const asideToggleBtnRef = useRef(null);
   const ymsTabRefs = useRef([]);
   const pendingWaferRef = useRef(null);
@@ -304,6 +306,7 @@ export default function App() {
 
   const ymsDiagnoseActive = activeView === "yms" && ymsSubTab === "diagnose";
   const mobileDrawerOpen = isMobileViewport && sidebarOpen;
+  const modalOverlayOpen = Boolean(fdcDrawerTarget || mobileDrawerOpen);
 
   const closeMobileDrawer = (restoreFocus = false) => {
     setSidebarOpen(false);
@@ -337,12 +340,33 @@ export default function App() {
   useEffect(() => {
     if (!mobileDrawerOpen || fdcDrawerTarget) return undefined;
     const focusTimer = window.setTimeout(() => {
-      asideToggleBtnRef.current?.focus({ preventScroll: true });
+      if (asideToggleBtnRef.current && typeof asideToggleBtnRef.current.focus === "function") {
+        asideToggleBtnRef.current.focus({ preventScroll: true });
+      } else if (asideDrawerRef.current && typeof asideDrawerRef.current.focus === "function") {
+        asideDrawerRef.current.focus({ preventScroll: true });
+      }
     }, 0);
     const onKeyDown = (e) => {
-      if (e.key !== "Escape" || e.isComposing) return;
-      e.preventDefault();
-      closeMobileDrawer(true);
+      if (e.key === "Escape" && !e.isComposing) {
+        e.preventDefault();
+        closeMobileDrawer(true);
+        return;
+      }
+      const container = asideDrawerRef.current;
+      if (e.key === "Tab" && container) {
+        const focusables = Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+          (el) => el instanceof HTMLElement && el.getClientRects().length > 0
+        );
+        const activeIdx = focusables.indexOf(document.activeElement);
+        const step = getNextFocusTrapIndex(focusables.length, activeIdx, e.shiftKey);
+        if (step.action === "focus_container") {
+          e.preventDefault();
+          container.focus({ preventScroll: true });
+        } else if (step.action === "focus_index") {
+          e.preventDefault();
+          focusables[step.index]?.focus();
+        }
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => {
@@ -353,11 +377,12 @@ export default function App() {
 
   useEffect(() => {
     if (!showRejectBox || !ymsDiagnoseActive || fdcDrawerTarget) return undefined;
+    if (mobileDrawerOpen) return undefined;
     const focusTimer = window.setTimeout(() => {
       rejectSelectRef.current?.focus({ preventScroll: true });
     }, 0);
     return () => window.clearTimeout(focusTimer);
-  }, [showRejectBox, ymsDiagnoseActive]);
+  }, [showRejectBox, ymsDiagnoseActive, fdcDrawerTarget, mobileDrawerOpen]);
 
   useEffect(() => {
     if (!showRejectBox || !ymsDiagnoseActive || fdcDrawerTarget || mobileDrawerOpen) return undefined;
@@ -1074,6 +1099,8 @@ export default function App() {
         />
       )}
       <aside
+        ref={asideDrawerRef}
+        tabIndex={mobileDrawerOpen ? -1 : undefined}
         role={mobileDrawerOpen ? "dialog" : undefined}
         aria-modal={mobileDrawerOpen ? "true" : undefined}
         aria-label={mobileDrawerOpen ? "主导航抽屉" : undefined}
@@ -1211,7 +1238,8 @@ export default function App() {
           </div>
         </header>
 
-        <div className={activeView === "registry" ? "flex-1" : "hidden"}>
+        <main id="fab-main-content" className="flex-1 flex flex-col min-w-0">
+        <div hidden={activeView !== "registry"} className={activeView === "registry" ? "flex-1" : "hidden"}>
           <AgentRegistryView
             hub={hubSummary}
             loading={hubLoading}
@@ -1222,16 +1250,17 @@ export default function App() {
           />
         </div>
 
-        <div className={activeView === "fdc" ? "flex-1 flex flex-col" : "hidden"}>
+        <div hidden={activeView !== "fdc"} className={activeView === "fdc" ? "flex-1 flex flex-col" : "hidden"}>
           <FdcWorkbenchView
             isDark={isDark}
             active={activeView === "fdc"}
+            modalBlocked={modalOverlayOpen}
             targetWaferId={fdcTargetWaferId}
             targetJumpSeq={fdcJumpSeq}
           />
         </div>
 
-        <div className={activeView === "yms" ? "flex-1 flex flex-col" : "hidden"}>
+        <div hidden={activeView !== "yms"} className={activeView === "yms" ? "flex-1 flex flex-col" : "hidden"}>
           <div className="border-b border-slate-200 dark:border-slate-800/80 bg-white dark:bg-slate-900/60 px-3 sm:px-5 py-2 flex flex-wrap items-center justify-between gap-2">
             <div role="tablist" aria-label="YMS 功能视图切换" className="flex flex-wrap items-center gap-1.5">
               <button
@@ -1329,6 +1358,7 @@ export default function App() {
               casesError={casesError}
               onRefreshCases={refreshCases}
               active={activeView === "yms" && ymsSubTab === "kb_cases"}
+              modalBlocked={modalOverlayOpen}
               onOpenAnalysisInWorkbench={handleOpenAnalysisInWorkbench}
               onAnalysisReviewed={handleExternalAnalysisReviewed}
               externalReviewSync={workbenchReviewSync}
@@ -1461,7 +1491,7 @@ export default function App() {
             <input ref={fileInputRef} type="file" accept=".csv" onChange={handleCsvUpload} className="hidden" />
           </div>
 
-          <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5 p-3 sm:p-5 max-w-[1600px] w-full mx-auto">
+          <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5 p-3 sm:p-5 max-w-[1600px] w-full mx-auto">
             {catalogError && (
               <div
                 role="alert"
@@ -1976,9 +2006,10 @@ export default function App() {
                 </div>
               )}
             </section>
-          </main>
+          </div>
           </div>
         </div>
+        </main>
       </div>
 
       <FdcDrawer

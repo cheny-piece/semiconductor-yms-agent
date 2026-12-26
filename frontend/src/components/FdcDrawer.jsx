@@ -3,6 +3,7 @@ import { Activity, AlertTriangle, ExternalLink, Layers, Link2, Waves, X } from "
 import { readHttpError } from "../utils/httpError.js";
 import { sanitizeWaveformPoints } from "../utils/waveformSanitize.js";
 import { SUBSYSTEM_ZH, SHAPE_ZH, formatFiniteNumber, formatZScore } from "../utils/fdcFormat.js";
+import { FOCUSABLE_SELECTOR, getNextFocusTrapIndex } from "../utils/focusTrap.js";
 
 function MiniSparkline({ name, points }) {
   const sanitized = sanitizeWaveformPoints(points);
@@ -25,7 +26,7 @@ function MiniSparkline({ name, points }) {
     <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
       <div className="flex items-center justify-between text-[11px] mb-1">
         <span className="font-mono font-bold text-slate-800 dark:text-slate-100">{name}</span>
-        <span className="text-slate-500 dark:text-slate-400">红=异常 · 绿带=±2σ基线</span>
+        <span className="text-slate-600 dark:text-slate-400">红=异常 · 绿带=±2σ基线</span>
       </div>
       <svg
         viewBox={`0 0 ${W} ${H}`}
@@ -90,27 +91,17 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
       }
       const container = dialogRef.current;
       if (e.key === "Tab" && container) {
-        const focusables = Array.from(
-          container.querySelectorAll(
-            'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-          )
-        ).filter((el) => el instanceof HTMLElement && el.getClientRects().length > 0);
-        if (focusables.length === 0) {
+        const focusables = Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+          (el) => el instanceof HTMLElement && el.getClientRects().length > 0
+        );
+        const activeIdx = focusables.indexOf(document.activeElement);
+        const step = getNextFocusTrapIndex(focusables.length, activeIdx, e.shiftKey);
+        if (step.action === "focus_container") {
           e.preventDefault();
           container.focus({ preventScroll: true });
-          return;
-        }
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        const activeEl = document.activeElement;
-        if (e.shiftKey) {
-          if (activeEl === first || !container.contains(activeEl)) {
-            e.preventDefault();
-            last.focus();
-          }
-        } else if (activeEl === last || !container.contains(activeEl)) {
+        } else if (step.action === "focus_index") {
           e.preventDefault();
-          first.focus();
+          focusables[step.index]?.focus();
         }
       }
     };
@@ -186,7 +177,7 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
               <Link2 className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
               <span className="truncate">FDC 跨服务机台波形与因果证据</span>
             </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono truncate">
+            <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5 font-mono truncate">
               {target.step_id} / {target.tool_id} / {target.chamber_id || "-"}
             </p>
           </div>
@@ -195,7 +186,7 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
             type="button"
             onClick={onClose}
             aria-label="关闭 FDC 抽屉"
-            className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+            className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
           >
             <X className="w-4 h-4" />
           </button>
@@ -203,7 +194,7 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
 
         <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
           {loading && (
-            <div className="p-6 text-center text-slate-500 animate-pulse">
+            <div className="p-6 text-center text-slate-600 dark:text-slate-400 animate-pulse">
               正在实时调用 FDC 服务（:8001）拉取传感器波形与因果拓扑...
             </div>
           )}
@@ -262,19 +253,19 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
             <>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400">关联 FDC 晶圆</div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400">关联 FDC 晶圆</div>
                   <div className="text-sm font-bold font-mono text-indigo-700 dark:text-indigo-300 mt-0.5">
                     {data.fdc_wafer_id || "-"}
                   </div>
                 </div>
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400">机台健康指数</div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400">机台健康指数</div>
                   <div className="text-sm font-bold text-red-600 dark:text-red-400 mt-0.5">
                     {formatFiniteNumber(data.health_index, 1)}
                   </div>
                 </div>
                 <div className="col-span-2 sm:col-span-1 p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400">跨服务延迟</div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400">跨服务延迟</div>
                   <div className="text-sm font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">
                     {data.latency_ms != null ? `${data.latency_ms} ms` : "--"}
                   </div>
@@ -328,12 +319,12 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
                         <div>
                           <span className="font-mono font-bold text-red-800 dark:text-red-300">{s.variable}</span>
                           {s.subsystem && (
-                            <span className="ml-2 text-slate-500 dark:text-slate-400">{SUBSYSTEM_ZH[s.subsystem] || s.subsystem}</span>
+                            <span className="ml-2 text-slate-600 dark:text-slate-300">{SUBSYSTEM_ZH[s.subsystem] || s.subsystem}</span>
                           )}
                         </div>
                         <div className="flex items-center gap-2 font-mono text-[11px]">
                           {(s.shape_label || s.shape) && (
-                            <span className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                            <span className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200">
                               {s.shape_label || SHAPE_ZH[s.shape] || s.shape}
                             </span>
                           )}
@@ -366,7 +357,7 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
         </div>
 
         <div className="px-4 sm:px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-50 dark:bg-slate-950">
-          <span className="text-[11px] text-slate-500 dark:text-slate-400">证据契约：FDC-01 · 按 Esc 关闭</span>
+          <span className="text-[11px] text-slate-600 dark:text-slate-400">证据契约：FDC-01 · 按 Esc 关闭</span>
           <button
             type="button"
             disabled={!canOpenWithWafer}

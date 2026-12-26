@@ -23,6 +23,7 @@ import {
   shouldConsumeFocusCaseTarget,
 } from "../utils/analysisLocate.js";
 import { readHttpError } from "../utils/httpError.js";
+import { shouldHandleChildEscape } from "../utils/focusTrap.js";
 
 const KB_QUICK_TAGS = ["Edge-Ring", "Scratch", "Center", "Donut", "聚焦环"];
 
@@ -64,6 +65,7 @@ export default function YmsCaseKnowledgeView({
   casesError = "",
   onRefreshCases,
   active = true,
+  modalBlocked = false,
   onOpenAnalysisInWorkbench,
   onAnalysisReviewed,
   externalReviewSync,
@@ -158,22 +160,37 @@ export default function YmsCaseKnowledgeView({
 
   useEffect(() => {
     if (!active || !revokeTarget) return undefined;
+    if (!shouldHandleChildEscape({ active, hasTarget: Boolean(revokeTarget), modalBlocked })) {
+      return undefined;
+    }
     const t = window.setTimeout(() => {
       revokeInputRef.current?.focus({ preventScroll: true });
     }, 0);
     return () => window.clearTimeout(t);
-  }, [active, revokeTarget]);
+  }, [active, revokeTarget, modalBlocked]);
 
   useEffect(() => {
     if (!active || !rejectTargetId) return undefined;
+    if (!shouldHandleChildEscape({ active, hasTarget: Boolean(rejectTargetId), modalBlocked })) {
+      return undefined;
+    }
     const t = window.setTimeout(() => {
       rejectSelectRef.current?.focus({ preventScroll: true });
     }, 0);
     return () => window.clearTimeout(t);
-  }, [active, rejectTargetId]);
+  }, [active, rejectTargetId, modalBlocked]);
 
   useEffect(() => {
     if (!active || (!revokeTarget && !rejectTargetId)) return undefined;
+    if (
+      !shouldHandleChildEscape({
+        active,
+        hasTarget: Boolean(revokeTarget || rejectTargetId),
+        modalBlocked,
+      })
+    ) {
+      return undefined;
+    }
     const onKeyDown = (e) => {
       if (e.key !== "Escape" || e.isComposing) return;
       e.preventDefault();
@@ -182,7 +199,7 @@ export default function YmsCaseKnowledgeView({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [active, revokeTarget, rejectTargetId]);
+  }, [active, revokeTarget, rejectTargetId, modalBlocked]);
 
   const loadKb = async (q = "") => {
     if (kbAbortRef.current) {
@@ -697,7 +714,7 @@ export default function YmsCaseKnowledgeView({
                 }
               }}
               placeholder="输入缺陷模式或工艺关键词（如 Edge-Ring 聚焦环 Scratch）"
-              className="flex-1 min-w-0 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500"
+              className="flex-1 min-w-0 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400"
             />
             <button
               type="button"
@@ -718,7 +735,7 @@ export default function YmsCaseKnowledgeView({
             </div>
           )}
           {kbSearched && !kbLoading && !kbError && kbHits.length === 0 && (
-            <div className="p-3 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 text-xs text-slate-500 text-center">
+            <div className="p-3 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-400 text-center">
               未检索到与「{kbQuery.trim() || "当前条件"}」相关的工艺机理手册或生效案例。
             </div>
           )}
@@ -827,7 +844,7 @@ export default function YmsCaseKnowledgeView({
               setCaseFilter(e.target.value);
             }}
             placeholder="按案例号 / 缺陷模式 / 机台筛选..."
-            className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500"
+            className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400"
           />
 
           {casesError && (
@@ -862,7 +879,7 @@ export default function YmsCaseKnowledgeView({
           )}
 
           {visibleCases.length === 0 ? (
-            <div className="p-6 text-center text-xs text-slate-500 border border-dashed border-slate-300 dark:border-slate-700 rounded-lg">
+            <div className="p-6 text-center text-xs text-slate-600 dark:text-slate-400 border border-dashed border-slate-300 dark:border-slate-700 rounded-lg">
               {caseFilter.trim()
                 ? `没有匹配「${caseFilter.trim()}」的案例，请清空筛选词查看全部。`
                 : caseTab === "active"
@@ -971,7 +988,7 @@ export default function YmsCaseKnowledgeView({
                           <span className="font-semibold text-slate-700 dark:text-slate-200">D5 纠正措施：</span>
                           {c.corrective_action}
                         </div>
-                        <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-slate-400">
+                        <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-slate-600 dark:text-slate-400">
                           <span>
                             来源分析 ID: {c.analysis_id} · 沉淀时间: {formatLocalTime(c.created_at)}
                           </span>
@@ -1017,7 +1034,7 @@ export default function YmsCaseKnowledgeView({
                             }
                           }}
                           placeholder="输入作废原因（保留审计留痕 · Esc 取消）"
-                          className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[200px] bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 rounded px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500"
+                          className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[200px] bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 rounded px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400"
                         />
                         <button
                           type="button"
@@ -1057,7 +1074,7 @@ export default function YmsCaseKnowledgeView({
                 className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
                   ymsSettings
                     ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300"
-                    : "bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
+                    : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
                 }`}
               >
                 {settingsLoading ? "同步中..." : ymsSettings ? "后端实时配置" : "未加载"}
@@ -1067,7 +1084,7 @@ export default function YmsCaseKnowledgeView({
                 onClick={loadYmsSettings}
                 disabled={settingsLoading}
                 aria-label="刷新 YMS 实时参数"
-                className="p-1 rounded border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed"
+                className="p-1 rounded border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <RefreshCw className={`w-3 h-3 ${settingsLoading ? "animate-spin" : ""}`} />
               </button>
@@ -1082,7 +1099,7 @@ export default function YmsCaseKnowledgeView({
               {settingsError}
             </div>
           )}
-          <div className="grid grid-cols-2 gap-2 text-xs font-mono">
+          <div className="grid grid-cols-2 gap-2 text-xs font-mono text-slate-700 dark:text-slate-200">
             <div className="p-2 rounded bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
               ONNX 置信度线:{" "}
               <span className="font-bold">
@@ -1118,12 +1135,12 @@ export default function YmsCaseKnowledgeView({
               </span>
             </div>
           </div>
-          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+          <p className="text-[11px] text-slate-600 dark:text-slate-400">
             低于置信度阈值或复合缺陷时自动升级调用{" "}
             <span className="font-mono">{ymsSettings?.vlm_model || "VLM"}</span>{" "}
             复核（{ymsSettings ? (ymsSettings.vlm_configured ? "已启用" : "离线降级") : "待同步"}）；正常高良率片走 0-Token 本地快路径。
             {ymsSettings && (
-              <span className="block mt-1 font-mono text-[10px] text-slate-400 dark:text-slate-500">
+              <span className="block mt-1 font-mono text-[10px] text-slate-600 dark:text-slate-400">
                 日限额：LLM {ymsSettings.max_daily_llm_calls} / VLM {ymsSettings.max_daily_vlm_calls} · 推理上限 {ymsSettings.max_agent_steps} 步
               </span>
             )}
@@ -1165,7 +1182,7 @@ export default function YmsCaseKnowledgeView({
                 </a>
               ) : (
                 <span
-                  className="px-2 py-0.5 rounded-lg border border-slate-200 dark:border-slate-800 text-[11px] text-slate-400 flex items-center gap-1"
+                  className="px-2 py-0.5 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-400 flex items-center gap-1"
                   title="驳回误判样本后可在此一键导出 JSONL 标注集"
                 >
                   <Download className="w-3 h-3" />
@@ -1179,7 +1196,7 @@ export default function YmsCaseKnowledgeView({
             <div className="space-y-2">
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-center">
                 <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                  <div className="text-[10px] text-slate-500 dark:text-slate-400">累计归因</div>
+                  <div className="text-[10px] text-slate-600 dark:text-slate-400">累计归因</div>
                   <div className="text-sm font-bold text-slate-800 dark:text-slate-100 font-mono">
                     {auditSummary.total_analyses}
                   </div>
@@ -1241,7 +1258,7 @@ export default function YmsCaseKnowledgeView({
                     type="button"
                     onClick={() => setReplayOpen(false)}
                     aria-label="关闭回放面板"
-                    className="p-0.5 rounded text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800"
+                    className="p-0.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
@@ -1265,7 +1282,7 @@ export default function YmsCaseKnowledgeView({
               )}
 
               {replayData && replayData.total_bad_cases === 0 && (
-                <div className="p-3 rounded-lg border border-dashed border-indigo-300 dark:border-indigo-700 text-center text-[11px] text-slate-500 dark:text-slate-400">
+                <div className="p-3 rounded-lg border border-dashed border-indigo-300 dark:border-indigo-700 text-center text-[11px] text-slate-600 dark:text-slate-400">
                   当前暂无已驳回的 Bad Case，驳回误判记录后即可在此预览 ONNX 真值复测匹配率与 PITFALL 避坑注入效果。
                 </div>
               )}
@@ -1274,11 +1291,11 @@ export default function YmsCaseKnowledgeView({
                 <div className="space-y-2.5">
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 text-center">
                     <div className="p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                      <div className="text-[10px] text-slate-500">回放样本</div>
+                      <div className="text-[10px] text-slate-600 dark:text-slate-400">回放样本</div>
                       <div className="text-sm font-bold font-mono text-slate-800 dark:text-slate-100">
                         {replayData.total_bad_cases}
                       </div>
-                      <div className="text-[9px] text-slate-400">
+                      <div className="text-[10px] text-slate-600 dark:text-slate-400">
                         DuckDB {replayData.replayed_with_duckdb} · 跳过 {replayData.skipped_missing_wafer}
                       </div>
                     </div>
@@ -1289,7 +1306,7 @@ export default function YmsCaseKnowledgeView({
                           ? `${(replayData.onnx_truth_match_rate * 100).toFixed(1)}%`
                           : "--"}
                       </div>
-                      <div className="text-[9px] text-slate-400">
+                      <div className="text-[10px] text-slate-600 dark:text-slate-400">
                         命中 {replayData.onnx_truth_match_count}/{replayData.truth_evaluated_count} · 纠偏 {replayData.pattern_changed_count}
                       </div>
                     </div>
@@ -1300,7 +1317,7 @@ export default function YmsCaseKnowledgeView({
                           ? `${(replayData.pitfall_injection_rate * 100).toFixed(1)}%`
                           : "--"}
                       </div>
-                      <div className="text-[9px] text-slate-400">
+                      <div className="text-[10px] text-slate-600 dark:text-slate-400">
                         生效 {replayData.pitfall_injected_count}/{replayData.total_bad_cases}
                       </div>
                     </div>
@@ -1395,7 +1412,7 @@ export default function YmsCaseKnowledgeView({
                               </span>
                             ))}
                             {!item.pitfall_injected && (
-                              <span className="text-slate-400">未命中 PITFALL 避坑</span>
+                              <span className="text-slate-600 dark:text-slate-400">未命中 PITFALL 避坑</span>
                             )}
                           </div>
                           {onOpenAnalysisInWorkbench && (
@@ -1455,7 +1472,7 @@ export default function YmsCaseKnowledgeView({
           )}
 
           {displayedAnalyses.length === 0 ? (
-            <p className="text-xs text-slate-500 text-center py-4 border border-dashed border-slate-200 dark:border-slate-800 rounded-lg">
+            <p className="text-xs text-slate-600 dark:text-slate-400 text-center py-4 border border-dashed border-slate-200 dark:border-slate-800 rounded-lg">
               {auditLoading ? "加载中..." : "当前筛选条件下暂无归因审计记录。"}
             </p>
           ) : (
@@ -1487,14 +1504,14 @@ export default function YmsCaseKnowledgeView({
                     >
                       <div className="min-w-0 flex items-center gap-1.5">
                         {isExpanded ? (
-                          <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          <ChevronDown className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
                         ) : (
-                          <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          <ChevronRight className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
                         )}
                         <div className="truncate">
                           <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">{a.wafer_id}</span>
-                          <span className="ml-1.5 text-slate-500 dark:text-slate-400">{a.final_pattern}</span>
-                          <span className="ml-2 font-mono text-[10px] text-slate-400 dark:text-slate-500">
+                          <span className="ml-1.5 text-slate-600 dark:text-slate-400">{a.final_pattern}</span>
+                          <span className="ml-2 font-mono text-[10px] text-slate-600 dark:text-slate-400">
                             {formatLocalTime(a.created_at)}
                           </span>
                         </div>
@@ -1561,7 +1578,7 @@ export default function YmsCaseKnowledgeView({
 
                         {a.linked_case_id && (
                           <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-slate-500">已沉淀案例：</span>
+                            <span className="text-slate-600 dark:text-slate-400">已沉淀案例：</span>
                             <button
                               type="button"
                               onClick={() => locateCase(a.linked_case_id)}

@@ -31,6 +31,7 @@ import { sanitizeWaveformPoints } from "../utils/waveformSanitize.js";
 import { readSseStream } from "../utils/sse.js";
 import { buildLocalFdcCsvPreview } from "../utils/fdcCsvPreview.js";
 import { resolveNextTabIndex } from "../utils/tablistNav.js";
+import { shouldHandleChildEscape } from "../utils/focusTrap.js";
 import {
   createEmptyFdcErrors,
   setScopedFdcError,
@@ -158,7 +159,13 @@ function WaveformCard({ name, points, isDark, highlight }) {
   );
 }
 
-export default function FdcWorkbenchView({ isDark, active, targetWaferId, targetJumpSeq = 0 }) {
+export default function FdcWorkbenchView({
+  isDark,
+  active,
+  modalBlocked = false,
+  targetWaferId,
+  targetJumpSeq = 0,
+}) {
   const [subTab, setSubTab] = useState("diagnose");
   const [initialized, setInitialized] = useState(false);
   const [alarms, setAlarms] = useState([]);
@@ -281,17 +288,24 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
   };
 
   const fdcRevokeVisible = Boolean(active && subTab === "kb_settings" && fdcRevokeTarget);
+  const fdcRevokeInteractive = shouldHandleChildEscape({
+    active: fdcRevokeVisible,
+    hasTarget: Boolean(fdcRevokeTarget),
+    modalBlocked,
+  });
 
   useEffect(() => {
     if (!fdcRevokeVisible) return undefined;
+    if (!fdcRevokeInteractive) return undefined;
     const t = window.setTimeout(() => {
       fdcRevokeInputRef.current?.focus({ preventScroll: true });
     }, 0);
     return () => window.clearTimeout(t);
-  }, [fdcRevokeVisible, fdcRevokeTarget]);
+  }, [fdcRevokeVisible, fdcRevokeInteractive, fdcRevokeTarget]);
 
   useEffect(() => {
     if (!fdcRevokeVisible) return undefined;
+    if (!fdcRevokeInteractive) return undefined;
     const onKeyDown = (e) => {
       if (e.key !== "Escape" || e.isComposing) return;
       e.preventDefault();
@@ -299,7 +313,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [fdcRevokeVisible, fdcRevokeTarget]);
+  }, [fdcRevokeVisible, fdcRevokeInteractive, fdcRevokeTarget]);
 
   const loadAlarms = () => {
     if (alarmsAbortRef.current) {
@@ -1166,13 +1180,17 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
         )}
       </div>
 
-      {subTab === "kb_settings" && (
-        <div
-          id="fdc-panel-kb-settings"
-          role="tabpanel"
-          aria-labelledby="fdc-tab-kb-settings"
-          className="p-3 sm:p-5 max-w-[1500px] w-full mx-auto grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5"
-        >
+      <div
+        id="fdc-panel-kb-settings"
+        role="tabpanel"
+        aria-labelledby="fdc-tab-kb-settings"
+        hidden={subTab !== "kb_settings"}
+        className={
+          subTab === "kb_settings"
+            ? "p-3 sm:p-5 max-w-[1500px] w-full mx-auto grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5"
+            : "hidden"
+        }
+      >
           {kbSettingsError && (
             <div
               role="alert"
@@ -1625,16 +1643,15 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
               </div>
             )}
           </section>
-        </div>
-      )}
+      </div>
 
-      {subTab === "diagnose" && (
-        <div
-          id="fdc-panel-diagnose"
-          role="tabpanel"
-          aria-labelledby="fdc-tab-diagnose"
-          className="flex-1 flex flex-col"
-        >
+      <div
+        id="fdc-panel-diagnose"
+        role="tabpanel"
+        aria-labelledby="fdc-tab-diagnose"
+        hidden={subTab !== "diagnose"}
+        className={subTab === "diagnose" ? "flex-1 flex flex-col" : "hidden"}
+      >
           <div className="border-b border-slate-200 dark:border-slate-800/80 bg-slate-100/70 dark:bg-slate-900/40 px-3 sm:px-5 py-2 flex flex-wrap items-center gap-2.5 sm:gap-3">
             <div className="flex items-center gap-2 min-w-0 max-w-full">
               <label htmlFor="fdc-wafer-select" className="text-xs font-medium text-slate-600 dark:text-slate-400 shrink-0">
@@ -1757,7 +1774,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
             </div>
           )}
 
-          <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5 p-3 sm:p-5 max-w-[1600px] w-full mx-auto">
+          <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5 p-3 sm:p-5 max-w-[1600px] w-full mx-auto">
             <section className="lg:col-span-6 flex flex-col gap-4">
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 shadow-sm">
@@ -2385,9 +2402,8 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
                 </div>
               )}
             </section>
-          </main>
-        </div>
-      )}
+          </div>
+      </div>
     </div>
   );
 }

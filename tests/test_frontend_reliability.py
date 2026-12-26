@@ -3485,6 +3485,215 @@ def test_round73_p1_29_stale_focus_case_fdc_scoped_errors_and_revoke_await_lock(
     assert all(c["chunk_id"] != "case-r73-001" for c in after_restore["revoked"])
 
 
+def _run_focus_trap_helper(fn_name: str, args: list) -> object:
+    node = _find_node()
+    if not node:
+        pytest.skip("Node.js runtime not found")
+    util_url = (FRONTEND_SRC / "utils" / "focusTrap.js").resolve().as_uri()
+    script = (
+        f"import * as mod from '{util_url}';"
+        "const fnName = process.argv[1];"
+        "const args = JSON.parse(process.argv[2]);"
+        "console.log(JSON.stringify(mod[fnName](...args)));"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script, fn_name, json.dumps(args)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def test_round76_p2_18_fdc_dual_tabpanel_unique_main_mobile_focus_trap_and_contrast(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import re
+
+    # 1. Happy path + boundary + negative: focusTrap.js in Node
+    assert _run_focus_trap_helper("getNextFocusTrapIndex", [4, 3, False]) == {
+        "action": "focus_index",
+        "index": 0,
+    }
+    assert _run_focus_trap_helper("getNextFocusTrapIndex", [4, 0, True]) == {
+        "action": "focus_index",
+        "index": 3,
+    }
+    assert _run_focus_trap_helper("getNextFocusTrapIndex", [4, 1, False]) == {
+        "action": "allow_default",
+    }
+    assert _run_focus_trap_helper("getNextFocusTrapIndex", [4, 2, True]) == {
+        "action": "allow_default",
+    }
+    # Focus outside container pulls back to first (Tab) or last (Shift+Tab)
+    assert _run_focus_trap_helper("getNextFocusTrapIndex", [3, -1, False]) == {
+        "action": "focus_index",
+        "index": 0,
+    }
+    assert _run_focus_trap_helper("getNextFocusTrapIndex", [3, -1, True]) == {
+        "action": "focus_index",
+        "index": 2,
+    }
+    # Single focusable wraps cleanly; zero/malformed count falls back to container focus
+    assert _run_focus_trap_helper("getNextFocusTrapIndex", [1, 0, False]) == {
+        "action": "focus_index",
+        "index": 0,
+    }
+    assert _run_focus_trap_helper("getNextFocusTrapIndex", [1, 0, True]) == {
+        "action": "focus_index",
+        "index": 0,
+    }
+    for bad_count in (0, -2, None, "3", 1.5):
+        assert _run_focus_trap_helper("getNextFocusTrapIndex", [bad_count, 0, False]) == {
+            "action": "focus_container",
+        }
+    # Out-of-bounds activeIndex treated as outside container
+    assert _run_focus_trap_helper("getNextFocusTrapIndex", [3, 99, False]) == {
+        "action": "focus_index",
+        "index": 0,
+    }
+
+    # Child Esc isolation helper: only true when active && hasTarget && !modalBlocked
+    assert (
+        _run_focus_trap_helper(
+            "shouldHandleChildEscape",
+            [{"active": True, "hasTarget": True, "modalBlocked": False}],
+        )
+        is True
+    )
+    for blocked_case in (
+        {"active": True, "hasTarget": True, "modalBlocked": True},
+        {"active": False, "hasTarget": True, "modalBlocked": False},
+        {"active": True, "hasTarget": False, "modalBlocked": False},
+        {},
+    ):
+        assert _run_focus_trap_helper("shouldHandleChildEscape", [blocked_case]) is False
+
+    # 2. Frontend contracts: dual mounted FDC tabpanels, unique <main> landmark across all 5 views,
+    #    mobile nav drawer Tab trap & child Esc isolation
+    app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
+    fdc_view = (FRONTEND_SRC / "components" / "FdcWorkbenchView.jsx").read_text(encoding="utf-8")
+    kb_view = (FRONTEND_SRC / "components" / "YmsCaseKnowledgeView.jsx").read_text(encoding="utf-8")
+    fdc_drawer = (FRONTEND_SRC / "components" / "FdcDrawer.jsx").read_text(encoding="utf-8")
+
+    # FDC dual tabpanel DOM mounting eliminates dangling aria-controls
+    assert not re.search(
+        r'subTab\s*===\s*"(?:kb_settings|diagnose)"\s*&&\s*\(\s*<div[^>]*id="fdc-panel-',
+        fdc_view,
+    )
+    assert '{subTab === "kb_settings" && (' not in fdc_view
+    for token in (
+        'id="fdc-panel-kb-settings"',
+        'hidden={subTab !== "kb_settings"}',
+        'id="fdc-panel-diagnose"',
+        'hidden={subTab !== "diagnose"}',
+        'className={subTab === "diagnose" ? "flex-1 flex flex-col" : "hidden"}',
+    ):
+        assert token in fdc_view
+
+    # Strictly ONE <main> landmark across the entire app, wrapping all 5 views (registry, fdc x2, yms x2)
+    jsx_files = [FRONTEND_SRC / "App.jsx", *(FRONTEND_SRC / "components").glob("*.jsx")]
+    main_tag_counts = {p.name: len(re.findall(r"<main\b", p.read_text(encoding="utf-8"))) for p in jsx_files}
+    assert sum(main_tag_counts.values()) == 1, f"Expected exactly 1 <main> across all views, got {main_tag_counts}"
+    assert main_tag_counts["App.jsx"] == 1
+    assert '<main id="fab-main-content" className="flex-1 flex flex-col min-w-0">' in app_jsx
+    main_start = app_jsx.index('<main id="fab-main-content"')
+    main_end = app_jsx.index("</main>", main_start)
+    main_body = app_jsx[main_start:main_end]
+    for view_component in ("<AgentRegistryView", "<FdcWorkbenchView", "<YmsCaseKnowledgeView", "yms-panel-diagnose"):
+        assert view_component in main_body
+
+    # Mobile navigation drawer Tab focus trap + modalBlocked propagation + child Esc isolation
+    for token in (
+        'from "./utils/focusTrap.js"',
+        "asideDrawerRef",
+        "const modalOverlayOpen = Boolean(fdcDrawerTarget || mobileDrawerOpen);",
+        "tabIndex={mobileDrawerOpen ? -1 : undefined}",
+        'if (e.key === "Tab" && container)',
+        "getNextFocusTrapIndex(focusables.length, activeIdx, e.shiftKey)",
+        "if (mobileDrawerOpen) return undefined;",
+        "modalBlocked={modalOverlayOpen}",
+    ):
+        assert token in app_jsx
+    assert app_jsx.count("modalBlocked={modalOverlayOpen}") >= 2
+
+    for token in (
+        'from "../utils/focusTrap.js"',
+        "modalBlocked = false",
+        "shouldHandleChildEscape(",
+    ):
+        assert token in kb_view
+        assert token in fdc_view
+
+    for token in (
+        'from "../utils/focusTrap.js"',
+        "FOCUSABLE_SELECTOR",
+        "getNextFocusTrapIndex(focusables.length, activeIdx, e.shiftKey)",
+    ):
+        assert token in fdc_drawer
+
+    # 3. Contrast guard: zero residual low-contrast grays in YmsCaseKnowledgeView & FdcDrawer
+    light_slate400_re = re.compile(r"(?<![a-z]:)text-slate-400\b")
+    light_placeholder400_re = re.compile(r"(?<!dark:)placeholder:text-slate-400\b")
+    bare_slate500_re = re.compile(r"(?<![a-z]:)text-slate-500\b")
+    for name, src in (("YmsCaseKnowledgeView.jsx", kb_view), ("FdcDrawer.jsx", fdc_drawer)):
+        assert not light_slate400_re.search(src), f"Residual light-mode text-slate-400 in {name}"
+        assert "dark:text-slate-500" not in src, f"Residual dark:text-slate-500 in {name}"
+        assert not light_placeholder400_re.search(src), f"Residual light placeholder:text-slate-400 in {name}"
+        assert "dark:placeholder:text-slate-500" not in src, f"Residual dark:placeholder:text-slate-500 in {name}"
+        for lineno, line in enumerate(src.splitlines(), start=1):
+            if bare_slate500_re.search(line):
+                assert "dark:text-slate-" in line, (
+                    f"Bare text-slate-500 without dark:text-slate-* override at {name}:{lineno}: {line.strip()}"
+                )
+
+    # 4. Write -> Read-Back closed loop: confirm -> read cases/settings -> revoke -> read revoked bucket
+    db_path = tmp_path / "round76_p2_18.db"
+    sdb = YmsSqliteStore(db_path)
+    sdb.save_analysis(
+        analysis_id="YMS-R76-001",
+        wafer_id="LOT-202612-01-W02",
+        lot_id="LOT-202612-01",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=78.1,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "Round 76 无障碍与对比度升级写后读回归验证",
+            "root_cause_hypotheses": [
+                {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}
+            ],
+            "eight_d_draft": {"d5_corrective_actions": ["核查聚焦环磨损状态"]},
+            "cited_evidence_ids": ["ONNX-01", "STAT-01"],
+        },
+        trace=[],
+        usage={"llm_calls": 1, "vlm_calls": 0, "total_tokens": 110, "total_latency_ms": 95},
+    )
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    client = TestClient(app)
+
+    settings_resp = client.get("/api/yms/settings")
+    assert settings_resp.status_code == 200
+    assert "bh_fdr_alpha" in settings_resp.json()
+
+    conf_resp = client.post("/api/yms/analyses/YMS-R76-001/review", json={"decision": "confirmed"})
+    assert conf_resp.status_code == 200
+    cid = conf_resp.json()["case_id"]
+    assert cid
+
+    cases_active = client.get("/api/yms/cases?status=all").json()
+    assert any(c["case_id"] == cid and (c.get("status") or "active") == "active" for c in cases_active["cases"])
+
+    rev_resp = client.post(f"/api/yms/cases/{cid}/revoke", json={"reason": "Round 76 回归测试清理"})
+    assert rev_resp.status_code == 200
+    cases_revoked = client.get("/api/yms/cases?status=all").json()
+    assert any(c["case_id"] == cid and c.get("status") == "revoked" for c in cases_revoked["cases"])
+
+
+
 
 
 
