@@ -166,6 +166,10 @@ class YmsSqliteStore:
                     ON analyses(status, updated_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_analyses_created
                     ON analyses(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_analyses_created_asc
+                    ON analyses(created_at ASC);
+                CREATE INDEX IF NOT EXISTS idx_analyses_vision_route
+                    ON analyses(vision_route);
                 CREATE INDEX IF NOT EXISTS idx_verified_cases_analysis_status
                     ON verified_cases(analysis_id, status, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_verified_cases_status_hits
@@ -1476,14 +1480,20 @@ class YmsSqliteStore:
             today_tokens = int(today_row["total_tokens"]) if today_row else 0
 
             status_rows = conn.execute(
-                "SELECT COALESCE(NULLIF(TRIM(status), ''), 'unknown') AS status, COUNT(*) AS cnt FROM analyses GROUP BY status"
+                "SELECT status, COUNT(*) AS cnt FROM analyses GROUP BY status"
             ).fetchall()
-            status_counts = {str(r["status"]): int(r["cnt"]) for r in status_rows}
+            status_counts: dict[str, int] = {}
+            for r in status_rows:
+                key = str(r["status"] or "").strip() or "unknown"
+                status_counts[key] = status_counts.get(key, 0) + int(r["cnt"])
 
             route_rows = conn.execute(
-                "SELECT COALESCE(NULLIF(TRIM(vision_route), ''), 'unknown') AS route, COUNT(*) AS cnt FROM analyses GROUP BY route"
+                "SELECT vision_route, COUNT(*) AS cnt FROM analyses GROUP BY vision_route"
             ).fetchall()
-            route_counts = {str(r["route"]): int(r["cnt"]) for r in route_rows}
+            route_counts: dict[str, int] = {}
+            for r in route_rows:
+                key = str(r["vision_route"] or "").strip() or "unknown"
+                route_counts[key] = route_counts.get(key, 0) + int(r["cnt"])
 
             recent_rows = conn.execute(
                 """

@@ -1230,3 +1230,295 @@ def test_round65_p2_16_duckdb_wafer_commonality_caches_and_concurrency(
     assert cid
     readback = client.get("/api/yms/cases?status=all").json()
     assert any(c["case_id"] == cid for c in readback["cases"])
+
+
+def test_round77_duckdb_batch_tool_history_caches_sqlite_observability_indexes_and_rag_token_cache(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from app.agent import knowledge as kb_mod
+
+    # 1. DuckDB get_wafer_records_batch cache reuse, mutation isolation, invalidation & get_tool_history cache
+    YmsDuckDBStore.clear_caches()
+    db_path = tmp_path / "r77_batch_tool_hist.duckdb"
+    _create_wafers_and_routing_duckdb(
+        db_path,
+        wafers=[
+            ("LOT-R77-W01", "LOT-R77", 1, 79.5, True, "Edge-Ring"),
+            ("LOT-R77-W02", "LOT-R77", 2, 98.1, False, "none"),
+        ],
+        routing=[
+            ("LOT-R77", "LOT-R77-W01", 20, "ETCH_MAIN", "ETCH-03", "CH-B"),
+            ("LOT-R77", "LOT-R77-W02", 20, "ETCH_MAIN", "ETCH-03", "CH-A"),
+        ],
+    )
+    conn = duckdb.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE tool_history (
+            stat_date VARCHAR,
+            step_id VARCHAR,
+            tool_id VARCHAR,
+            chamber_id VARCHAR,
+            processed_wafers INTEGER,
+            avg_yield_pct DOUBLE,
+            rf_hours_since_pm DOUBLE,
+            pm_event VARCHAR
+        );
+        CREATE VIEW v_tool_history AS SELECT * FROM tool_history;
+        INSERT INTO tool_history VALUES
+            ('2026-12-26', 'ETCH_MAIN', 'ETCH-03', 'CH-B', 120, 81.2, 388.5, 'NONE'),
+            ('2026-12-26', 'ETCH_MAIN', 'ETCH-03', 'CH-A', 125, 97.6, 110.0, 'PM_DONE');
+        """
+    )
+    conn.close()
+
+    store = YmsDuckDBStore(db_path)
+    orig_connect = store._connect
+    connect_calls = 0
+
+    def _counting_connect():
+        nonlocal connect_calls
+        connect_calls += 1
+        return orig_connect()
+
+    monkeypatch.setattr(store, "_connect", _counting_connect)
+
+    # Cold batch populates _WAFER_RECORD_CACHE -> warm batch & single lookups need 0 DuckDB connects
+    batch_1 = store.get_wafer_records_batch(["LOT-R77-W01", "LOT-R77-W02", "LOT-R77-W01"])
+    assert connect_calls == 1
+    assert set(batch_1.keys()) == {"LOT-R77-W01", "LOT-R77-W02"}
+
+    batch_1["LOT-R77-W01"]["wafer_map"][0][0] = 99
+    batch_2 = store.get_wafer_records_batch(["LOT-R77-W01", "LOT-R77-W02"])
+    rec_1 = store.get_wafer_record("LOT-R77-W01")
+    assert connect_calls == 1
+    assert batch_2["LOT-R77-W01"]["wafer_map"][0][0] == 1
+    assert rec_1 is not None and rec_1["wafer_map"][0][0] == 1
+
+    # Unknown wafer ID never pollutes cache; empty list makes 0 connects
+    rec_keys_before = set(YmsDuckDBStore._WAFER_RECORD_CACHE.keys())
+    assert store.get_wafer_records_batch([]) == {}
+    assert connect_calls == 1
+    assert store.get_wafer_records_batch(["NO-SUCH-WAFER"]) == {}
+    assert connect_calls == 2
+    assert set(YmsDuckDBStore._WAFER_RECORD_CACHE.keys()) == rec_keys_before
+
+    # Tool history: cold 1 connect -> warm 0 connects + mutation isolation + empty/invalid no pollution
+    hist_1 = store.get_tool_history("ETCH_MAIN", "ETCH-03")
+    assert connect_calls == 3 and len(hist_1) == 2
+    hist_1[0]["tool_id"] = "MUTATED"
+    hist_2 = store.get_tool_history("ETCH_MAIN", "ETCH-03")
+    assert connect_calls == 3 and hist_2[0]["tool_id"] == "ETCH-03"
+
+    hist_keys_before = set(YmsDuckDBStore._TOOL_HISTORY_CACHE.keys())
+    assert store.get_tool_history("", "ETCH-03") == []
+    assert store.get_tool_history(None, 123) == []  # type: ignore[arg-type]
+    assert connect_calls == 3
+    assert store.get_tool_history("NO_STEP", "NO_TOOL") == []
+    assert connect_calls == 4
+    assert set(YmsDuckDBStore._TOOL_HISTORY_CACHE.keys()) == hist_keys_before
+
+    # Disk update invalidates both wafer batch & tool history caches automatically
+    conn = duckdb.connect(str(db_path))
+    conn.execute("UPDATE wafers SET yield_pct = 74.0 WHERE wafer_id = 'LOT-R77-W01'")
+    conn.execute(
+        "INSERT INTO tool_history VALUES ('2026-12-27', 'ETCH_MAIN', 'ETCH-03', 'CH-B', 100, 79.0, 412.0, 'PM_REQ')"
+    )
+    conn.close()
+
+    refreshed_batch = store.get_wafer_records_batch(["LOT-R77-W01"])
+    assert refreshed_batch["LOT-R77-W01"]["yield_pct"] == 74.0
+    refreshed_hist = store.get_tool_history("ETCH_MAIN", "ETCH-03")
+    assert len(refreshed_hist) == 3
+
+    # Negative: missing DuckDB raises FileNotFoundError
+    missing_store = YmsDuckDBStore(tmp_path / "missing_r77.duckdb")
+    with pytest.raises(FileNotFoundError):
+        missing_store.get_wafer_records_batch(["LOT-R77-W01"])
+    with pytest.raises(FileNotFoundError):
+        missing_store.get_tool_history("ETCH_MAIN", "ETCH-03")
+
+    # Bounded LRU eviction for _TOOL_HISTORY_CACHE
+    YmsDuckDBStore.clear_caches()
+    conn = duckdb.connect(str(db_path))
+    conn.executemany(
+        "INSERT INTO tool_history VALUES ('2026-12-27', 'ETCH_MAIN', ?, 'CH-A', 50, 95.0, 100.0, 'NONE')",
+        [(f"ETCH-EVICT-{i:03d}",) for i in range(YmsDuckDBStore._MAX_METADATA_CACHE_ENTRIES + 6)],
+    )
+    conn.close()
+    for i in range(YmsDuckDBStore._MAX_METADATA_CACHE_ENTRIES + 6):
+        assert len(store.get_tool_history("ETCH_MAIN", f"ETCH-EVICT-{i:03d}")) == 1
+    assert len(YmsDuckDBStore._TOOL_HISTORY_CACHE) <= YmsDuckDBStore._MAX_METADATA_CACHE_ENTRIES
+
+    # 2. SQLite covering & reverse-order indexes eliminate TEMP B-TREE in get_observability_summary
+    sdb = YmsSqliteStore(tmp_path / "r77_obs_idx.db")
+    with sdb._session() as sconn:
+        idx_names = {
+            r["name"]
+            for r in sconn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        assert {"idx_analyses_created_asc", "idx_analyses_vision_route"} <= idx_names
+
+        trend_plan = " | ".join(
+            str(r["detail"])
+            for r in sconn.execute(
+                """
+                EXPLAIN QUERY PLAN
+                SELECT analysis_id, wafer_id, lot_id, vision_route, status, usage_json, created_at
+                FROM analyses
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 200
+                """
+            ).fetchall()
+        )
+        route_plan = " | ".join(
+            str(r["detail"])
+            for r in sconn.execute(
+                "EXPLAIN QUERY PLAN SELECT vision_route, COUNT(*) AS cnt FROM analyses GROUP BY vision_route"
+            ).fetchall()
+        )
+        status_plan = " | ".join(
+            str(r["detail"])
+            for r in sconn.execute(
+                "EXPLAIN QUERY PLAN SELECT status, COUNT(*) AS cnt FROM analyses GROUP BY status"
+            ).fetchall()
+        )
+    assert "TEMP B-TREE" not in trend_plan.upper()
+    assert "idx_analyses_created_asc" in trend_plan
+    assert "COVERING INDEX idx_analyses_vision_route" in route_plan and "TEMP B-TREE" not in route_plan.upper()
+    assert "COVERING INDEX idx_analyses_status_" in status_plan and "TEMP B-TREE" not in status_plan.upper()
+
+    # 3. Knowledge lexical tokenization & defect-parts bounded LRU cache + oversized bypass
+    kb_mod.clear_knowledge_caches()
+    t1 = kb_mod._tokenize("Edge-Ring ETCH-03 聚焦环磨损", drop_stopwords=True)
+    t2 = kb_mod._tokenize("Edge-Ring ETCH-03 聚焦环磨损", drop_stopwords=True)
+    assert t1 == t2 and isinstance(t1, frozenset)
+    tok_info_1 = kb_mod._tokenize_cached.cache_info()
+    assert tok_info_1.hits >= 1 and tok_info_1.misses >= 1
+
+    # Oversized text bypasses LRU cache without increasing currsize
+    size_before_big = kb_mod._tokenize_cached.cache_info().currsize
+    big_toks = kb_mod._tokenize("聚焦环磨损 " * 500, drop_stopwords=True)
+    assert "聚焦环" in big_toks
+    assert kb_mod._tokenize_cached.cache_info().currsize == size_before_big
+
+    p1 = kb_mod._parse_defect_parts("Edge-Ring+Scratch")
+    p2 = kb_mod._parse_defect_parts("Edge-Ring+Scratch")
+    assert p1 == p2 == frozenset({"edge-ring", "scratch"})
+    assert kb_mod._parse_defect_parts_cached.cache_info().hits >= 1
+    p_size_before = kb_mod._parse_defect_parts_cached.cache_info().currsize
+    big_parts = kb_mod._parse_defect_parts("Edge-Ring+" + ("x" * 300))
+    assert "edge-ring" in big_parts
+    assert kb_mod._parse_defect_parts_cached.cache_info().currsize == p_size_before
+
+    # 4. End-to-end API Write -> Read-Back closure (/api/hub/observability + warm /api/yms/analyses/bad-cases/replay)
+    # Seed 2 identical-timestamp rows (including whitespace vision_route & status folding) + 1 valid rejected bad case
+    with sdb._session() as sconn:
+        sconn.executemany(
+            """
+            INSERT INTO analyses (
+                analysis_id, wafer_id, lot_id, vision_route, final_pattern,
+                yield_pct, status, report_json, trace_json, usage_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    "YMS-R77-TIE-1",
+                    "LOT-202612-01-W01",
+                    "LOT-202612-01",
+                    "  ",
+                    "Edge-Ring",
+                    80.0,
+                    "pending_review",
+                    json.dumps(
+                        {
+                            "defect_pattern": "Edge-Ring",
+                            "executive_summary": "首条同秒记录",
+                            "root_cause_hypotheses": [
+                                {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}
+                            ],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    "[]",
+                    json.dumps({"total_latency_ms": 110.0, "total_tokens": 50}),
+                    "2026-12-27T03:00:00+00:00",
+                    "2026-12-27T03:00:00+00:00",
+                ),
+                (
+                    "YMS-R77-TIE-2",
+                    "LOT-202612-01-W02",
+                    "LOT-202612-01",
+                    "",
+                    "Scratch",
+                    82.0,
+                    "pending_review",
+                    json.dumps(
+                        {
+                            "defect_pattern": "Scratch",
+                            "executive_summary": "次条同秒记录",
+                            "root_cause_hypotheses": [
+                                {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}
+                            ],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    "[]",
+                    json.dumps({"total_latency_ms": 120.0, "total_tokens": 60}),
+                    "2026-12-27T03:00:00+00:00",
+                    "2026-12-27T03:00:00+00:00",
+                ),
+            ],
+        )
+
+    real_ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    YmsDuckDBStore.clear_caches()
+    real_orig_connect = real_ddb._connect
+    real_ddb_connects = 0
+
+    def _counting_real_connect():
+        nonlocal real_ddb_connects
+        real_ddb_connects += 1
+        return real_orig_connect()
+
+    monkeypatch.setattr(real_ddb, "_connect", _counting_real_connect)
+    cfg = replace(get_settings(), sqlite_path=sdb.db_path)
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _c=None: sdb)
+    monkeypatch.setattr(main_mod.YmsDuckDBStore, "from_settings", lambda _c=None: real_ddb)
+
+    client = TestClient(app)
+
+    # Reject both analyses via API, then verify observability read-back (unknown route folding + rowid DESC tie-break)
+    assert client.post(
+        "/api/yms/analyses/YMS-R77-TIE-1/review",
+        json={"decision": "rejected", "rejection_reason": "视觉误判"},
+    ).status_code == 200
+    assert client.post(
+        "/api/yms/analyses/YMS-R77-TIE-2/review",
+        json={"decision": "rejected", "rejection_reason": "共性归因偏差"},
+    ).status_code == 200
+
+    obs_resp = client.get("/api/hub/observability?trend_limit=10")
+    assert obs_resp.status_code == 200
+    obs = obs_resp.json()
+    assert obs["routing_and_hitl"]["total_analyses"] == 2
+    assert obs["routing_and_hitl"]["rejected_count"] == 2
+    assert obs["routing_and_hitl"]["vision_route_breakdown"].get("unknown") == 2
+    # recent_trend is chronological (oldest -> newest), so TIE-1 precedes TIE-2 on identical created_at
+    assert [t["analysis_id"] for t in obs["recent_trend"]] == ["YMS-R77-TIE-1", "YMS-R77-TIE-2"]
+
+    # Replay twice: cold pass uses 2 DuckDB connects (batch + lot commonality); warm second pass uses 0 DuckDB connects
+    kb_mod.clear_knowledge_caches()
+    r1 = client.get("/api/yms/analyses/bad-cases/replay?limit=20")
+    assert r1.status_code == 200
+    r1_body = r1.json()
+    assert r1_body["total_bad_cases"] == 2 and r1_body["replayed_with_duckdb"] == 2
+    assert real_ddb_connects == 2
+    hits_after_r1 = kb_mod._tokenize_cached.cache_info().hits
+
+    r2 = client.get("/api/yms/analyses/bad-cases/replay?limit=20")
+    assert r2.status_code == 200
+    assert r2.json() == r1_body
+    assert real_ddb_connects == 2  # zero extra DuckDB connections on warm replay
+    assert kb_mod._tokenize_cached.cache_info().hits > hits_after_r1

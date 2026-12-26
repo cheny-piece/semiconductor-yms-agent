@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import lru_cache
 import math
 import re
 from typing import Any
@@ -168,7 +169,11 @@ _TOOL_ID_RE = re.compile(r"^[a-z]+-\d+[a-z0-9]*$")
 _BARE_CHAMBER_RE = re.compile(r"^(?:ch|chamber|stage|platen)[-_]?[a-z0-9]+$")
 
 
-def _tokenize(text: str, *, drop_stopwords: bool = False) -> set[str]:
+_MAX_TOKENIZE_CACHE_TEXT_LEN = 2000
+_MAX_DEFECT_PARSE_CACHE_TEXT_LEN = 256
+
+
+def _tokenize_uncached(text: str, drop_stopwords: bool) -> frozenset[str]:
     low = text.lower()
     tokens: set[str] = set()
     for compound in re.findall(r"[a-z0-9_\-]+", low):
@@ -188,7 +193,20 @@ def _tokenize(text: str, *, drop_stopwords: bool = False) -> set[str]:
             g3 = seg[i : i + 3]
             if not (drop_stopwords and g3 in _ZH_STOPWORDS):
                 tokens.add(g3)
-    return tokens
+    return frozenset(tokens)
+
+
+@lru_cache(maxsize=512)
+def _tokenize_cached(text: str, drop_stopwords: bool) -> frozenset[str]:
+    return _tokenize_uncached(text, drop_stopwords)
+
+
+def _tokenize(text: str, *, drop_stopwords: bool = False) -> frozenset[str]:
+    if not text:
+        return frozenset()
+    if len(text) <= _MAX_TOKENIZE_CACHE_TEXT_LEN:
+        return _tokenize_cached(text, bool(drop_stopwords))
+    return _tokenize_uncached(text, bool(drop_stopwords))
 
 
 def _extract_query_terms(text: str) -> list[str]:
@@ -264,11 +282,7 @@ def _normalize_defect_part(part: str) -> str | None:
     return None
 
 
-def _parse_defect_parts(raw: str) -> set[str]:
-    """Parse canonical defect types from English variants, Chinese aliases, and composite labels."""
-    text = str(raw or "").strip().lower()
-    if not text:
-        return set()
+def _parse_defect_parts_uncached(text: str) -> frozenset[str]:
     parts: set[str] = set()
     for seg in re.split(r"[+/,;、&|]+", text):
         seg_clean = seg.strip()
@@ -288,7 +302,28 @@ def _parse_defect_parts(raw: str) -> set[str]:
                 matched_any = True
         if not matched_any:
             parts.add(seg_clean)
-    return parts
+    return frozenset(parts)
+
+
+@lru_cache(maxsize=256)
+def _parse_defect_parts_cached(text: str) -> frozenset[str]:
+    return _parse_defect_parts_uncached(text)
+
+
+def _parse_defect_parts(raw: str) -> frozenset[str]:
+    """Parse canonical defect types from English variants, Chinese aliases, and composite labels."""
+    text = str(raw or "").strip().lower()
+    if not text:
+        return frozenset()
+    if len(text) <= _MAX_DEFECT_PARSE_CACHE_TEXT_LEN:
+        return _parse_defect_parts_cached(text)
+    return _parse_defect_parts_uncached(text)
+
+
+def clear_knowledge_caches() -> None:
+    """Clear bounded in-process lexical tokenization and defect-part caches."""
+    _tokenize_cached.cache_clear()
+    _parse_defect_parts_cached.cache_clear()
 
 
 def _build_canonical_defect_patterns() -> tuple[tuple[str, re.Pattern[str]], ...]:
@@ -379,18 +414,19 @@ def _infer_defect_parts_from_query(query: str) -> tuple[set[str], list[str]]:
     return matched, matched_phrases
 
 
-def _resolve_defect_filter(query: str, defect_type: str) -> tuple[set[str], list[str], set[str]]:
+def _resolve_defect_filter(query: str, defect_type: str) -> tuple[frozenset[str], list[str], frozenset[str]]:
     """Compute effective exact defect parts and query-only terms/tokens stripped of defect sub-tokens."""
     defect_parts = _parse_defect_parts(defect_type)
     inferred_phrases: list[str] = []
     if not defect_parts:
-        defect_parts, inferred_phrases = _infer_defect_parts_from_query(query)
+        inferred_set, inferred_phrases = _infer_defect_parts_from_query(query)
+        defect_parts = frozenset(inferred_set)
     defect_source_parts = sorted(defect_parts)
     if defect_type.strip() and defect_parts:
         defect_source_parts.append(defect_type.strip().lower())
     defect_source_parts.extend(inferred_phrases)
     defect_source = " ".join(defect_source_parts)
-    defect_tokens = _tokenize(defect_source, drop_stopwords=True) if defect_source else set()
+    defect_tokens = _tokenize(defect_source, drop_stopwords=True) if defect_source else frozenset()
     defect_terms = (set(_extract_query_terms(defect_source)) | defect_tokens) if defect_source else set()
     query_only_terms = [t for t in _extract_query_terms(query) if t not in defect_terms]
     query_only_tokens = (_tokenize(query, drop_stopwords=True) or _tokenize(query, drop_stopwords=False)) - defect_tokens
@@ -399,7 +435,7 @@ def _resolve_defect_filter(query: str, defect_type: str) -> tuple[set[str], list
 
 def _filter_mismatch_query_signals(
     query_only_terms: list[str],
-    query_only_tokens: set[str],
+    query_only_tokens: set[str] | frozenset[str],
     case_tool: str,
 ) -> tuple[list[str], set[str]]:
     """Prevent cross-tool/cross-chamber false positives on defect_mismatch cases.
@@ -442,8 +478,8 @@ def _filter_mismatch_query_signals(
     return filtered_terms, filtered_tokens
 
 
-def _build_kb_index() -> tuple[dict[str, set[str]], dict[str, str], dict[str, float]]:
-    doc_tokens: dict[str, set[str]] = {}
+def _build_kb_index() -> tuple[dict[str, frozenset[str]], dict[str, str], dict[str, float]]:
+    doc_tokens: dict[str, frozenset[str]] = {}
     doc_corpora: dict[str, str] = {}
     df: dict[str, int] = {}
     for doc in YMS_KNOWLEDGE_DOCS:
@@ -463,7 +499,7 @@ def _build_kb_index() -> tuple[dict[str, set[str]], dict[str, str], dict[str, fl
 _KB_DOC_TOKENS, _KB_DOC_CORPORA, _KB_TOKEN_IDF = _build_kb_index()
 
 
-def _weighted_overlap(q_tokens: set[str], d_tokens: set[str]) -> float:
+def _weighted_overlap(q_tokens: set[str] | frozenset[str], d_tokens: set[str] | frozenset[str]) -> float:
     score = 0.0
     for tok in q_tokens & d_tokens:
         base_idf = _KB_TOKEN_IDF.get(tok, 1.4)

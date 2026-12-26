@@ -37,6 +37,9 @@ class YmsDuckDBStore:
     _LOT_COMMONALITY_CACHE: OrderedDict[
         tuple[tuple[str, int, int, int, int, int], str, int], dict[str, Any]
     ] = OrderedDict()
+    _TOOL_HISTORY_CACHE: OrderedDict[
+        tuple[tuple[str, int, int, int, int, int], str, str], list[dict[str, Any]]
+    ] = OrderedDict()
     _MAX_FEATURE_CACHE_ENTRIES = 8
     _MAX_METADATA_CACHE_ENTRIES = 32
     _MAX_WAFER_CACHE_ENTRIES = 64
@@ -63,6 +66,7 @@ class YmsDuckDBStore:
             cls._WAFER_RECORD_CACHE.clear()
             cls._WAFER_ROUTING_CACHE.clear()
             cls._LOT_COMMONALITY_CACHE.clear()
+            cls._TOOL_HISTORY_CACHE.clear()
 
     @classmethod
     def from_settings(cls, settings: Settings | None = None) -> YmsDuckDBStore:
@@ -429,15 +433,27 @@ class YmsDuckDBStore:
         return out
 
     def get_wafer_records_batch(self, wafer_ids: list[str]) -> dict[str, dict[str, Any]]:
-        """Batch-fetch multiple wafer records in a single read-only DuckDB connection."""
+        """Batch-fetch multiple wafer records reusing mtime-keyed cache and a single DuckDB connection for misses."""
         unique_ids = list(dict.fromkeys(str(w).strip() for w in wafer_ids if str(w or "").strip()))
         if not unique_ids:
             return {}
+        sig = self._db_file_signature()
         out: dict[str, dict[str, Any]] = {}
+        missing_ids: list[str] = []
+        for wid in unique_ids:
+            cached = self._get_cached_wafer_record(sig, wid)
+            if cached is not None:
+                out[wid] = cached
+            else:
+                missing_ids.append(wid)
+        if not missing_ids:
+            return out
+
+        fetched: list[tuple[str, dict[str, Any]]] = []
         with self._connect() as conn:
             chunk_size = 200
-            for start in range(0, len(unique_ids), chunk_size):
-                chunk = unique_ids[start : start + chunk_size]
+            for start in range(0, len(missing_ids), chunk_size):
+                chunk = missing_ids[start : start + chunk_size]
                 placeholders = ", ".join(["?"] * len(chunk))
                 sql = f"""
                 SELECT
@@ -449,7 +465,11 @@ class YmsDuckDBStore:
                 """
                 for row in conn.execute(sql, chunk).fetchall():
                     parsed = self._parse_wafer_row(row)
-                    out[str(parsed["wafer_id"])] = parsed
+                    wid_str = str(parsed["wafer_id"])
+                    fetched.append((wid_str, parsed))
+        for wid_str, parsed in fetched:
+            self._put_cached_wafer_record(sig, wid_str, parsed)
+            out[wid_str] = parsed
         return out
 
     def get_wafer_routing(self, wafer_id: str) -> list[dict[str, Any]]:
@@ -600,6 +620,14 @@ class YmsDuckDBStore:
             return []
         if not step_id.strip() or not tool_id.strip():
             return []
+        sig = self._db_file_signature()
+        cache_key = (sig, step_id, tool_id)
+        with self._FEATURE_CACHE_LOCK:
+            cached = self._TOOL_HISTORY_CACHE.get(cache_key)
+            if cached is not None:
+                self._TOOL_HISTORY_CACHE.move_to_end(cache_key)
+                return [dict(r) for r in cached]
+
         sql = """
         SELECT stat_date, step_id, tool_id, chamber_id, processed_wafers,
                avg_yield_pct, rf_hours_since_pm, pm_event
@@ -611,7 +639,15 @@ class YmsDuckDBStore:
         with self._connect() as conn:
             cur = conn.execute(sql, [step_id, tool_id])
             cols = [d[0] for d in cur.description]
-            return [dict(zip(cols, r)) for r in cur.fetchall()]
+            rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+        if rows:
+            stored = [dict(r) for r in rows]
+            with self._FEATURE_CACHE_LOCK:
+                self._TOOL_HISTORY_CACHE[cache_key] = stored
+                self._TOOL_HISTORY_CACHE.move_to_end(cache_key)
+                while len(self._TOOL_HISTORY_CACHE) > self._MAX_METADATA_CACHE_ENTRIES:
+                    self._TOOL_HISTORY_CACHE.popitem(last=False)
+        return [dict(r) for r in rows]
 
 
 __all__ = ["YmsDuckDBStore", "SqlGuardError"]
