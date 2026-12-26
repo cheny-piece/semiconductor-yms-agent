@@ -10,14 +10,59 @@ from sqlglot.tokens import TokenType
 
 _DUCKDB_DIALECT = DuckDBDialect()
 
-ALLOWED_VIEWS: frozenset[str] = frozenset(
-    {
-        "v_wafer_summary",
-        "v_lot_routing",
-        "v_tool_history",
-        "v_wat_metrics",
-    }
-)
+ALLOWED_VIEW_COLUMNS: dict[str, frozenset[str]] = {
+    "v_wafer_summary": frozenset(
+        {
+            "wafer_id",
+            "lot_id",
+            "slot_no",
+            "product_code",
+            "yield_pct",
+            "total_dies",
+            "fail_dies",
+            "is_abnormal",
+            "true_pattern",
+            "is_composite",
+            "created_date",
+        }
+    ),
+    "v_lot_routing": frozenset(
+        {
+            "lot_id",
+            "wafer_id",
+            "step_seq",
+            "step_id",
+            "tool_id",
+            "chamber_id",
+            "recipe_id",
+            "process_time",
+        }
+    ),
+    "v_tool_history": frozenset(
+        {
+            "stat_date",
+            "step_id",
+            "tool_id",
+            "chamber_id",
+            "processed_wafers",
+            "avg_yield_pct",
+            "rf_hours_since_pm",
+            "pm_event",
+        }
+    ),
+    "v_wat_metrics": frozenset(
+        {
+            "wafer_id",
+            "lot_id",
+            "vt_nmos_mv",
+            "contact_res_ohm",
+            "gate_ox_bdv_v",
+            "edge_cd_nm",
+        }
+    ),
+}
+
+ALLOWED_VIEWS: frozenset[str] = frozenset(ALLOWED_VIEW_COLUMNS.keys())
 
 FORBIDDEN_NODES = (
     exp.Drop,
@@ -85,6 +130,11 @@ FORBIDDEN_FUNCTIONS: frozenset[str] = frozenset(
         "bitstring",
         "repeat",
         "string_repeat",
+        "printf",
+        "format",
+        "space",
+        "which_secret",
+        "create_sort_key",
         "csv_scan",
         "list_files",
         "version",
@@ -111,6 +161,8 @@ FORBIDDEN_FUNCTION_PREFIXES: tuple[str, ...] = (
 FORBIDDEN_FUNCTION_SUFFIXES: tuple[str, ...] = (
     "_scan",
     "_attach",
+    "_secret",
+    "_secrets",
 )
 
 FORBIDDEN_FUNC_CLASSES: frozenset[str] = frozenset(
@@ -124,6 +176,9 @@ FORBIDDEN_FUNC_CLASSES: frozenset[str] = frozenset(
         "rpad",
         "listresize",
         "bar",
+        "printf",
+        "format",
+        "space",
     }
 )
 
@@ -236,12 +291,83 @@ def _iter_and_conjuncts(expr: exp.Expression) -> list[exp.Expression]:
     return [unwrapped]
 
 
-def _is_cross_table_join_predicate(expr: exp.Expression) -> bool:
-    """Return True iff expr is an equality predicate relating columns across distinct tables."""
+def _extract_source_alias_and_view(source: exp.Expression | None) -> tuple[str | None, str | None]:
+    """Return (lowercased alias_or_name, lowercased base allowed view name or None)."""
+    if source is None:
+        return None, None
+    alias = (source.alias_or_name or "").strip().lower() or None
+    if isinstance(source, exp.Table):
+        raw_name = (source.name or "").strip().lower()
+        base_view = raw_name if raw_name in ALLOWED_VIEW_COLUMNS else None
+        return alias or raw_name or None, base_view
+    return alias, None
+
+
+def _side_table_possibilities(
+    cols: list[exp.Column],
+    *,
+    rhs_alias: str | None,
+    rhs_base_view: str | None,
+    prior_views: dict[str, str | None] | None,
+) -> tuple[bool, bool]:
+    """Return (can_reference_rhs, can_reference_prior) for one side of a JOIN equality predicate."""
+    qual_tables = {c.table.lower() for c in cols if c.table}
+    unq_names = {(c.name or "").lower() for c in cols if not c.table and (c.name or "").strip()}
+
+    can_rhs = False
+    can_prior = False
+
+    if rhs_alias:
+        if rhs_alias in qual_tables:
+            can_rhs = True
+        if qual_tables - {rhs_alias}:
+            can_prior = True
+
+        if unq_names:
+            if rhs_base_view in ALLOWED_VIEW_COLUMNS:
+                if any(name in ALLOWED_VIEW_COLUMNS[rhs_base_view] for name in unq_names):
+                    can_rhs = True
+            else:
+                # Joined CTE/subquery with unknown output columns: allow unqualified reference conservatively
+                can_rhs = True
+
+            if prior_views:
+                has_unknown_prior = any(v is None for v in prior_views.values())
+                if has_unknown_prior:
+                    can_prior = True
+                else:
+                    prior_cols: set[str] = set()
+                    for v in prior_views.values():
+                        if v in ALLOWED_VIEW_COLUMNS:
+                            prior_cols.update(ALLOWED_VIEW_COLUMNS[v])
+                    if any(name in prior_cols for name in unq_names):
+                        can_prior = True
+            else:
+                can_prior = True
+
+    return can_rhs, can_prior
+
+
+def _is_cross_table_join_predicate(
+    expr: exp.Expression,
+    *,
+    rhs_alias: str | None = None,
+    rhs_base_view: str | None = None,
+    prior_views: dict[str, str | None] | None = None,
+) -> bool:
+    """Return True iff expr is an equality predicate relating the joined RHS table to a distinct prior table."""
     node = _unwrap_parens(expr)
     if isinstance(node, exp.Or):
         disjuncts = _iter_or_disjuncts(node)
-        return bool(disjuncts) and all(_branch_has_cross_table_join(d) for d in disjuncts)
+        return bool(disjuncts) and all(
+            _branch_has_cross_table_join(
+                d,
+                rhs_alias=rhs_alias,
+                rhs_base_view=rhs_base_view,
+                prior_views=prior_views,
+            )
+            for d in disjuncts
+        )
     if not isinstance(node, (exp.EQ, exp.NullSafeEQ)):
         return False
     if not isinstance(node.left, exp.Expression) or not isinstance(node.right, exp.Expression):
@@ -259,18 +385,67 @@ def _is_cross_table_join_predicate(expr: exp.Expression) -> bool:
     left_has_unq = any(not c.table for c in left_cols)
     right_has_unq = any(not c.table for c in right_cols)
     if not left_has_unq and not right_has_unq:
-        return len(left_tables | right_tables) >= 2 and left_tables != right_tables
+        if len(left_tables | right_tables) < 2 or left_tables == right_tables:
+            return False
+        if rhs_alias:
+            return (rhs_alias in left_tables and rhs_alias not in right_tables) or (
+                rhs_alias in right_tables and rhs_alias not in left_tables
+            )
+        return True
+
     left_names = {(c.name or "").lower() for c in left_cols}
     right_names = {(c.name or "").lower() for c in right_cols}
-    return bool(left_names) and bool(right_names) and left_names != right_names
+    if not left_names or not right_names or left_names == right_names:
+        return False
+
+    if rhs_alias:
+        l_rhs, l_prior = _side_table_possibilities(
+            left_cols,
+            rhs_alias=rhs_alias,
+            rhs_base_view=rhs_base_view,
+            prior_views=prior_views,
+        )
+        r_rhs, r_prior = _side_table_possibilities(
+            right_cols,
+            rhs_alias=rhs_alias,
+            rhs_base_view=rhs_base_view,
+            prior_views=prior_views,
+        )
+        # Reject predicates that never reference rhs_alias or repeat rhs_alias explicitly on both sides
+        if (rhs_alias in left_tables and rhs_alias in right_tables) or not (
+            (l_rhs and r_prior and rhs_alias not in right_tables)
+            or (r_rhs and l_prior and rhs_alias not in left_tables)
+        ):
+            return False
+    return True
 
 
-def _branch_has_cross_table_join(branch: exp.Expression) -> bool:
+def _branch_has_cross_table_join(
+    branch: exp.Expression,
+    *,
+    rhs_alias: str | None = None,
+    rhs_base_view: str | None = None,
+    prior_views: dict[str, str | None] | None = None,
+) -> bool:
     conjuncts = _iter_and_conjuncts(branch)
-    return any(_is_cross_table_join_predicate(c) for c in conjuncts)
+    return any(
+        _is_cross_table_join_predicate(
+            c,
+            rhs_alias=rhs_alias,
+            rhs_base_view=rhs_base_view,
+            prior_views=prior_views,
+        )
+        for c in conjuncts
+    )
 
 
-def _validate_join_on_condition(on_expr: exp.Expression) -> None:
+def _validate_join_on_condition(
+    on_expr: exp.Expression,
+    *,
+    rhs_alias: str | None = None,
+    rhs_base_view: str | None = None,
+    prior_views: dict[str, str | None] | None = None,
+) -> None:
     """Reject constant, tautological, self-equal, or non-equi/single-table JOIN ON predicates that cause Cartesian products."""
     for branch in _iter_or_disjuncts(on_expr):
         unwrapped = _unwrap_parens(branch)
@@ -288,14 +463,52 @@ def _validate_join_on_condition(on_expr: exp.Expression) -> None:
             raise SqlGuardError(
                 "JOIN ON clause cannot compare a column to itself (Cartesian product guard)."
             )
-        if not _branch_has_cross_table_join(unwrapped):
+        if not _branch_has_cross_table_join(
+            unwrapped,
+            rhs_alias=rhs_alias,
+            rhs_base_view=rhs_base_view,
+            prior_views=prior_views,
+        ):
             raise SqlGuardError(
-                "JOIN ON clause must contain a cross-table equality predicate relating distinct tables (Cartesian product guard)."
+                "JOIN ON clause must contain a cross-table equality predicate relating the joined table to a distinct table (Cartesian product guard)."
             )
 
 
+def _validate_single_join(
+    join_node: exp.Join,
+    *,
+    rhs_alias: str | None = None,
+    rhs_base_view: str | None = None,
+    prior_views: dict[str, str | None] | None = None,
+) -> None:
+    kind = (join_node.kind or "").strip().upper()
+    if "CROSS" in kind:
+        raise SqlGuardError(
+            "CROSS JOIN (Cartesian product) is forbidden; use explicit JOIN ... ON ... or JOIN ... USING (...)."
+        )
+    if "NATURAL" in kind:
+        raise SqlGuardError(
+            "NATURAL JOIN is forbidden; use explicit JOIN ... ON ... or JOIN ... USING (...)."
+        )
+    on_expr = join_node.args.get("on")
+    using_expr = join_node.args.get("using")
+    if on_expr is None and not using_expr:
+        raise SqlGuardError(
+            "Implicit or unconditioned JOIN (Cartesian product) is forbidden; provide an explicit ON or USING clause."
+        )
+    if isinstance(on_expr, exp.Expression):
+        _validate_join_on_condition(
+            on_expr,
+            rhs_alias=rhs_alias,
+            rhs_base_view=rhs_base_view,
+            prior_views=prior_views,
+        )
+
+
 def _validate_no_cartesian_joins(tree: exp.Expression) -> None:
-    """Block CROSS JOIN, NATURAL JOIN, comma joins, and unconditioned/tautological JOINs."""
+    """Block CROSS JOIN, NATURAL JOIN, comma joins, and unconditioned/tautological/unlinked JOINs."""
+    validated_join_ids: set[int] = set()
+
     for node in tree.walk():
         if isinstance(node, exp.From):
             from_count = (1 if node.this is not None else 0) + len(node.expressions)
@@ -303,24 +516,35 @@ def _validate_no_cartesian_joins(tree: exp.Expression) -> None:
                 raise SqlGuardError(
                     "Implicit comma joins (Cartesian product) are forbidden; use explicit JOIN ... ON ... or JOIN ... USING (...)."
                 )
-        elif isinstance(node, exp.Join):
-            kind = (node.kind or "").strip().upper()
-            if "CROSS" in kind:
-                raise SqlGuardError(
-                    "CROSS JOIN (Cartesian product) is forbidden; use explicit JOIN ... ON ... or JOIN ... USING (...)."
+        elif isinstance(node, exp.Select):
+            prior_views: dict[str, str | None] = {}
+            from_clause = node.args.get("from") or node.args.get("from_")
+            if isinstance(from_clause, exp.From) and isinstance(from_clause.this, exp.Expression):
+                lhs_alias, lhs_view = _extract_source_alias_and_view(from_clause.this)
+                if lhs_alias:
+                    prior_views[lhs_alias] = lhs_view
+            for join_node in node.args.get("joins") or []:
+                if not isinstance(join_node, exp.Join):
+                    continue
+                rhs_alias, rhs_view = _extract_source_alias_and_view(
+                    join_node.this if isinstance(join_node.this, exp.Expression) else None
                 )
-            if "NATURAL" in kind:
-                raise SqlGuardError(
-                    "NATURAL JOIN is forbidden; use explicit JOIN ... ON ... or JOIN ... USING (...)."
+                _validate_single_join(
+                    join_node,
+                    rhs_alias=rhs_alias,
+                    rhs_base_view=rhs_view,
+                    prior_views=dict(prior_views),
                 )
-            on_expr = node.args.get("on")
-            using_expr = node.args.get("using")
-            if on_expr is None and not using_expr:
-                raise SqlGuardError(
-                    "Implicit or unconditioned JOIN (Cartesian product) is forbidden; provide an explicit ON or USING clause."
-                )
-            if isinstance(on_expr, exp.Expression):
-                _validate_join_on_condition(on_expr)
+                validated_join_ids.add(id(join_node))
+                if rhs_alias:
+                    prior_views[rhs_alias] = rhs_view
+
+    for node in tree.walk():
+        if isinstance(node, exp.Join) and id(node) not in validated_join_ids:
+            rhs_alias, rhs_view = _extract_source_alias_and_view(
+                node.this if isinstance(node.this, exp.Expression) else None
+            )
+            _validate_single_join(node, rhs_alias=rhs_alias, rhs_base_view=rhs_view)
 
 
 class SqlGuardError(ValueError):

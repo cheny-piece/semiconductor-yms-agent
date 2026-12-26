@@ -3297,6 +3297,238 @@ def test_round70_p0_08_admin_origin_guard_and_sql_cartesian_bypass_closure(tmp_p
         assert res["row_count"] == 1, f"Valid join query returned unexpected rows for: {q}"
 
 
+def test_round80_p0_09_all_mutation_origin_guard_and_chained_join_sql_hardening(tmp_path, monkeypatch) -> None:
+    """Round 80 P0-09: enforce same-origin guard on all state-mutating/quota routes & close chained-JOIN / DoS SQL bypasses."""
+    import duckdb
+
+    upstream_calls: list[tuple[str, str]] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int = 200, payload=None) -> None:
+            self.status_code = status_code
+            self._payload = payload if payload is not None else {"ok": True}
+            self.headers = {"content-type": "application/json"}
+            self.content = json.dumps(self._payload, ensure_ascii=False).encode("utf-8")
+
+        def json(self):
+            return self._payload
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def request(self, method: str, url: str, headers=None, content=None):
+            upstream_calls.append((method, url))
+            return _FakeResp(200, {"ok": True})
+
+    db_path = tmp_path / "r80_p0_09.db"
+    sdb = YmsSqliteStore(db_path)
+    sdb.save_analysis(
+        analysis_id="YMS-R80-01",
+        wafer_id="LOT-202612-01-W01",
+        lot_id="LOT-202612-01",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=78.5,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "ETCH-03 CH-B 聚焦环磨损导致边缘环异常。",
+            "root_cause_hypotheses": [
+                {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}
+            ],
+            "eight_d_draft": {"d5_corrective_actions": ["停机更换 CH-B 聚焦环"]},
+        },
+        trace=[],
+        usage={},
+    )
+
+    cfg_wildcard = SimpleNamespace(
+        deepseek_api_key="",
+        deepseek_base_url="https://example.invalid/v1",
+        deepseek_model="deepseek-chat",
+        fdc_base_url="http://fdc.invalid:8001",
+        fdc_admin_api_key="secret",
+        cors_allow_origins=("*",),
+        cors_allow_credentials=False,
+        max_daily_llm_calls=50,
+        max_daily_vlm_calls=50,
+        sqlite_path=db_path,
+        duckdb_path=BASE_DIR / "data" / "yms_analytics.duckdb",
+    )
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg_wildcard)
+
+    # Backward-compatible alias preserved
+    assert main_mod._assert_same_origin_for_admin_mutation is main_mod._assert_same_origin_for_mutation
+
+    client = TestClient(app, base_url="http://47.117.110.79:8002")
+
+    # 1. Negative / adversarial: untrusted cross-origin headers MUST be blocked (403) on ALL mutation & quota routes
+    bad_headers_list = [
+        {"Origin": "https://evil.example"},
+        {"Origin": "null"},
+        {"Origin": "http://47.117.110.79:9999"},
+        {"Sec-Fetch-Site": "cross-site"},
+    ]
+    mutation_requests = [
+        ("POST", "/api/yms/analyses/stream", {"wafer_id": "LOT-202612-01-W01"}),
+        ("POST", "/api/yms/analyses/YMS-R80-01/review", {"decision": "confirmed"}),
+        ("POST", "/api/yms/analyses/YMS-R80-01/followup", {"question": "聚焦环磨损多少小时？"}),
+        ("POST", "/api/yms/cases/CASE-FAKE01/revoke", {"reason": "csrf"}),
+        ("POST", "/api/yms/cases/CASE-FAKE01/restore", None),
+        ("POST", "/fdc-proxy/api/analyses/stream", {"wafer_id": "l2918", "question": "test"}),
+        ("POST", "/fdc-proxy/api/uploads/analyze/stream", {"filename": "a.csv", "content_b64": "YQ=="}),
+        ("POST", "/fdc-proxy/api/analyses/A1/followup", {"question": "test"}),
+        ("POST", "/fdc-proxy/api/analyses/A1/review", {"decision": "confirmed"}),
+        ("POST", "/fdc-proxy/api/analyses/A1/promote-case", {"note": "evil"}),
+    ]
+    for hdrs in bad_headers_list:
+        for method, path, body in mutation_requests:
+            resp = client.request(method, path, json=body, headers=hdrs) if body is not None else client.request(method, path, headers=hdrs)
+            assert resp.status_code == 403, f"{method} {path} not blocked for {hdrs}: {resp.status_code}"
+            detail = resp.json().get("detail")
+            assert isinstance(detail, str) and detail.strip()
+
+    assert upstream_calls == []
+    assert sdb.get_analysis("YMS-R80-01")["status"] == "pending_review"
+    assert sdb.list_verified_cases(status="active") == []
+
+    # Read endpoints remain accessible cross-origin
+    assert client.get("/api/yms/cases", headers={"Origin": "https://dashboard.example"}).status_code == 200
+    assert client.get("/fdc-proxy/api/alarms", headers={"Origin": "https://dashboard.example"}).status_code == 200
+
+    # 2. Happy path + Write -> Read-Back closed loop with same-origin & explicit CORS_ALLOW_ORIGINS & CLI
+    same_origin = {"Origin": "http://47.117.110.79:8002"}
+    r_confirm = client.post(
+        "/api/yms/analyses/YMS-R80-01/review",
+        json={"decision": "confirmed"},
+        headers=same_origin,
+    )
+    assert r_confirm.status_code == 200
+    cid = r_confirm.json()["case_id"]
+    assert cid and cid.startswith("CASE-")
+
+    cases_active = client.get("/api/yms/cases?status=all").json()
+    assert cases_active["active_count"] == 1
+    assert cases_active["cases"][0]["case_id"] == cid
+
+    # Cross-origin revoke on real case is blocked and leaves it active
+    assert client.post(
+        f"/api/yms/cases/{cid}/revoke",
+        json={"reason": "evil"},
+        headers={"Origin": "https://evil.example"},
+    ).status_code == 403
+    assert client.get("/api/yms/cases?status=all").json()["active_count"] == 1
+
+    # Same-origin revoke -> read-back revoked -> cross-origin restore blocked -> same-origin restore -> active
+    assert client.post(
+        f"/api/yms/cases/{cid}/revoke",
+        json={"reason": "同源核销"},
+        headers=same_origin,
+    ).status_code == 200
+    assert client.get("/api/yms/cases?status=all").json()["revoked_count"] == 1
+
+    assert client.post(
+        f"/api/yms/cases/{cid}/restore",
+        headers={"Sec-Fetch-Site": "cross-site"},
+    ).status_code == 403
+    assert client.get("/api/yms/cases?status=all").json()["revoked_count"] == 1
+
+    assert client.post(f"/api/yms/cases/{cid}/restore", headers=same_origin).status_code == 200
+    restored_list = client.get("/api/yms/cases?status=all").json()
+    assert restored_list["active_count"] == 1
+    assert restored_list["revoked_count"] == 0
+
+    # Same-origin followup & FDC proxy mutation succeed; non-browser CLI (no Origin) also succeeds
+    fu_ok = client.post(
+        "/api/yms/analyses/YMS-R80-01/followup",
+        json={"question": "请总结根因"},
+        headers=same_origin,
+    )
+    assert fu_ok.status_code == 200 and fu_ok.json()["answer"]
+    assert client.post(
+        "/fdc-proxy/api/analyses/A1/promote-case",
+        json={"note": "同源沉淀"},
+        headers=same_origin,
+    ).status_code == 200
+    assert client.post("/fdc-proxy/api/analyses/A1/review", json={"decision": "confirmed"}).status_code == 200
+
+    # Explicit non-wildcard CORS_ALLOW_ORIGINS allows trusted frontend origin
+    cfg_trusted = SimpleNamespace(**{**cfg_wildcard.__dict__, "cors_allow_origins": ("https://fab-ui.example",)})
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg_trusted)
+    assert client.post(
+        "/api/yms/analyses/YMS-R80-01/followup",
+        json={"question": "可信源追问"},
+        headers={"Origin": "https://fab-ui.example"},
+    ).status_code == 200
+
+    # 3. SQL Guard: block chained-JOIN unlinked RHS, unqualified same-table columns, COALESCE tautology & DoS/secret funcs
+    chained_and_unq_bypasses = [
+        "SELECT a.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON a.wafer_id = b.wafer_id JOIN v_wat_metrics c ON a.wafer_id = b.wafer_id",
+        "SELECT a.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON a.wafer_id = b.wafer_id JOIN v_wat_metrics c ON a.lot_id = b.lot_id AND c.contact_res_ohm > 0",
+        "SELECT w.wafer_id FROM v_wafer_summary w JOIN v_lot_routing r ON w.slot_no = total_dies",
+        "SELECT w.wafer_id FROM v_wafer_summary w JOIN v_lot_routing r ON slot_no = total_dies",
+        "SELECT w.wafer_id FROM v_wafer_summary w JOIN v_lot_routing r ON COALESCE(r.wafer_id, w.wafer_id) = r.wafer_id",
+        "WITH c AS (SELECT wafer_id, lot_id FROM v_wafer_summary) SELECT c.wafer_id FROM c JOIN v_lot_routing r ON c.wafer_id = r.wafer_id JOIN v_wat_metrics m ON c.wafer_id = r.wafer_id",
+    ]
+    for bad_sql in chained_and_unq_bypasses:
+        with pytest.raises(SqlGuardError, match="Cartesian product guard"):
+            validate_and_rewrite_sql(bad_sql)
+
+    forbidden_func_queries = [
+        "SELECT printf('%100000000s', 'x') FROM v_wafer_summary LIMIT 1",
+        "SELECT format('{:>100000000}', 'x') FROM v_wafer_summary LIMIT 1",
+        "SELECT space(100000000) FROM v_wafer_summary LIMIT 1",
+        "SELECT which_secret('s3://bucket', 's3') FROM v_wafer_summary LIMIT 1",
+    ]
+    for bad_fn_sql in forbidden_func_queries:
+        with pytest.raises(SqlGuardError, match="Forbidden"):
+            validate_and_rewrite_sql(bad_fn_sql)
+
+    # 4. Positive real DuckDB execution: valid 3-way JOIN, self-join, CTE join, unqualified cross-view & composite key
+    ddb_path = tmp_path / "r80_sql_guard.duckdb"
+    conn = duckdb.connect(str(ddb_path))
+    conn.execute(
+        """
+        CREATE TABLE wafers (wafer_id VARCHAR, lot_id VARCHAR, slot_no INTEGER, yield_pct DOUBLE, created_date VARCHAR);
+        CREATE TABLE lot_routing (lot_id VARCHAR, wafer_id VARCHAR, step_seq INTEGER, step_id VARCHAR, tool_id VARCHAR, chamber_id VARCHAR);
+        CREATE TABLE tool_history (stat_date VARCHAR, step_id VARCHAR, tool_id VARCHAR, chamber_id VARCHAR, avg_yield_pct DOUBLE);
+        CREATE TABLE wat_metrics (wafer_id VARCHAR, lot_id VARCHAR, contact_res_ohm DOUBLE);
+        CREATE VIEW v_wafer_summary AS SELECT * FROM wafers;
+        CREATE VIEW v_lot_routing AS SELECT * FROM lot_routing;
+        CREATE VIEW v_tool_history AS SELECT * FROM tool_history;
+        CREATE VIEW v_wat_metrics AS SELECT * FROM wat_metrics;
+        INSERT INTO wafers VALUES ('W1', 'L1', 10, 80.5, '2026-12-27');
+        INSERT INTO lot_routing VALUES ('L1', 'W1', 10, 'ETCH_MAIN', 'ETCH-03', 'CH-B');
+        INSERT INTO tool_history VALUES ('2026-12-27', 'ETCH_MAIN', 'ETCH-03', 'CH-B', 81.0);
+        INSERT INTO wat_metrics VALUES ('W1', 'L1', 19.2);
+        """
+    )
+    conn.close()
+    ddb = YmsDuckDBStore(ddb_path)
+
+    valid_r80_queries = [
+        "SELECT w.wafer_id, r.chamber_id, m.contact_res_ohm FROM v_wafer_summary w JOIN v_lot_routing r ON w.wafer_id = r.wafer_id JOIN v_wat_metrics m ON w.wafer_id = m.wafer_id",
+        "SELECT a.wafer_id, b.chamber_id FROM v_lot_routing a JOIN v_lot_routing b ON a.wafer_id = b.wafer_id",
+        "WITH c AS (SELECT wafer_id, lot_id FROM v_wafer_summary) SELECT c.wafer_id, m.contact_res_ohm FROM c JOIN v_wat_metrics m ON c.wafer_id = m.wafer_id",
+        "SELECT w.wafer_id, h.avg_yield_pct FROM v_wafer_summary w JOIN v_tool_history h ON created_date = stat_date",
+        "SELECT w.wafer_id, r.chamber_id FROM v_wafer_summary w JOIN v_lot_routing r ON w.slot_no = step_seq",
+        "SELECT r.wafer_id, h.avg_yield_pct FROM v_lot_routing r JOIN v_tool_history h ON (r.step_id || '-' || r.tool_id) = (h.step_id || '-' || h.tool_id)",
+    ]
+    for q in valid_r80_queries:
+        res = ddb.execute_readonly_sql(q)
+        assert res["row_count"] == 1, f"Valid Round 80 SQL query failed: {q}"
+
+
+
 
 
 

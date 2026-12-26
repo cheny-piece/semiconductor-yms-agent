@@ -252,6 +252,8 @@ _MAX_ANALYZE_STREAM_BODY_BYTES = 3 * 1024 * 1024
 
 @app.post("/api/yms/analyses/stream")
 async def analyze_wafer_stream(request: Request) -> StreamingResponse:
+    cfg = get_settings()
+    _assert_same_origin_for_mutation(request, cfg)
     raw_body = await _read_bounded_body(
         request,
         _MAX_ANALYZE_STREAM_BODY_BYTES,
@@ -268,7 +270,6 @@ async def analyze_wafer_stream(request: Request) -> StreamingResponse:
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail=exc.errors()) from exc
 
-    cfg = get_settings()
     ddb = YmsDuckDBStore.from_settings(cfg)
     sdb = YmsSqliteStore.from_settings(cfg)
 
@@ -382,8 +383,10 @@ async def get_analysis(analysis_id: str) -> dict[str, Any]:
 
 
 @app.post("/api/yms/analyses/{analysis_id}/review")
-async def review_analysis(analysis_id: str, req: ReviewRequest) -> dict[str, Any]:
-    sdb = YmsSqliteStore.from_settings()
+async def review_analysis(analysis_id: str, req: ReviewRequest, request: Request) -> dict[str, Any]:
+    cfg = get_settings()
+    _assert_same_origin_for_mutation(request, cfg)
+    sdb = YmsSqliteStore.from_settings(cfg)
     try:
         return await asyncio.to_thread(
             sdb.submit_review,
@@ -426,8 +429,10 @@ async def list_cases(
 
 
 @app.post("/api/yms/cases/{case_id}/revoke")
-async def revoke_yms_case(case_id: str, req: CaseRevokeRequest) -> dict[str, Any]:
-    sdb = YmsSqliteStore.from_settings()
+async def revoke_yms_case(case_id: str, req: CaseRevokeRequest, request: Request) -> dict[str, Any]:
+    cfg = get_settings()
+    _assert_same_origin_for_mutation(request, cfg)
+    sdb = YmsSqliteStore.from_settings(cfg)
     try:
         updated = await asyncio.to_thread(
             sdb.revoke_verified_case,
@@ -440,8 +445,10 @@ async def revoke_yms_case(case_id: str, req: CaseRevokeRequest) -> dict[str, Any
 
 
 @app.post("/api/yms/cases/{case_id}/restore")
-async def restore_yms_case(case_id: str) -> dict[str, Any]:
-    sdb = YmsSqliteStore.from_settings()
+async def restore_yms_case(case_id: str, request: Request) -> dict[str, Any]:
+    cfg = get_settings()
+    _assert_same_origin_for_mutation(request, cfg)
+    sdb = YmsSqliteStore.from_settings(cfg)
     try:
         updated = await asyncio.to_thread(sdb.restore_verified_case, case_id)
         return {"case": updated}
@@ -557,8 +564,8 @@ def _normalize_origin_host_port(host_value: str, scheme: str) -> str:
     return f"{host_fmt}:{eff_port}"
 
 
-def _assert_same_origin_for_admin_mutation(request: Request, cfg: Any) -> None:
-    """Prevent untrusted cross-origin browser pages from triggering admin-key-elevated FDC mutations."""
+def _assert_same_origin_for_mutation(request: Request, cfg: Any) -> None:
+    """Prevent untrusted cross-origin browser pages from triggering state-mutating or quota-consuming routes."""
     raw_origin = request.headers.get("origin")
     sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
 
@@ -587,7 +594,7 @@ def _assert_same_origin_for_admin_mutation(request: Request, cfg: Any) -> None:
         if sec_fetch_site == "cross-site":
             raise HTTPException(
                 status_code=403,
-                detail="禁止跨站调用受保护的管理变更接口（缺少可信同源 Origin）。",
+                detail="禁止跨站调用受保护的状态变更接口（缺少可信同源 Origin）。",
             )
         return
 
@@ -595,7 +602,7 @@ def _assert_same_origin_for_admin_mutation(request: Request, cfg: Any) -> None:
     if not origin or origin.lower() == "null":
         raise HTTPException(
             status_code=403,
-            detail="禁止来自匿名或非法 Origin 的受保护管理变更请求。",
+            detail="禁止来自匿名或非法 Origin 的受保护状态变更请求。",
         )
     parsed_origin = urlparse(origin)
     origin_scheme = parsed_origin.scheme.lower()
@@ -610,13 +617,13 @@ def _assert_same_origin_for_admin_mutation(request: Request, cfg: Any) -> None:
     ):
         raise HTTPException(
             status_code=403,
-            detail="禁止来自非法 Origin 的受保护管理变更请求。",
+            detail="禁止来自非法 Origin 的受保护状态变更请求。",
         )
     origin_hp = _normalize_origin_host_port(parsed_origin.netloc, origin_scheme)
     if not origin_hp:
         raise HTTPException(
             status_code=403,
-            detail="禁止来自非法 Origin 的受保护管理变更请求。",
+            detail="禁止来自非法 Origin 的受保护状态变更请求。",
         )
     if f"{origin_scheme}://{origin_hp}" in explicit_origins:
         return
@@ -642,8 +649,11 @@ def _assert_same_origin_for_admin_mutation(request: Request, cfg: Any) -> None:
 
     raise HTTPException(
         status_code=403,
-        detail="禁止跨源调用受保护的管理变更接口，请通过同源工作台或在 CORS_ALLOW_ORIGINS 显式配置可信来源。",
+        detail="禁止跨源调用受保护的状态变更接口，请通过同源工作台或在 CORS_ALLOW_ORIGINS 显式配置可信来源。",
     )
+
+
+_assert_same_origin_for_admin_mutation = _assert_same_origin_for_mutation
 
 
 @app.post("/api/hub/fdc/cases/{chunk_id}/revoke")
@@ -1007,13 +1017,14 @@ def _normalize_followup_turns(history: list[FollowupTurn], question: str) -> lis
 
 
 @app.post("/api/yms/analyses/{analysis_id}/followup")
-async def yms_followup(analysis_id: str, req: FollowupRequest) -> dict[str, Any]:
+async def yms_followup(analysis_id: str, req: FollowupRequest, request: Request) -> dict[str, Any]:
     """Multi-turn follow-up Q&A grounded in a completed YMS analysis report and tool trace."""
+    cfg = get_settings()
+    _assert_same_origin_for_mutation(request, cfg)
     question = req.question.strip()
     if not question:
         raise HTTPException(status_code=422, detail="追问内容不能为空。")
 
-    cfg = get_settings()
     sdb = YmsSqliteStore.from_settings(cfg)
     rec = await asyncio.to_thread(sdb.get_analysis, analysis_id)
     if rec is None:
@@ -1260,8 +1271,8 @@ async def fdc_reverse_proxy(request: Request, subpath: str = "") -> Response:
     method = request.method.upper()
     subpath = _validate_fdc_proxy_target(method, subpath)
     cfg = get_settings()
-    if (method, subpath) in _FDC_PROXY_ADMIN_KEY_ROUTES:
-        _assert_same_origin_for_admin_mutation(request, cfg)
+    if method in {"POST", "PUT", "DELETE", "PATCH"}:
+        _assert_same_origin_for_mutation(request, cfg)
     base = cfg.fdc_base_url.rstrip("/")
     query_str = request.url.query
     # Fix P0 #3: /api/knowledge/cases requires query param `q` on :8001; inject default q= if missing
