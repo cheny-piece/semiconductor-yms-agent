@@ -7,7 +7,11 @@ from typing import Any
 
 import numpy as np
 
-from app.agent.knowledge import search_knowledge_and_cases
+from app.agent.knowledge import (
+    DEFAULT_PITFALL_POOL_LIMIT,
+    DEFAULT_VERIFIED_CASE_POOL_LIMIT,
+    search_knowledge_and_cases,
+)
 from app.analytics.commonality import run_lot_commonality_analysis
 from app.analytics.duckdb_store import YmsDuckDBStore
 from app.config import Settings, get_settings
@@ -130,12 +134,14 @@ def run_bad_case_replay(
                 # Fall back to per-wafer lookup if batch read fails unexpectedly
                 wafer_rec_cache.clear()
 
-    # Pre-fetch SQLite verified cases & rejected bad cases ONCE instead of 2*N queries inside the loop
+    # Pre-fetch SQLite verified cases & rejected bad cases ONCE instead of 2*N queries inside the loop,
+    # sizing the pitfall pool dynamically so large replay batches (>30) never drop older pitfalls.
+    pitfall_pool_limit = min(500, max(DEFAULT_PITFALL_POOL_LIMIT, safe_limit))
     prefetched_verified_cases: list[dict[str, Any]] = (
-        sqlite_store.list_verified_cases(limit=30, status="active") if cases else []
+        sqlite_store.list_verified_cases(limit=DEFAULT_VERIFIED_CASE_POOL_LIMIT, status="active") if cases else []
     )
     prefetched_rejected_cases: list[dict[str, Any]] = (
-        sqlite_store.list_rejected_bad_cases(limit=30) if cases else []
+        sqlite_store.list_rejected_bad_cases(limit=pitfall_pool_limit) if cases else []
     )
 
     items: list[dict[str, Any]] = []
@@ -242,18 +248,27 @@ def run_bad_case_replay(
         if composite_unmasked or len(replay_significant_suspects) > 1:
             composite_lot_cases += 1
 
-        kb_query = " ".join(x for x in (orig_pattern, orig_tool, orig_chamber, reason) if x).strip()
+        # Build pitfall query strictly from pre-review observable signals (pattern + tool + chamber);
+        # never leak post-hoc human rejection_reason or reviewer_note into replay retrieval.
+        query_pattern = orig_pattern or (replay_pattern or "")
+        query_tool = orig_tool or (
+            str(replay_top_suspect.get("tool_id") or "").strip() if isinstance(replay_top_suspect, dict) else ""
+        )
+        query_chamber = orig_chamber or (
+            str(replay_top_suspect.get("chamber_id") or "").strip() if isinstance(replay_top_suspect, dict) else ""
+        )
+        kb_query = " ".join(x for x in (query_pattern, query_tool, query_chamber) if x).strip()
         kb_hits = (
             search_knowledge_and_cases(
-                query=kb_query or "Edge-Ring",
-                defect_type=orig_pattern,
+                query=kb_query,
+                defect_type=query_pattern,
                 sqlite_store=sqlite_store,
                 top_k=3,
                 include_pitfalls=True,
                 verified_cases=prefetched_verified_cases,
                 rejected_bad_cases=prefetched_rejected_cases,
             )
-            if kb_query or orig_pattern
+            if kb_query or query_pattern
             else []
         )
         pitfalls = [h for h in kb_hits if h.get("source") == "rejected_pitfall"]

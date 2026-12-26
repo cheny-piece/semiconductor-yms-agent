@@ -6,6 +6,9 @@ from typing import Any
 
 from app.db.sqlite_store import YmsSqliteStore
 
+DEFAULT_VERIFIED_CASE_POOL_LIMIT = 200
+DEFAULT_PITFALL_POOL_LIMIT = 200
+
 
 YMS_KNOWLEDGE_DOCS: list[dict[str, Any]] = [
     {
@@ -388,7 +391,7 @@ def search_rejected_pitfalls(
     bad_case_rows = (
         rejected_bad_cases
         if rejected_bad_cases is not None
-        else (sqlite_store.list_rejected_bad_cases(limit=30) if sqlite_store is not None else [])
+        else (sqlite_store.list_rejected_bad_cases(limit=DEFAULT_PITFALL_POOL_LIMIT) if sqlite_store is not None else [])
     )
     scored: list[tuple[float, dict[str, Any]]] = []
     for bc in bad_case_rows:
@@ -526,7 +529,11 @@ def search_knowledge_and_cases(
         case_rows = (
             verified_cases
             if verified_cases is not None
-            else (sqlite_store.list_verified_cases(limit=30, status="active") if sqlite_store is not None else [])
+            else (
+                sqlite_store.list_verified_cases(limit=DEFAULT_VERIFIED_CASE_POOL_LIMIT, status="active")
+                if sqlite_store is not None
+                else []
+            )
         )
         for case in case_rows:
             case_parts = _parse_defect_parts(str(case["defect_pattern"]))

@@ -606,3 +606,183 @@ def test_bad_case_replay_missing_onnx_exceptions_and_helper_branches(tmp_path, m
     assert res_mix["items"][0]["onnx_matches_truth"] is False
     assert res_mix["items"][1]["onnx_matches_truth"] is None
     assert res_mix["items"][0]["replay_top_suspect"] is None
+
+
+def test_round67_p1_23_replay_pitfall_pool_beyond_30_and_no_reason_leakage(tmp_path, monkeypatch) -> None:
+    from app.agent.bad_case_replay import run_bad_case_replay
+
+    db_path = tmp_path / "round67_replay_pool.db"
+    sdb = YmsSqliteStore(db_path)
+    missing_ddb = YmsDuckDBStore(tmp_path / "missing_replay.duckdb")
+    cfg = replace(get_settings(), sqlite_path=db_path, duckdb_path=tmp_path / "missing_replay.duckdb")
+
+    # 1. Negative / Anti-leakage: rejection_reason must NEVER leak into replay kb_query
+    _seed_rejected_analysis(
+        sdb,
+        analysis_id="YMS-LEAK-SEED",
+        wafer_id="W-LEAK-0",
+        lot_id="CUSTOM_UPLOAD",
+        predicted_pattern="Edge-Ring",
+        step_id="ETCH_MAIN",
+        tool_id="ETCH-03",
+        chamber_id="CH-B",
+        reason="视觉误判",
+        note="仅适用于 Edge-Ring",
+    )
+    leak_check = run_bad_case_replay(
+        sdb,
+        missing_ddb,
+        cfg,
+        bad_cases=[
+            # Different defect pattern with identical rejection_reason -> MUST NOT match Edge-Ring pitfall
+            {
+                "analysis_id": "EXT-DONUT-SAME-REASON",
+                "wafer_id": "W-EXT-1",
+                "lot_id": "CUSTOM_UPLOAD",
+                "predicted_pattern": "Donut",
+                "rejection_reason": "视觉误判",
+            },
+            # Empty pattern & tool/chamber with identical or default rejection_reason -> MUST NOT match
+            {
+                "analysis_id": "EXT-EMPTY-SAME-REASON",
+                "wafer_id": "W-EXT-2",
+                "lot_id": "CUSTOM_UPLOAD",
+                "predicted_pattern": "",
+                "rejection_reason": "视觉误判",
+            },
+            {
+                "analysis_id": "EXT-EMPTY-DEFAULT-REASON",
+                "wafer_id": "W-EXT-3",
+                "lot_id": "CUSTOM_UPLOAD",
+                "predicted_pattern": "",
+                "rejection_reason": "",
+            },
+            # True match on pre-review signals (Edge-Ring / ETCH-03 / CH-B) despite DIFFERENT rejection_reason -> MUST match
+            {
+                "analysis_id": "EXT-MATCH-DIFF-REASON",
+                "wafer_id": "W-EXT-4",
+                "lot_id": "CUSTOM_UPLOAD",
+                "predicted_pattern": "Edge-Ring",
+                "root_step": "ETCH_MAIN",
+                "root_tool": "ETCH-03",
+                "root_chamber": "CH-B",
+                "rejection_reason": "工艺建议不准确",
+            },
+        ],
+        limit=20,
+    )
+    leak_by_id = {it["analysis_id"]: it for it in leak_check["items"]}
+    assert leak_by_id["EXT-DONUT-SAME-REASON"]["pitfall_injected"] is False
+    assert leak_by_id["EXT-DONUT-SAME-REASON"]["pitfall_evidence_ids"] == []
+    assert leak_by_id["EXT-EMPTY-SAME-REASON"]["pitfall_injected"] is False
+    assert leak_by_id["EXT-EMPTY-DEFAULT-REASON"]["pitfall_injected"] is False
+    assert leak_by_id["EXT-MATCH-DIFF-REASON"]["pitfall_injected"] is True
+    assert "PITFALL-LEAK-SEED" in leak_by_id["EXT-MATCH-DIFF-REASON"]["pitfall_evidence_ids"]
+    assert leak_check["pitfall_injected_count"] == 1
+    assert leak_check["pitfall_injection_rate"] == 0.25
+
+    # 2. Boundary / Scale > 30: older pitfalls beyond rank #30 must remain in pitfall pool (no 30-row truncation)
+    pool_db = tmp_path / "round67_pool_36.db"
+    pool_sdb = YmsSqliteStore(pool_db)
+    pool_cfg = replace(get_settings(), sqlite_path=pool_db, duckdb_path=tmp_path / "missing_replay.duckdb")
+
+    # Insert 4 older Donut rejected analyses (timestamps earlier than the 32 newer Edge-Ring ones)
+    donut_ids = [f"YMS-OLD-DONUT-{i:02d}" for i in range(1, 5)]
+    for i, aid in enumerate(donut_ids, start=1):
+        _seed_rejected_analysis(
+            pool_sdb,
+            analysis_id=aid,
+            wafer_id=f"W-DONUT-{i:02d}",
+            lot_id="CUSTOM_UPLOAD",
+            predicted_pattern="Donut",
+            step_id="LITHO_DUV",
+            tool_id="SCAN-04",
+            chamber_id="STAGE-1",
+            reason="工艺建议不准确",
+        )
+    for i in range(1, 33):
+        _seed_rejected_analysis(
+            pool_sdb,
+            analysis_id=f"YMS-NEW-RING-{i:02d}",
+            wafer_id=f"W-RING-{i:02d}",
+            lot_id="CUSTOM_UPLOAD",
+            predicted_pattern="Edge-Ring",
+            step_id="ETCH_MAIN",
+            tool_id="ETCH-03",
+            chamber_id="CH-B",
+            reason="视觉误判",
+        )
+
+    # Pin explicit updated_at ordering so the 4 Donut rows sit strictly at ranks #33..#36 (past old limit=30)
+    with pool_sdb._session() as conn:
+        for i, aid in enumerate(donut_ids, start=1):
+            ts = f"2026-12-20T00:{i:02d}:00+00:00"
+            conn.execute("UPDATE analyses SET created_at = ?, updated_at = ? WHERE analysis_id = ?", (ts, ts, aid))
+        for i in range(1, 33):
+            ts = f"2026-12-25T01:{i:02d}:00+00:00"
+            conn.execute(
+                "UPDATE analyses SET created_at = ?, updated_at = ? WHERE analysis_id = ?",
+                (ts, ts, f"YMS-NEW-RING-{i:02d}"),
+            )
+
+    # Direct RAG pitfall retrieval also sees older Donut pitfalls beyond #30
+    direct_pitfalls = search_rejected_pitfalls(
+        query="Donut SCAN-04 STAGE-1",
+        defect_type="Donut",
+        sqlite_store=pool_sdb,
+        top_k=2,
+    )
+    assert len(direct_pitfalls) == 2
+    assert all(p["defect_type"] == "Donut" for p in direct_pitfalls)
+
+    # Replay with limit=50 covers all 36 bad cases and injects Donut pitfalls for all 4 older items
+    replay_36 = run_bad_case_replay(pool_sdb, missing_ddb, pool_cfg, limit=50)
+    assert replay_36["total_bad_cases"] == 36
+    assert replay_36["pitfall_injected_count"] == 36
+    assert replay_36["pitfall_injection_rate"] == 1.0
+    by_id_36 = {it["analysis_id"]: it for it in replay_36["items"]}
+    expected_donut_eids = {f"PITFALL-{aid.removeprefix('YMS-')}" for aid in donut_ids}
+    for aid in donut_ids:
+        assert by_id_36[aid]["pitfall_injected"] is True
+        assert by_id_36[aid]["pitfall_evidence_ids"]
+        assert set(by_id_36[aid]["pitfall_evidence_ids"]).issubset(expected_donut_eids)
+
+    # 3. Write -> Read-Back via FastAPI endpoint: reject a new Scratch analysis & verify API replay sees all 37
+    monkeypatch.setattr(main_mod, "get_settings", lambda: pool_cfg)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: pool_sdb)
+    monkeypatch.setattr(main_mod.YmsDuckDBStore, "from_settings", lambda _cfg=None: missing_ddb)
+    client = TestClient(app)
+
+    pool_sdb.save_analysis(
+        analysis_id="YMS-SCRATCH-37",
+        wafer_id="W-SCRATCH-37",
+        lot_id="CUSTOM_UPLOAD",
+        vision_route="onnx_only",
+        final_pattern="Scratch",
+        yield_pct=77.5,
+        status="pending_review",
+        report={
+            "defect_pattern": "Scratch",
+            "executive_summary": "CMP-01 PLATEN-2 划伤误判",
+            "root_cause_hypotheses": [{"step_id": "CMP_POLISH", "tool_id": "CMP-01", "chamber_id": "PLATEN-2"}],
+        },
+        trace=[],
+        usage={},
+    )
+    rej_resp = client.post(
+        "/api/yms/analyses/YMS-SCRATCH-37/review",
+        json={"decision": "rejected", "rejection_reason": "视觉误判", "reviewer_note": "实为随机颗粒"},
+    )
+    assert rej_resp.status_code == 200
+
+    api_replay = client.get("/api/yms/analyses/bad-cases/replay?limit=50")
+    assert api_replay.status_code == 200
+    api_body = api_replay.json()
+    assert api_body["total_bad_cases"] == 37
+    assert api_body["pitfall_injected_count"] == 37
+    api_by_id = {it["analysis_id"]: it for it in api_body["items"]}
+    assert "PITFALL-SCRATCH-37" in api_by_id["YMS-SCRATCH-37"]["pitfall_evidence_ids"]
+    for aid in donut_ids:
+        assert api_by_id[aid]["pitfall_injected"] is True
+        assert set(api_by_id[aid]["pitfall_evidence_ids"]).issubset(expected_donut_eids)
+

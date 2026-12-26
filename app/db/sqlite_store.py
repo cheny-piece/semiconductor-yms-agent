@@ -135,6 +135,13 @@ class YmsSqliteStore:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS verified_case_analyses (
+                    case_id TEXT NOT NULL,
+                    analysis_id TEXT NOT NULL,
+                    linked_at TEXT NOT NULL,
+                    PRIMARY KEY (case_id, analysis_id)
+                );
+
                 CREATE TABLE IF NOT EXISTS fdc_case_archive (
                     chunk_id TEXT PRIMARY KEY,
                     title TEXT NOT NULL,
@@ -163,6 +170,8 @@ class YmsSqliteStore:
                     ON verified_cases(analysis_id, status, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_verified_cases_status_hits
                     ON verified_cases(status, hit_count DESC, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_vca_analysis_id
+                    ON verified_case_analyses(analysis_id);
                 CREATE INDEX IF NOT EXISTS idx_fdc_archive_status_updated
                     ON fdc_case_archive(status, updated_at DESC);
                 """
@@ -178,6 +187,130 @@ class YmsSqliteStore:
                     conn.execute(col_sql)
                 except sqlite3.OperationalError:
                     pass
+            self._backfill_verified_case_links(conn)
+
+    def _backfill_verified_case_links(self, conn: sqlite3.Connection) -> None:
+        """Idempotently backfill verified_case_analyses for legacy DBs with merged cases."""
+        vc_rows = conn.execute(
+            """
+            SELECT case_id, analysis_id, defect_pattern,
+                   COALESCE(root_step, '') AS root_step,
+                   COALESCE(root_tool, '') AS root_tool,
+                   COALESCE(root_chamber, '') AS root_chamber,
+                   COALESCE(NULLIF(TRIM(status), ''), 'active') AS status,
+                   created_at
+            FROM verified_cases
+            ORDER BY CASE WHEN COALESCE(NULLIF(TRIM(status), ''), 'active') = 'active' THEN 0 ELSE 1 END,
+                     created_at DESC
+            """
+        ).fetchall()
+        if not vc_rows:
+            return
+
+        now = _utc_now()
+        sig_to_case: dict[tuple[str, str, str, str], str] = {}
+        aid_to_case: dict[str, str] = {}
+        for vc in vc_rows:
+            cid = str(vc["case_id"])
+            aid = str(vc["analysis_id"] or "").strip()
+            sig = (
+                str(vc["defect_pattern"] or ""),
+                str(vc["root_step"] or ""),
+                str(vc["root_tool"] or ""),
+                str(vc["root_chamber"] or ""),
+            )
+            if sig not in sig_to_case:
+                sig_to_case[sig] = cid
+            if aid:
+                aid_to_case.setdefault(aid, cid)
+                ana = conn.execute(
+                    "SELECT status FROM analyses WHERE analysis_id = ?",
+                    (aid,),
+                ).fetchone()
+                if ana is None or str(ana["status"] or "") == "confirmed":
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO verified_case_analyses (case_id, analysis_id, linked_at)
+                        VALUES (?, ?, ?)
+                        """,
+                        (cid, aid, str(vc["created_at"] or now)),
+                    )
+
+        confirmed_rows = conn.execute(
+            """
+            SELECT analysis_id, final_pattern, report_json, updated_at, created_at
+            FROM analyses
+            WHERE status = 'confirmed'
+            """
+        ).fetchall()
+        for cr in confirmed_rows:
+            aid = str(cr["analysis_id"])
+            c_rep = _safe_json_loads(cr["report_json"], dict, dict)
+            c_sig = _extract_case_signature(c_rep, str(cr["final_pattern"] or ""))
+            target_cid = sig_to_case.get(c_sig) or aid_to_case.get(aid)
+            if target_cid:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO verified_case_analyses (case_id, analysis_id, linked_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (target_cid, aid, str(cr["updated_at"] or cr["created_at"] or now)),
+                )
+
+    def _seed_missing_case_links_conn(
+        self,
+        conn: sqlite3.Connection,
+        case_id: str,
+        sig: tuple[str, str, str, str],
+        owner_analysis_id: str,
+        now: str,
+        *,
+        exclude_analysis_id: str | None = None,
+    ) -> None:
+        """Lazily populate verified_case_analyses if a case row was inserted without link rows."""
+        has_links = (
+            conn.execute(
+                "SELECT 1 FROM verified_case_analyses WHERE case_id = ? LIMIT 1",
+                (case_id,),
+            ).fetchone()
+            is not None
+        )
+        if has_links:
+            return
+        owner_clean = owner_analysis_id.strip()
+        if owner_clean and owner_clean != exclude_analysis_id:
+            owner_row = conn.execute(
+                "SELECT status FROM analyses WHERE analysis_id = ?",
+                (owner_clean,),
+            ).fetchone()
+            if owner_row is None or str(owner_row["status"] or "") == "confirmed":
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO verified_case_analyses (case_id, analysis_id, linked_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (case_id, owner_clean, now),
+                )
+        confirmed_rows = conn.execute(
+            """
+            SELECT analysis_id, final_pattern, report_json
+            FROM analyses
+            WHERE status = 'confirmed'
+            """
+        ).fetchall()
+        for cr in confirmed_rows:
+            aid = str(cr["analysis_id"])
+            if exclude_analysis_id and aid == exclude_analysis_id:
+                continue
+            c_rep = _safe_json_loads(cr["report_json"], dict, dict)
+            if _extract_case_signature(c_rep, str(cr["final_pattern"] or "")) == sig:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO verified_case_analyses (case_id, analysis_id, linked_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (case_id, aid, now),
+                )
 
     def is_ready(self) -> bool:
         try:
@@ -284,11 +417,36 @@ class YmsSqliteStore:
                     now,
                 ),
             )
+            if status != "confirmed":
+                conn.execute(
+                    "DELETE FROM verified_case_analyses WHERE analysis_id = ?",
+                    (analysis_id,),
+                )
 
     def get_analysis(self, analysis_id: str) -> dict[str, Any] | None:
         with self._session() as conn:
             row = conn.execute(
-                "SELECT * FROM analyses WHERE analysis_id = ?", (analysis_id,)
+                """
+                SELECT a.*,
+                       (
+                           SELECT vc.case_id FROM verified_cases vc
+                           WHERE a.status = 'confirmed'
+                             AND (
+                                 vc.analysis_id = a.analysis_id
+                                 OR EXISTS (
+                                     SELECT 1 FROM verified_case_analyses vca
+                                     WHERE vca.case_id = vc.case_id
+                                       AND vca.analysis_id = a.analysis_id
+                                 )
+                             )
+                           ORDER BY CASE WHEN COALESCE(NULLIF(TRIM(vc.status), ''), 'active') = 'active' THEN 0 ELSE 1 END,
+                                    vc.created_at DESC
+                           LIMIT 1
+                       ) AS linked_case_id
+                FROM analyses a
+                WHERE a.analysis_id = ?
+                """,
+                (analysis_id,),
             ).fetchone()
             if row is None:
                 return None
@@ -311,8 +469,17 @@ class YmsSqliteStore:
                    a.report_json, a.created_at,
                    (
                        SELECT vc.case_id FROM verified_cases vc
-                       WHERE a.status = 'confirmed' AND vc.analysis_id = a.analysis_id
-                       ORDER BY CASE WHEN vc.status = 'active' THEN 0 ELSE 1 END, vc.created_at DESC
+                       WHERE a.status = 'confirmed'
+                         AND (
+                             vc.analysis_id = a.analysis_id
+                             OR EXISTS (
+                                 SELECT 1 FROM verified_case_analyses vca
+                                 WHERE vca.case_id = vc.case_id
+                                   AND vca.analysis_id = a.analysis_id
+                             )
+                         )
+                       ORDER BY CASE WHEN COALESCE(NULLIF(TRIM(vc.status), ''), 'active') = 'active' THEN 0 ELSE 1 END,
+                                vc.created_at DESC
                        LIMIT 1
                    ) AS linked_case_id
             FROM analyses a
@@ -532,8 +699,33 @@ class YmsSqliteStore:
                 if existing is not None:
                     case_id = str(existing["case_id"])
                     merged = True
-                    already_counted = was_confirmed and str(existing["analysis_id"] or "") == analysis_id
+                    sig_tuple = (defect_pat, r_step, r_tool, r_chamber)
+                    self._seed_missing_case_links_conn(
+                        conn,
+                        case_id,
+                        sig_tuple,
+                        str(existing["analysis_id"] or ""),
+                        now,
+                        exclude_analysis_id=None if was_confirmed else analysis_id,
+                    )
+                    already_linked = (
+                        conn.execute(
+                            "SELECT 1 FROM verified_case_analyses WHERE case_id = ? AND analysis_id = ?",
+                            (case_id, analysis_id),
+                        ).fetchone()
+                        is not None
+                    )
+                    already_counted = already_linked or (
+                        was_confirmed and str(existing["analysis_id"] or "") == analysis_id
+                    )
                     if already_counted:
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO verified_case_analyses (case_id, analysis_id, linked_at)
+                            VALUES (?, ?, ?)
+                            """,
+                            (case_id, analysis_id, now),
+                        )
                         conn.execute(
                             """
                             UPDATE verified_cases
@@ -545,44 +737,101 @@ class YmsSqliteStore:
                         )
                     else:
                         conn.execute(
+                            "DELETE FROM verified_case_analyses WHERE analysis_id = ? AND case_id != ?",
+                            (analysis_id, case_id),
+                        )
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO verified_case_analyses (case_id, analysis_id, linked_at)
+                            VALUES (?, ?, ?)
+                            """,
+                            (case_id, analysis_id, now),
+                        )
+                        linked_cnt = int(
+                            conn.execute(
+                                "SELECT COUNT(*) AS cnt FROM verified_case_analyses WHERE case_id = ?",
+                                (case_id,),
+                            ).fetchone()["cnt"]
+                        )
+                        new_hits = max(1, linked_cnt)
+                        conn.execute(
                             """
                             UPDATE verified_cases
-                            SET hit_count = COALESCE(hit_count, 1) + 1,
+                            SET hit_count = ?,
                                 summary = ?,
                                 corrective_action = ?,
                                 analysis_id = ?
                             WHERE case_id = ?
                             """,
-                            (summary_txt, corr_txt, analysis_id, case_id),
+                            (new_hits, summary_txt, corr_txt, analysis_id, case_id),
                         )
                 else:
                     revoked_own = conn.execute(
                         """
                         SELECT case_id FROM verified_cases
                         WHERE status = 'revoked'
-                          AND analysis_id = ?
+                          AND (
+                              analysis_id = ?
+                              OR EXISTS (
+                                  SELECT 1 FROM verified_case_analyses vca
+                                  WHERE vca.case_id = verified_cases.case_id
+                                    AND vca.analysis_id = ?
+                              )
+                          )
                           AND defect_pattern = ?
                           AND COALESCE(root_step, '') = ?
                           AND COALESCE(root_tool, '') = ?
                           AND COALESCE(root_chamber, '') = ?
                         ORDER BY created_at DESC LIMIT 1
                         """,
-                        (analysis_id, defect_pat, r_step, r_tool, r_chamber),
+                        (analysis_id, analysis_id, defect_pat, r_step, r_tool, r_chamber),
                     ).fetchone()
                     if revoked_own is not None:
                         case_id = str(revoked_own["case_id"])
+                        conn.execute(
+                            "DELETE FROM verified_case_analyses WHERE analysis_id = ? AND case_id != ?",
+                            (analysis_id, case_id),
+                        )
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO verified_case_analyses (case_id, analysis_id, linked_at)
+                            VALUES (?, ?, ?)
+                            """,
+                            (case_id, analysis_id, now),
+                        )
+                        # Remove any non-confirmed stale links on this restored case and compute exact hit_count
+                        conn.execute(
+                            """
+                            DELETE FROM verified_case_analyses
+                            WHERE case_id = ?
+                              AND analysis_id IN (
+                                  SELECT analysis_id FROM analyses WHERE status != 'confirmed'
+                              )
+                            """,
+                            (case_id,),
+                        )
+                        restored_hits = max(
+                            1,
+                            int(
+                                conn.execute(
+                                    "SELECT COUNT(*) AS cnt FROM verified_case_analyses WHERE case_id = ?",
+                                    (case_id,),
+                                ).fetchone()["cnt"]
+                            ),
+                        )
                         conn.execute(
                             """
                             UPDATE verified_cases
                             SET status = 'active',
                                 revoked_reason = NULL,
                                 revoked_at = NULL,
-                                hit_count = 1,
+                                hit_count = ?,
                                 summary = ?,
-                                corrective_action = ?
+                                corrective_action = ?,
+                                analysis_id = ?
                             WHERE case_id = ?
                             """,
-                            (summary_txt, corr_txt, case_id),
+                            (restored_hits, summary_txt, corr_txt, analysis_id, case_id),
                         )
                     else:
                         case_id = f"CASE-{uuid.uuid4().hex[:6].upper()}"
@@ -605,9 +854,20 @@ class YmsSqliteStore:
                                 now,
                             ),
                         )
+                        conn.execute(
+                            "DELETE FROM verified_case_analyses WHERE analysis_id = ?",
+                            (analysis_id,),
+                        )
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO verified_case_analyses (case_id, analysis_id, linked_at)
+                            VALUES (?, ?, ?)
+                            """,
+                            (case_id, analysis_id, now),
+                        )
             else:
-                # Rejecting an analysis must clean up any active verified_cases it backed so RAG
-                # never retrieves conflicting CASE-* and PITFALL-* records simultaneously.
+                # Rejecting an analysis must remove its case links and clean up any active verified_cases
+                # it backed so RAG never retrieves conflicting CASE-* and PITFALL-* records simultaneously.
                 if was_confirmed:
                     active_targets = conn.execute(
                         """
@@ -616,9 +876,14 @@ class YmsSqliteStore:
                                COALESCE(root_tool, '') AS root_tool,
                                COALESCE(root_chamber, '') AS root_chamber
                         FROM verified_cases
-                        WHERE status = 'active'
+                        WHERE COALESCE(NULLIF(TRIM(status), ''), 'active') = 'active'
                           AND (
                                 analysis_id = ?
+                                OR EXISTS (
+                                    SELECT 1 FROM verified_case_analyses vca
+                                    WHERE vca.case_id = verified_cases.case_id
+                                      AND vca.analysis_id = ?
+                                )
                                 OR (
                                     defect_pattern = ?
                                     AND COALESCE(root_step, '') = ?
@@ -628,7 +893,7 @@ class YmsSqliteStore:
                               )
                         ORDER BY created_at DESC
                         """,
-                        (analysis_id, defect_pat, r_step, r_tool, r_chamber),
+                        (analysis_id, analysis_id, defect_pat, r_step, r_tool, r_chamber),
                     ).fetchall()
                 else:
                     active_targets = conn.execute(
@@ -638,11 +903,41 @@ class YmsSqliteStore:
                                COALESCE(root_tool, '') AS root_tool,
                                COALESCE(root_chamber, '') AS root_chamber
                         FROM verified_cases
-                        WHERE status = 'active' AND analysis_id = ?
+                        WHERE COALESCE(NULLIF(TRIM(status), ''), 'active') = 'active'
+                          AND (
+                              analysis_id = ?
+                              OR EXISTS (
+                                  SELECT 1 FROM verified_case_analyses vca
+                                  WHERE vca.case_id = verified_cases.case_id
+                                    AND vca.analysis_id = ?
+                              )
+                          )
                         ORDER BY created_at DESC
                         """,
-                        (analysis_id,),
+                        (analysis_id, analysis_id),
                     ).fetchall()
+
+                revoked_targets = conn.execute(
+                    """
+                    SELECT case_id, analysis_id
+                    FROM verified_cases
+                    WHERE status = 'revoked'
+                      AND (
+                          analysis_id = ?
+                          OR EXISTS (
+                              SELECT 1 FROM verified_case_analyses vca
+                              WHERE vca.case_id = verified_cases.case_id
+                                AND vca.analysis_id = ?
+                          )
+                      )
+                    """,
+                    (analysis_id, analysis_id),
+                ).fetchall()
+
+                conn.execute(
+                    "DELETE FROM verified_case_analyses WHERE analysis_id = ?",
+                    (analysis_id,),
+                )
 
                 if active_targets:
                     remaining_confirmed_rows = conn.execute(
@@ -666,21 +961,40 @@ class YmsSqliteStore:
                     )
                     for target in active_targets:
                         t_cid = str(target["case_id"])
-                        t_hits = max(1, int(target["hit_count"] or 1))
                         t_sig = (
                             str(target["defect_pattern"] or ""),
                             str(target["root_step"] or ""),
                             str(target["root_tool"] or ""),
                             str(target["root_chamber"] or ""),
                         )
-                        remaining_ids = sig_to_confirmed.get(t_sig, [])
-                        if t_hits > 1 and remaining_ids:
-                            new_hits = min(t_hits - 1, len(remaining_ids))
-                            next_aid = (
-                                remaining_ids[0]
-                                if str(target["analysis_id"] or "") == analysis_id
-                                else str(target["analysis_id"] or remaining_ids[0])
+                        linked_remaining = [
+                            str(r["analysis_id"])
+                            for r in conn.execute(
+                                """
+                                SELECT vca.analysis_id
+                                FROM verified_case_analyses vca
+                                JOIN analyses a ON a.analysis_id = vca.analysis_id
+                                WHERE vca.case_id = ? AND a.status = 'confirmed' AND a.analysis_id != ?
+                                ORDER BY a.updated_at DESC, a.created_at DESC
+                                """,
+                                (t_cid, analysis_id),
+                            ).fetchall()
+                        ]
+                        remaining_ids = list(
+                            dict.fromkeys(linked_remaining + sig_to_confirmed.get(t_sig, []))
+                        )
+                        for rem_aid in remaining_ids:
+                            conn.execute(
+                                """
+                                INSERT OR IGNORE INTO verified_case_analyses (case_id, analysis_id, linked_at)
+                                VALUES (?, ?, ?)
+                                """,
+                                (t_cid, rem_aid, now),
                             )
+                        if remaining_ids:
+                            new_hits = len(remaining_ids)
+                            cur_owner = str(target["analysis_id"] or "")
+                            next_aid = cur_owner if (cur_owner and cur_owner in remaining_ids) else remaining_ids[0]
                             conn.execute(
                                 """
                                 UPDATE verified_cases
@@ -699,6 +1013,27 @@ class YmsSqliteStore:
                                 (revoke_note, now, t_cid),
                             )
                             revoked_case_ids.append(t_cid)
+
+                for rev_t in revoked_targets:
+                    r_cid = str(rev_t["case_id"])
+                    rem_rows = conn.execute(
+                        """
+                        SELECT vca.analysis_id
+                        FROM verified_case_analyses vca
+                        JOIN analyses a ON a.analysis_id = vca.analysis_id
+                        WHERE vca.case_id = ? AND a.status = 'confirmed' AND a.analysis_id != ?
+                        ORDER BY a.updated_at DESC, a.created_at DESC
+                        """,
+                        (r_cid, analysis_id),
+                    ).fetchall()
+                    if rem_rows:
+                        rem_ids = [str(r["analysis_id"]) for r in rem_rows]
+                        cur_owner = str(rev_t["analysis_id"] or "")
+                        next_aid = cur_owner if (cur_owner and cur_owner in rem_ids) else rem_ids[0]
+                        conn.execute(
+                            "UPDATE verified_cases SET hit_count = ?, analysis_id = ? WHERE case_id = ?",
+                            (max(1, len(rem_ids)), next_aid, r_cid),
+                        )
             conn.execute("COMMIT")
         except Exception:
             try:
@@ -846,15 +1181,39 @@ class YmsSqliteStore:
                 raise KeyError(f"Case '{case_id}' not found.")
 
             backing_aid = str(row["analysis_id"] or "").strip()
-            if backing_aid:
-                ana_row = conn.execute(
-                    "SELECT status FROM analyses WHERE analysis_id = ?",
-                    (backing_aid,),
-                ).fetchone()
-                if ana_row is not None and str(ana_row["status"] or "") == "rejected":
+            linked_aids = [
+                str(r["analysis_id"]).strip()
+                for r in conn.execute(
+                    "SELECT analysis_id FROM verified_case_analyses WHERE case_id = ?",
+                    (case_id,),
+                ).fetchall()
+                if str(r["analysis_id"] or "").strip()
+            ]
+            candidate_aids = list(dict.fromkeys(([backing_aid] if backing_aid else []) + linked_aids))
+            confirmed_ids: list[str] = []
+            rejected_ids: list[str] = []
+            if candidate_aids:
+                placeholders = ",".join("?" for _ in candidate_aids)
+                ana_rows = conn.execute(
+                    f"""
+                    SELECT analysis_id, status
+                    FROM analyses
+                    WHERE analysis_id IN ({placeholders})
+                    ORDER BY updated_at DESC, created_at DESC
+                    """,
+                    candidate_aids,
+                ).fetchall()
+                for ar in ana_rows:
+                    st = str(ar["status"] or "")
+                    aid_str = str(ar["analysis_id"])
+                    if st == "confirmed":
+                        confirmed_ids.append(aid_str)
+                    elif st == "rejected":
+                        rejected_ids.append(aid_str)
+                if not confirmed_ids and rejected_ids:
                     conn.execute("ROLLBACK")
                     raise ReviewStateError(
-                        f"案例 {case_id} 关联的分析 {backing_aid} 已被人工驳回（已写入避坑记忆 PITFALL-*），"
+                        f"案例 {case_id} 关联的分析 {rejected_ids[0]} 已被人工驳回（已写入避坑记忆 PITFALL-*），"
                         "不允许直接恢复以防记忆污染；请先在审阅队列重新确认该分析。"
                     )
 
@@ -884,14 +1243,44 @@ class YmsSqliteStore:
                     f"不允许重复恢复 {case_id} 以防案例库冲突。"
                 )
 
-            conn.execute(
-                """
-                UPDATE verified_cases
-                SET status = 'active', revoked_reason = NULL, revoked_at = NULL
-                WHERE case_id = ?
-                """,
-                (case_id,),
-            )
+            if rejected_ids:
+                placeholders = ",".join("?" for _ in rejected_ids)
+                conn.execute(
+                    f"DELETE FROM verified_case_analyses WHERE case_id = ? AND analysis_id IN ({placeholders})",
+                    [case_id, *rejected_ids],
+                )
+            if confirmed_ids:
+                now_restore = _utc_now()
+                for c_aid in confirmed_ids:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO verified_case_analyses (case_id, analysis_id, linked_at)
+                        VALUES (?, ?, ?)
+                        """,
+                        (case_id, c_aid, now_restore),
+                    )
+                next_owner = backing_aid if backing_aid in confirmed_ids else confirmed_ids[0]
+                conn.execute(
+                    """
+                    UPDATE verified_cases
+                    SET status = 'active',
+                        revoked_reason = NULL,
+                        revoked_at = NULL,
+                        hit_count = ?,
+                        analysis_id = ?
+                    WHERE case_id = ?
+                    """,
+                    (max(1, len(confirmed_ids)), next_owner, case_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE verified_cases
+                    SET status = 'active', revoked_reason = NULL, revoked_at = NULL
+                    WHERE case_id = ?
+                    """,
+                    (case_id,),
+                )
             updated = conn.execute("SELECT * FROM verified_cases WHERE case_id = ?", (case_id,)).fetchone()
             conn.execute("COMMIT")
             return dict(updated)

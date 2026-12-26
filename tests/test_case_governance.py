@@ -257,3 +257,161 @@ def test_rejecting_confirmed_analysis_revokes_or_decrements_case_and_blocks_fast
     view_jsx = (project_root / "frontend" / "src" / "components" / "YmsCaseKnowledgeView.jsx").read_text(encoding="utf-8")
     assert "revoked_case_ids" in view_jsx
     assert 'a.status !== "fast_pass"' in view_jsx
+
+
+def test_round67_p1_23_merged_case_idempotent_hits_linked_case_id_and_legacy_backfill(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    import json
+    import sqlite3
+
+    db_path = tmp_path / "round67_merged_cases.db"
+    store = YmsSqliteStore(db_path)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: store)
+    client = TestClient(app)
+
+    # 1. Happy path + Write -> Read-Back: merge 3 distinct analyses into one CASE-* and verify all 3 keep linked_case_id
+    for aid, summary in (
+        ("ANA-M-01", "ETCH-03/CH-B 聚焦环磨损 #1"),
+        ("ANA-M-02", "ETCH-03/CH-B 聚焦环磨损 #2"),
+        ("ANA-M-03", "ETCH-03/CH-B 聚焦环磨损 #3"),
+    ):
+        _seed_analysis(store, aid, summary)
+
+    r1 = client.post("/api/yms/analyses/ANA-M-01/review", json={"decision": "confirmed"})
+    r2 = client.post("/api/yms/analyses/ANA-M-02/review", json={"decision": "confirmed"})
+    r3 = client.post("/api/yms/analyses/ANA-M-03/review", json={"decision": "confirmed"})
+    assert r1.status_code == 200 and r2.status_code == 200 and r3.status_code == 200
+    case_id = r1.json()["case_id"]
+    assert case_id is not None
+    assert r2.json()["case_id"] == case_id and r2.json()["merged"] is True
+    assert r3.json()["case_id"] == case_id and r3.json()["merged"] is True
+
+    active_cases = client.get("/api/yms/cases?status=active").json()["cases"]
+    assert len(active_cases) == 1
+    assert active_cases[0]["hit_count"] == 3
+
+    # Every merged analysis (including older ANA-M-01 & ANA-M-02, not just latest ANA-M-03) preserves linked_case_id
+    confirmed_list = client.get("/api/yms/analyses?status=confirmed&limit=20").json()["analyses"]
+    by_aid = {row["analysis_id"]: row for row in confirmed_list}
+    for aid in ("ANA-M-01", "ANA-M-02", "ANA-M-03"):
+        assert by_aid[aid]["linked_case_id"] == case_id
+        detail = client.get(f"/api/yms/analyses/{aid}").json()
+        assert detail["linked_case_id"] == case_id
+
+    # 2. Boundary / Anti-inflation: alternating sequential & concurrent re-confirmations must NEVER inflate hit_count
+    for repeat_aid in ("ANA-M-01", "ANA-M-02", "ANA-M-01", "ANA-M-03", "ANA-M-02"):
+        rep_resp = client.post(f"/api/yms/analyses/{repeat_aid}/review", json={"decision": "confirmed"})
+        assert rep_resp.status_code == 200
+        assert rep_resp.json()["case_id"] == case_id
+    assert store.list_verified_cases(status="active")[0]["hit_count"] == 3
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futs = [
+            pool.submit(store.submit_review, aid, "confirmed")
+            for aid in ("ANA-M-01", "ANA-M-02", "ANA-M-03", "ANA-M-01", "ANA-M-02", "ANA-M-03")
+        ]
+        for f in futs:
+            res = f.result()
+            assert res["case_id"] == case_id
+    assert store.list_verified_cases(status="active")[0]["hit_count"] == 3
+
+    # 3. Partial rejection, re-confirmation, and manual revoke/restore consistency
+    rej1 = client.post(
+        "/api/yms/analyses/ANA-M-01/review",
+        json={"decision": "rejected", "rejection_reason": "视觉误判"},
+    )
+    assert rej1.status_code == 200 and rej1.json()["revoked_case_ids"] == []
+    assert store.list_verified_cases(status="active")[0]["hit_count"] == 2
+    assert client.get("/api/yms/analyses/ANA-M-01").json()["linked_case_id"] is None
+    assert client.get("/api/yms/analyses/ANA-M-02").json()["linked_case_id"] == case_id
+    assert client.get("/api/yms/analyses/ANA-M-03").json()["linked_case_id"] == case_id
+
+    # Re-confirming ANA-M-01 brings hit_count back to 3 cleanly
+    reconf1 = client.post("/api/yms/analyses/ANA-M-01/review", json={"decision": "confirmed"})
+    assert reconf1.status_code == 200 and reconf1.json()["case_id"] == case_id
+    assert store.list_verified_cases(status="active")[0]["hit_count"] == 3
+    assert client.get("/api/yms/analyses/ANA-M-01").json()["linked_case_id"] == case_id
+
+    # Manual revoke + re-confirming older ANA-M-01 restores the SAME case (no duplicate CASE-*) with hit_count == 3
+    assert client.post(f"/api/yms/cases/{case_id}/revoke", json={"reason": "暂停排查"}).status_code == 200
+    reconf_after_rev = client.post("/api/yms/analyses/ANA-M-01/review", json={"decision": "confirmed"})
+    assert reconf_after_rev.status_code == 200
+    assert reconf_after_rev.json()["case_id"] == case_id
+    assert store.get_verified_case_counts() == {"active_count": 1, "revoked_count": 0}
+    assert store.list_verified_cases(status="active")[0]["hit_count"] == 3
+
+    # Manual revoke -> reject ANA-M-03 while ANA-M-01 & ANA-M-02 remain confirmed -> restore succeeds with hit_count == 2
+    assert client.post(f"/api/yms/cases/{case_id}/revoke", json={"reason": "复查中"}).status_code == 200
+    assert client.post(
+        "/api/yms/analyses/ANA-M-03/review",
+        json={"decision": "rejected", "rejection_reason": "共性归因偏差"},
+    ).status_code == 200
+    restore_ok = client.post(f"/api/yms/cases/{case_id}/restore")
+    assert restore_ok.status_code == 200
+    restored_case = restore_ok.json()["case"]
+    assert restored_case["status"] == "active"
+    assert restored_case["hit_count"] == 2
+    assert restored_case["analysis_id"] in {"ANA-M-01", "ANA-M-02"}
+
+    # Negative: rejecting all remaining confirmed analyses auto-revokes case and blocks direct restore (409)
+    assert client.post("/api/yms/analyses/ANA-M-01/review", json={"decision": "rejected", "rejection_reason": "误判"}).status_code == 200
+    rej_final = client.post("/api/yms/analyses/ANA-M-02/review", json={"decision": "rejected", "rejection_reason": "误判"})
+    assert rej_final.status_code == 200
+    assert rej_final.json()["revoked_case_ids"] == [case_id]
+    assert client.post(f"/api/yms/cases/{case_id}/restore").status_code == 409
+
+    # 4. Legacy DB migration backfill: pre-Round-67 DB without verified_case_analyses recovers old linked_case_id & idempotency
+    legacy_db = tmp_path / "legacy_pre_r67.db"
+    rep_json = json.dumps(
+        {
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "legacy merged summary",
+            "root_cause_hypotheses": [{"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}],
+            "eight_d_draft": {"d5_corrective_actions": ["更换聚焦环"]},
+        },
+        ensure_ascii=False,
+    )
+    with sqlite3.connect(str(legacy_db)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE analyses (
+                analysis_id TEXT PRIMARY KEY, wafer_id TEXT, lot_id TEXT, vision_route TEXT,
+                final_pattern TEXT, yield_pct REAL, status TEXT NOT NULL, rejection_reason TEXT,
+                reviewer_note TEXT, report_json TEXT NOT NULL, trace_json TEXT NOT NULL,
+                usage_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE verified_cases (
+                case_id TEXT PRIMARY KEY, analysis_id TEXT NOT NULL, defect_pattern TEXT NOT NULL,
+                root_step TEXT, root_tool TEXT, root_chamber TEXT, summary TEXT NOT NULL,
+                corrective_action TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active',
+                revoked_reason TEXT, revoked_at TEXT, hit_count INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+        for aid, ts in (("LEG-01", "2026-12-20T01:00:00+00:00"), ("LEG-02", "2026-12-20T02:00:00+00:00")):
+            conn.execute(
+                "INSERT INTO analyses VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (aid, "W-LEG", "LOT-LEG", "onnx_only", "Edge-Ring", 80.0, "confirmed", None, None, rep_json, "[]", "{}", ts, ts),
+            )
+        # Legacy DB only stored latest analysis_id='LEG-02' with hit_count=2
+        conn.execute(
+            "INSERT INTO verified_cases VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("CASE-LEG01", "LEG-02", "Edge-Ring", "ETCH_MAIN", "ETCH-03", "CH-B", "legacy", "fix", "active", None, None, 2, "2026-12-20T01:00:00+00:00"),
+        )
+        conn.commit()
+
+    legacy_store = YmsSqliteStore(legacy_db)
+    leg_list = {r["analysis_id"]: r for r in legacy_store.list_recent_analyses(limit=10)}
+    assert leg_list["LEG-01"]["linked_case_id"] == "CASE-LEG01"
+    assert leg_list["LEG-02"]["linked_case_id"] == "CASE-LEG01"
+    assert legacy_store.get_analysis("LEG-01")["linked_case_id"] == "CASE-LEG01"
+
+    # Re-confirming LEG-01 on migrated DB must be idempotent (hit_count stays 2, not 3)
+    leg_reconf = legacy_store.submit_review("LEG-01", decision="confirmed")
+    assert leg_reconf["case_id"] == "CASE-LEG01"
+    assert legacy_store.list_verified_cases(status="active")[0]["hit_count"] == 2
+
