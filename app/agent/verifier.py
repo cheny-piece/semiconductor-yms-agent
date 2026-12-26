@@ -133,13 +133,17 @@ def verify_report(
     except ValidationError as exc:
         return None, [f"Schema validation error: {err['loc']} - {err['msg']}" for err in exc.errors()]
 
-    if not parsed.defect_pattern.strip():
+    parsed.defect_pattern = parsed.defect_pattern.strip()
+    parsed.executive_summary = parsed.executive_summary.strip()
+    parsed.eight_d_draft.d2_problem = parsed.eight_d_draft.d2_problem.strip()
+    parsed.eight_d_draft.d4_root_cause = parsed.eight_d_draft.d4_root_cause.strip()
+    if not parsed.defect_pattern:
         errors.append("defect_pattern must be non-empty.")
-    if not parsed.executive_summary.strip():
+    if not parsed.executive_summary:
         errors.append("executive_summary must be non-empty.")
-    if not parsed.eight_d_draft.d2_problem.strip():
+    if not parsed.eight_d_draft.d2_problem:
         errors.append("eight_d_draft.d2_problem must be non-empty.")
-    if not parsed.eight_d_draft.d4_root_cause.strip():
+    if not parsed.eight_d_draft.d4_root_cause:
         errors.append("eight_d_draft.d4_root_cause must be non-empty.")
     for field_name in ("d3_containment", "d5_corrective_actions", "d6_verification"):
         items = getattr(parsed.eight_d_draft, field_name)
@@ -149,9 +153,19 @@ def verify_report(
         else:
             setattr(parsed.eight_d_draft, field_name, cleaned_items)
 
+    parsed.cited_evidence_ids = list(
+        dict.fromkeys(str(eid).strip() for eid in parsed.cited_evidence_ids if str(eid).strip())
+    )
     all_cited = set(parsed.cited_evidence_ids)
     for idx, hyp in enumerate(parsed.root_cause_hypotheses):
-        if not hyp.rationale.strip():
+        hyp.step_id = hyp.step_id.strip()
+        hyp.tool_id = hyp.tool_id.strip()
+        hyp.chamber_id = hyp.chamber_id.strip()
+        hyp.rationale = hyp.rationale.strip()
+        hyp.evidence_ids = list(
+            dict.fromkeys(str(eid).strip() for eid in hyp.evidence_ids if str(eid).strip())
+        )
+        if not hyp.rationale:
             errors.append(f"root_cause_hypotheses[{idx}].rationale must be non-empty.")
         all_cited.update(hyp.evidence_ids)
 

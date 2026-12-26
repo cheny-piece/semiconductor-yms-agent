@@ -379,6 +379,28 @@ async def stream_yms_analysis(
         }
         wafer_routing = []
     trace.append({"node": "commonality_engine", "data": commonality})
+    compact_routing = [
+        {
+            "step_seq": r.get("step_seq"),
+            "step_id": r.get("step_id"),
+            "tool_id": r.get("tool_id"),
+            "chamber_id": r.get("chamber_id"),
+            "recipe_id": r.get("recipe_id"),
+        }
+        for r in wafer_routing
+        if isinstance(r, dict)
+    ]
+    if compact_routing:
+        trace.append(
+            {
+                "node": "wafer_routing",
+                "data": {
+                    "wafer_id": wafer_id,
+                    "lot_id": lot_id,
+                    "routing": compact_routing,
+                },
+            }
+        )
     yield {"event": "commonality", "data": commonality}
 
     # --- Prepare Tool Executor & Evidence Registry ---
@@ -434,7 +456,12 @@ async def stream_yms_analysis(
                 s_copy["wafer_visited"] = bool(ent and ent in wafer_visited_entities)
             top_suspects.append(s_copy)
         sig_suspects = [s for s in top_suspects if s.get("is_significant")]
-        bridge_candidates = sig_suspects if sig_suspects else top_suspects[:2]
+        visited_suspects = [s for s in top_suspects if s.get("wafer_visited")] if wafer_visited_entities else []
+        visited_sig_suspects = [s for s in sig_suspects if s.get("wafer_visited")] if wafer_visited_entities else []
+        if wafer_visited_entities:
+            bridge_candidates = visited_sig_suspects or visited_suspects[:2] or sig_suspects or top_suspects[:2]
+        else:
+            bridge_candidates = sig_suspects if sig_suspects else top_suspects[:2]
         matched_fdc_bridges: list[dict[str, Any]] = []
         for s in bridge_candidates:
             m = resolve_fdc_bridge_mapping(
@@ -460,8 +487,9 @@ async def stream_yms_analysis(
             matched_fdc_bridges.sort(key=lambda b: (not b.get("wafer_visited", False), not b.get("is_significant", False)))
 
         # Proactively inject human-rejected pitfall warnings into initial context so negative feedback never depends on optional tool calls
+        pitfall_suspects = (visited_sig_suspects or visited_suspects or top_suspects)[:2]
         pitfall_query_parts = [final_pattern]
-        for s in top_suspects[:2]:
+        for s in pitfall_suspects:
             for fk in ("tool_id", "chamber_id"):
                 val = str(s.get(fk) or "").strip()
                 if val:
@@ -487,17 +515,6 @@ async def stream_yms_analysis(
             )
             trace.append({"node": "pitfall_guard", "data": {"pitfalls": compact_pitfalls}})
 
-        compact_routing = [
-            {
-                "step_seq": r.get("step_seq"),
-                "step_id": r.get("step_id"),
-                "tool_id": r.get("tool_id"),
-                "chamber_id": r.get("chamber_id"),
-                "recipe_id": r.get("recipe_id"),
-            }
-            for r in wafer_routing
-            if isinstance(r, dict)
-        ]
         user_context = {
             "wafer_id": wafer_id,
             "lot_id": lot_id,
@@ -551,6 +568,13 @@ async def stream_yms_analysis(
                     fallback_reason = "daily_llm_circuit_breaker"
                     break
                 allow_tools = step < cfg.max_agent_steps
+                if not allow_tools and messages and messages[-1].get("role") == "tool":
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": "只读工具调用步数已达上限，请直接基于以上全部实测证据输出最终严格 JSON 归因报告（不要输出 Markdown 围栏或额外说明）。",
+                        }
+                    )
                 resp = await _call_deepseek_chat(
                     messages,
                     settings=cfg,

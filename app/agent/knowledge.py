@@ -163,13 +163,18 @@ _ZH_STOPWORDS: frozenset[str] = frozenset(
 )
 
 
+_GENERIC_ID_SUBTOKENS: frozenset[str] = frozenset({"ch"})
+_TOOL_ID_RE = re.compile(r"^[a-z]+-\d+[a-z0-9]*$")
+_BARE_CHAMBER_RE = re.compile(r"^(?:ch|chamber|stage|platen)[-_]?[a-z0-9]+$")
+
+
 def _tokenize(text: str, *, drop_stopwords: bool = False) -> set[str]:
     low = text.lower()
     tokens: set[str] = set()
     for compound in re.findall(r"[a-z0-9_\-]+", low):
         tokens.add(compound)
         for sub in re.split(r"[_\-]+", compound):
-            if len(sub) >= 2:
+            if len(sub) >= 2 and sub not in _GENERIC_ID_SUBTOKENS and not sub.isdigit():
                 tokens.add(sub)
     for seg in re.findall(r"[\u4e00-\u9fff]{2,}", low):
         if not (drop_stopwords and seg in _ZH_STOPWORDS):
@@ -301,13 +306,58 @@ def _build_canonical_defect_patterns() -> tuple[tuple[str, re.Pattern[str]], ...
 
 _CANONICAL_DEFECT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = _build_canonical_defect_patterns()
 
+# Unambiguous Chinese defect-name phrases used to infer canonical defect_type from free-text queries
+# (distinct from mechanism terms like "射频时长"/"聚焦环磨损" which should remain open cross-pattern queries).
+_CHINESE_DEFECT_ALIAS_PHRASES: tuple[tuple[str, str], ...] = tuple(
+    sorted(
+        (
+            ("edge-ring", "边缘环状缺陷"),
+            ("edge-ring", "边缘环缺陷"),
+            ("edge-ring", "边缘环"),
+            ("center", "中心聚集缺陷"),
+            ("center", "中心聚集"),
+            ("center", "中心不良"),
+            ("center", "中心区域失效"),
+            ("scratch", "机械手划伤"),
+            ("scratch", "弧形划痕"),
+            ("scratch", "线状划痕"),
+            ("scratch", "微划痕"),
+            ("scratch", "划痕"),
+            ("scratch", "划伤"),
+            ("donut", "甜甜圈中环缺陷"),
+            ("donut", "甜甜圈"),
+            ("donut", "中环缺陷"),
+            ("donut", "圆环失效"),
+            ("edge-loc", "单侧边缘局部缺陷"),
+            ("edge-loc", "单侧边缘失效"),
+            ("edge-loc", "边缘局部"),
+            ("edge-loc", "边沿局部"),
+            ("loc", "非中心局部块状缺陷"),
+            ("loc", "局部块状"),
+            ("loc", "局部团块"),
+            ("random", "全片随机分布缺陷"),
+            ("random", "随机缺陷"),
+            ("random", "随机散点"),
+            ("random", "全片散点"),
+            ("random", "均匀散点"),
+            ("near-full", "整片大面积失效"),
+            ("near-full", "整片失效"),
+            ("near-full", "整片不良"),
+            ("near-full", "全片失效"),
+        ),
+        key=lambda item: len(item[1]),
+        reverse=True,
+    )
+)
 
-def _infer_defect_parts_from_query(query: str) -> set[str]:
-    """Detect exact boundary-delimited defect names (including space/underscore variants) in query."""
+
+def _infer_defect_parts_from_query(query: str) -> tuple[set[str], list[str]]:
+    """Detect exact boundary-delimited English defect names and unambiguous Chinese defect aliases in query."""
     low = query.strip().lower()
     if not low:
-        return set()
+        return set(), []
     matched: set[str] = set()
+    matched_phrases: list[str] = []
     covered_spans: list[tuple[int, int]] = []
     for name, pat in _CANONICAL_DEFECT_PATTERNS:
         for m in pat.finditer(low):
@@ -315,24 +365,81 @@ def _infer_defect_parts_from_query(query: str) -> set[str]:
             if any(start >= cs and end <= ce for cs, ce in covered_spans):
                 continue
             matched.add(name)
+            matched_phrases.append(m.group(0))
             covered_spans.append((start, end))
-    return matched
+    for name, phrase in _CHINESE_DEFECT_ALIAS_PHRASES:
+        start = low.find(phrase)
+        while start != -1:
+            end = start + len(phrase)
+            if not any(start < ce and end > cs for cs, ce in covered_spans):
+                matched.add(name)
+                matched_phrases.append(phrase)
+                covered_spans.append((start, end))
+            start = low.find(phrase, start + 1)
+    return matched, matched_phrases
 
 
 def _resolve_defect_filter(query: str, defect_type: str) -> tuple[set[str], list[str], set[str]]:
     """Compute effective exact defect parts and query-only terms/tokens stripped of defect sub-tokens."""
     defect_parts = _parse_defect_parts(defect_type)
+    inferred_phrases: list[str] = []
     if not defect_parts:
-        defect_parts = _infer_defect_parts_from_query(query)
+        defect_parts, inferred_phrases = _infer_defect_parts_from_query(query)
     defect_source_parts = sorted(defect_parts)
     if defect_type.strip() and defect_parts:
         defect_source_parts.append(defect_type.strip().lower())
+    defect_source_parts.extend(inferred_phrases)
     defect_source = " ".join(defect_source_parts)
     defect_tokens = _tokenize(defect_source, drop_stopwords=True) if defect_source else set()
     defect_terms = (set(_extract_query_terms(defect_source)) | defect_tokens) if defect_source else set()
     query_only_terms = [t for t in _extract_query_terms(query) if t not in defect_terms]
     query_only_tokens = (_tokenize(query, drop_stopwords=True) or _tokenize(query, drop_stopwords=False)) - defect_tokens
     return defect_parts, query_only_terms, query_only_tokens
+
+
+def _filter_mismatch_query_signals(
+    query_only_terms: list[str],
+    query_only_tokens: set[str],
+    case_tool: str,
+) -> tuple[list[str], set[str]]:
+    """Prevent cross-tool/cross-chamber false positives on defect_mismatch cases.
+
+    When defect_type differs from a historical case/pitfall:
+    - Bare chamber labels (e.g. CH-A, CH-B, STAGE-1, PLATEN-2) are not globally unique across tools,
+      so they only count when the case's exact tool_id is also mentioned in the query.
+    - Tool-family prefixes derived solely from another tool ID in the query (e.g. 'etch' from 'ETCH-02'
+      when the case belongs to 'ETCH-03') must not cross-match a different tool.
+    """
+    tool_low = case_tool.strip().lower()
+    raw_ascii_compounds = {t for t in query_only_terms if re.fullmatch(r"[a-z0-9_\-]+", t)}
+    query_tool_ids = {t for t in raw_ascii_compounds if _TOOL_ID_RE.fullmatch(t)}
+    tool_matched = bool(tool_low and (tool_low in query_only_tokens or tool_low in raw_ascii_compounds))
+
+    if tool_matched:
+        return query_only_terms, query_only_tokens
+
+    # Prefixes that only appeared as part of a specific tool ID (e.g. 'etch' from 'etch-02'),
+    # not as an explicit standalone word or step name (like 'etch' or 'etch_main').
+    other_tool_prefixes: set[str] = set()
+    non_tool_compounds = raw_ascii_compounds - query_tool_ids
+    non_tool_subtokens: set[str] = set()
+    for comp in non_tool_compounds:
+        non_tool_subtokens.add(comp)
+        for sub in re.split(r"[_\-]+", comp):
+            if len(sub) >= 2:
+                non_tool_subtokens.add(sub)
+    for tid in query_tool_ids:
+        prefix = tid.split("-", 1)[0]
+        if prefix and prefix not in non_tool_subtokens:
+            other_tool_prefixes.add(prefix)
+
+    filtered_terms = [t for t in query_only_terms if not _BARE_CHAMBER_RE.fullmatch(t)]
+    filtered_tokens = {
+        tok
+        for tok in query_only_tokens
+        if not _BARE_CHAMBER_RE.fullmatch(tok) and tok not in other_tool_prefixes
+    }
+    return filtered_terms, filtered_tokens
 
 
 def _build_kb_index() -> tuple[dict[str, set[str]], dict[str, str], dict[str, float]]:
@@ -408,14 +515,15 @@ def search_rejected_pitfalls(
         defect_mismatch = bool(defect_parts and case_parts and not defect_matched)
 
         if defect_mismatch:
-            # Avoid substring/sub-token collision (e.g. 'Loc' matching 'Edge-Loc') when defect_type differs
-            if not query_only_tokens and not query_only_terms:
+            # Avoid substring/sub-token collision (e.g. 'Loc' matching 'Edge-Loc') and cross-tool bare chamber collision
+            eff_terms, eff_tokens = _filter_mismatch_query_signals(query_only_terms, query_only_tokens, r_tool)
+            if not eff_tokens and not eff_terms:
                 continue
             corpus = f"{r_step} {r_tool} {r_chamber} {reason} {note}"
             corpus_low = corpus.lower()
             c_tokens = _tokenize(corpus, drop_stopwords=True)
-            substr_bonus = sum(1.5 for term in query_only_terms if term in corpus_low)
-            score = _weighted_overlap(query_only_tokens, c_tokens) + substr_bonus
+            substr_bonus = sum(1.5 for term in eff_terms if term in corpus_low)
+            score = _weighted_overlap(eff_tokens, c_tokens) + substr_bonus
         else:
             corpus = f"{pat} {r_step} {r_tool} {r_chamber} {reason} {note} {summary}"
             corpus_low = corpus.lower()
@@ -540,7 +648,10 @@ def search_knowledge_and_cases(
             defect_matched = bool(defect_parts and case_parts and (defect_parts & case_parts))
             defect_mismatch = bool(defect_parts and case_parts and not defect_matched)
             if defect_mismatch:
-                if not query_only_tokens and not query_only_terms:
+                eff_terms, eff_tokens = _filter_mismatch_query_signals(
+                    query_only_terms, query_only_tokens, str(case.get("root_tool") or "")
+                )
+                if not eff_tokens and not eff_terms:
                     continue
                 corpus = (
                     f"{case['root_step']} {case['root_tool']} "
@@ -548,8 +659,8 @@ def search_knowledge_and_cases(
                 )
                 corpus_low = corpus.lower()
                 c_tokens = _tokenize(corpus, drop_stopwords=True)
-                substr_bonus = sum(1.5 for term in query_only_terms if term in corpus_low)
-                score = _weighted_overlap(query_only_tokens, c_tokens) + substr_bonus
+                substr_bonus = sum(1.5 for term in eff_terms if term in corpus_low)
+                score = _weighted_overlap(eff_tokens, c_tokens) + substr_bonus
             else:
                 corpus = (
                     f"{case['defect_pattern']} {case['root_step']} {case['root_tool']} "

@@ -2698,4 +2698,311 @@ def test_round61_p1_22_entity_grounding_scope_and_fallback_kb_trace_followup(
     assert dedup_fb["eight_d_draft"]["d5_corrective_actions"] == ["更换聚焦环", "跑控片", "核查 RF"]
 
 
+def test_round68_perspective_d_rag_cross_chamber_isolation_zh_recall_routing_followup_and_verifier_norm(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from app.agent.knowledge import search_rejected_pitfalls
+
+    # 1. Tokenization hygiene: suppress generic 'ch' and pure-digit suffixes while keeping domain sub-tokens
+    toks_eq = _tokenize("ETCH-02 CVD-02 CH-A CH-B LOT-202612-01 Edge-Ring ETCH_MAIN")
+    assert {"etch-02", "cvd-02", "ch-a", "ch-b", "edge-ring", "edge", "ring", "etch_main", "etch", "main"} <= toks_eq
+    for noise_tok in ("ch", "01", "02", "202612"):
+        assert noise_tok not in toks_eq
+
+    # 2. Cross-chamber / cross-tool RAG isolation + Chinese free-text alias recall (CASE-* & PITFALL-*)
+    db_path = tmp_path / "round68_rag_and_routing.db"
+    sdb = YmsSqliteStore(db_path)
+
+    # Seed confirmed & rejected records across different tools/chambers/patterns
+    def _save_case(aid: str, wid: str, pat: str, step: str, tool: str, ch: str, summary: str, decision: str) -> None:
+        sdb.save_analysis(
+            analysis_id=aid,
+            wafer_id=wid,
+            lot_id="LOT-R68",
+            vision_route="onnx_only",
+            final_pattern=pat,
+            yield_pct=79.5,
+            status="pending_review",
+            report={
+                "defect_pattern": pat,
+                "executive_summary": summary,
+                "root_cause_hypotheses": [
+                    {
+                        "step_id": step,
+                        "tool_id": tool,
+                        "chamber_id": ch,
+                        "confidence": 0.92,
+                        "rationale": f"{tool} {ch} evidence",
+                        "evidence_ids": ["STAT-01"],
+                    }
+                ],
+                "eight_d_draft": {"d5_corrective_actions": [f"点检 {tool} {ch}"]},
+                "cited_evidence_ids": ["ONNX-01", "STAT-01"],
+            },
+            trace=[],
+            usage={},
+        )
+        if decision == "confirmed":
+            sdb.submit_review(aid, decision="confirmed")
+        else:
+            sdb.submit_review(aid, decision="rejected", rejection_reason="共性归因偏差", reviewer_note=f"勿误判 {tool} {ch}")
+
+    # Unrelated Center records sharing CH-A, CH-B, tool number '02', or tool prefix 'ETCH-'
+    _save_case("YMS-R68-CONF-CVD", "W-1", "Center", "CVD_OXIDE", "CVD-02", "CH-A", "CVD-02 CH-A 喷淋头微堵", "confirmed")
+    _save_case("YMS-R68-REJ-CVD-A", "W-2", "Center", "CVD_OXIDE", "CVD-02", "CH-A", "误判 CVD-02 CH-A", "rejected")
+    _save_case("YMS-R68-REJ-CVD-B", "W-3", "Center", "CVD_OXIDE", "CVD-02", "CH-B", "误判 CVD-02 CH-B", "rejected")
+    _save_case("YMS-R68-REJ-ETCH03", "W-4", "Center", "ETCH_MAIN", "ETCH-03", "CH-A", "误判 ETCH-03 CH-A", "rejected")
+    # Donut records with English defect_pattern and NO Chinese word "甜甜圈" in summary
+    _save_case("YMS-R68-CONF-DONUT", "W-5", "Donut", "LITHO_DUV", "SCAN-04", "STAGE-1", "SCAN-04 中环真空吸附离焦", "confirmed")
+    _save_case("YMS-R68-REJ-DONUT", "W-6", "Donut", "LITHO_DUV", "SCAN-04", "STAGE-2", "误判 STAGE-2 离焦", "rejected")
+
+    # Negative: querying Edge-Ring on ETCH-02 CH-A MUST NOT pull any Center pitfall/case from CVD-02 CH-A/CH-B or ETCH-03 CH-A
+    isolated_pitfalls = search_rejected_pitfalls(
+        query="Edge-Ring ETCH-02 CH-A",
+        defect_type="Edge-Ring",
+        sqlite_store=sdb,
+        top_k=4,
+    )
+    assert isolated_pitfalls == []
+
+    isolated_kb = search_knowledge_and_cases(
+        query="Edge-Ring ETCH-02 CH-A",
+        defect_type="Edge-Ring",
+        sqlite_store=sdb,
+        top_k=4,
+        include_pitfalls=True,
+    )
+    assert isolated_kb and isolated_kb[0]["evidence_id"] == "KB-01"
+    assert all(h["source"] != "rejected_pitfall" for h in isolated_kb)
+    assert all(h["source"] != "verified_case_memory" for h in isolated_kb)
+
+    # Boundary: same exact tool ETCH-03 + CH-A with different defect_type DOES still recall ETCH-03 pitfall
+    same_tool_pitfalls = search_rejected_pitfalls(
+        query="Edge-Ring ETCH-03 CH-A",
+        defect_type="Edge-Ring",
+        sqlite_store=sdb,
+        top_k=4,
+    )
+    assert [p["evidence_id"] for p in same_tool_pitfalls] == ["PITFALL-R68-REJ-ETCH03"]
+
+    # Boundary: bare chamber query with empty defect_type still works
+    bare_ch_hits = search_knowledge_and_cases(query="CH-A", defect_type="", sqlite_store=sdb, top_k=6, include_pitfalls=True)
+    assert any(h["source"] == "verified_case_memory" and h["root_chamber"] == "CH-A" for h in bare_ch_hits)
+
+    # Happy: Chinese free-text alias "甜甜圈" without defect_type recalls KB-04, English Donut CASE-*, and Donut PITFALL-*
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _c=None: sdb)
+    client = TestClient(app)
+    zh_donut_resp = client.get("/api/yms/knowledge/search", params={"q": "甜甜圈", "top_k": 4})
+    assert zh_donut_resp.status_code == 200
+    zh_donut_hits = zh_donut_resp.json()["results"]
+    assert zh_donut_hits[0]["evidence_id"] == "KB-04"
+    assert any(h["source"] == "verified_case_memory" and h["defect_type"] == "Donut" and h["title"] and h["mechanism"] for h in zh_donut_hits)
+    assert any(h["evidence_id"] == "PITFALL-R68-REJ-DONUT" for h in zh_donut_hits)
+
+    # Negative/Isolation: Chinese free-text "边缘局部" infers Edge-Loc and does not leak KB-01 (Edge-Ring) or KB-06 (Loc)
+    zh_eloc_hits = search_knowledge_and_cases(query="边缘局部", defect_type="", sqlite_store=None, top_k=4)
+    assert [d["evidence_id"] for d in zh_eloc_hits] == ["KB-05"]
+
+    # 3. Verifier whitespace normalization & evidence_id deduplication
+    padded_report = {
+        "defect_pattern": "  Edge-Ring  ",
+        "is_composite": False,
+        "severity": "high",
+        "executive_summary": "  ETCH-03 CH-B 聚焦环磨损  ",
+        "root_cause_hypotheses": [
+            {
+                "step_id": " ETCH_MAIN ",
+                "tool_id": " ETCH-03 ",
+                "chamber_id": " CH-B ",
+                "confidence": 0.94,
+                "rationale": "  STAT-01 显著  ",
+                "evidence_ids": [" STAT-01 ", "STAT-01", "ONNX-01"],
+            }
+        ],
+        "cited_evidence_ids": [" ONNX-01 ", "ONNX-01"],
+        "eight_d_draft": {
+            "d2_problem": "  Edge-Ring 良率下降  ",
+            "d3_containment": ["  Hold CH-B  "],
+            "d4_root_cause": "  聚焦环磨损  ",
+            "d5_corrective_actions": ["  更换聚焦环  "],
+            "d6_verification": ["  控片 >=96%  "],
+        },
+    }
+    norm_parsed, norm_errs = verify_report(
+        padded_report,
+        {"ONNX-01", "STAT-01"},
+        valid_entities={("ETCH_MAIN", "ETCH-03", "CH-B")},
+    )
+    assert norm_parsed is not None and norm_errs == []
+    assert norm_parsed.defect_pattern == "Edge-Ring"
+    assert norm_parsed.root_cause_hypotheses[0].step_id == "ETCH_MAIN"
+    assert norm_parsed.root_cause_hypotheses[0].tool_id == "ETCH-03"
+    assert norm_parsed.root_cause_hypotheses[0].chamber_id == "CH-B"
+    assert norm_parsed.root_cause_hypotheses[0].evidence_ids == ["STAT-01", "ONNX-01"]
+    assert norm_parsed.cited_evidence_ids == ["ONNX-01", "STAT-01"]
+
+    # 4. E2E Write -> Read-Back -> Follow-up:
+    #    (a) ReAct max_agent_steps appends explicit JSON nudge after tool turn;
+    #    (b) wafer_routing persisted in trace & surfaced in followup context with wafer_visited annotation;
+    #    (c) NaN/Inf in trace sanitized cleanly by _build_followup_context;
+    #    (d) Visited suspects prioritized for FDC bridge hints.
+    ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    rec = ddb.get_wafer_record("LOT-202612-01-W01")
+    assert rec is not None
+
+    cfg = SimpleNamespace(
+        deepseek_api_key="test-key",
+        deepseek_base_url="https://example.invalid/v1",
+        deepseek_model="deepseek-chat",
+        vlm_api_key="",
+        vlm_base_url="",
+        vlm_model="glm-4v-flash",
+        vision_vlm_enabled=False,
+        vision_vlm_confidence_threshold=0.78,
+        vision_vlm_margin_threshold=0.18,
+        onnx_model_path=BASE_DIR / "models" / "wafer_classifier.onnx",
+        duckdb_path=BASE_DIR / "data" / "yms_analytics.duckdb",
+        sqlite_path=db_path,
+        registry_path=BASE_DIR / "config" / "agent_registry.json",
+        fdc_base_url="http://127.0.0.1:8001",
+        fdc_admin_api_key="",
+        max_daily_llm_calls=50,
+        max_daily_vlm_calls=50,
+        normal_yield_fast_pass_threshold=96.0,
+        max_agent_steps=1,
+    )
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+
+    llm_calls_msgs: list[list[dict]] = []
+    fu_sys_contents: list[str] = []
+
+    class _R68Resp:
+        def __init__(self, msg: dict) -> None:
+            self._msg = msg
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "choices": [{"message": self._msg}],
+                "usage": {"prompt_tokens": 25, "completion_tokens": 20, "total_tokens": 45},
+            }
+
+    class _R68Client:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url: str, headers=None, json=None):
+            msgs = list(json["messages"])
+            if "已完成归因上下文" in str(msgs[0].get("content") or ""):
+                fu_sys_contents.append(str(msgs[0]["content"]))
+                return _R68Resp({"role": "assistant", "content": "该晶圆实访 ETCH-03 CH-B（wafer_visited=true）。"})
+            llm_calls_msgs.append(msgs)
+            if len(llm_calls_msgs) == 1:
+                return _R68Resp(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "tc-r68-1",
+                                "type": "function",
+                                "function": {"name": "find_similar_wafers", "arguments": '{"top_k": 2}'},
+                            }
+                        ],
+                    }
+                )
+            return _R68Resp({"role": "assistant", "content": json_dumps_r68(padded_report)})
+
+    def json_dumps_r68(obj: dict) -> str:
+        return json.dumps(obj, ensure_ascii=False)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _R68Client)
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", _R68Client)
+
+    async def _run_r68() -> list[dict]:
+        out = []
+        async for ev in graph_mod.stream_yms_analysis(
+            wafer_map=np.asarray(rec["wafer_map"], dtype=np.uint8),
+            wafer_id=rec["wafer_id"],
+            lot_id=rec["lot_id"],
+            force_deep=True,
+            settings=cfg,
+            duckdb_store=ddb,
+            sqlite_store=sdb,
+        ):
+            out.append(ev)
+        return out
+
+    r68_evts = asyncio.run(_run_r68())
+    assert len(llm_calls_msgs) == 2
+    # Final step (allow_tools=False after tool turn) appended explicit user JSON nudge
+    assert llm_calls_msgs[1][-1]["role"] == "user"
+    assert "JSON" in llm_calls_msgs[1][-1]["content"]
+
+    r68_done = next(e["data"] for e in r68_evts if e["event"] == "done")
+    r68_aid = r68_done["analysis_id"]
+    assert r68_done["report"]["root_cause_hypotheses"][0]["tool_id"] == "ETCH-03"
+    assert r68_done["report"]["root_cause_hypotheses"][0]["chamber_id"] == "CH-B"
+
+    # Read-back via API: persisted trace contains wafer_routing node
+    persisted_r68 = client.get(f"/api/yms/analyses/{r68_aid}").json()
+    routing_node = next((t for t in persisted_r68["trace"] if t.get("node") == "wafer_routing"), None)
+    assert routing_node is not None
+    assert any(r["tool_id"] == "ETCH-03" and r["chamber_id"] == "CH-B" for r in routing_node["data"]["routing"])
+
+    # Follow-up Q&A receives wafer_routing & wafer_visited on commonality suspects
+    fu_r68 = client.post(f"/api/yms/analyses/{r68_aid}/followup", json={"question": "这片晶圆实际过了哪个刻蚀腔室？"})
+    assert fu_r68.status_code == 200
+    assert fu_r68.json()["fallback"] is False
+    assert fu_sys_contents
+    fu_ctx_obj = json.loads(fu_sys_contents[0].split("已完成归因上下文：", 1)[1])
+    assert any(r["tool_id"] == "ETCH-03" and r["chamber_id"] == "CH-B" for r in fu_ctx_obj["evidence_trace"]["wafer_routing"])
+    etch_suspect = next(
+        s for s in fu_ctx_obj["evidence_trace"]["commonality"]["suspects"]
+        if s["tool_id"] == "ETCH-03" and s["chamber_id"] == "CH-B"
+    )
+    assert etch_suspect["wafer_visited"] is True
+
+    # Boundary: _build_followup_context sanitizes NaN/Inf cleanly with strict JSON
+    nan_ctx_str = main_mod._build_followup_context(
+        {
+            "analysis_id": "YMS-NAN-FU",
+            "wafer_id": "W-NAN",
+            "lot_id": "L-NAN",
+            "yield_pct": float("nan"),
+            "report": {"defect_pattern": "Edge-Ring", "executive_summary": "test"},
+            "trace": [
+                {
+                    "node": "wafer_routing",
+                    "data": {"routing": [{"step_seq": 1, "step_id": "ETCH_MAIN", "tool_id": "ETCH-02", "chamber_id": "CH-A"}]},
+                },
+                {
+                    "node": "commonality_engine",
+                    "data": {
+                        "suspects": [
+                            {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B", "odds_ratio": float("inf")},
+                            {"step_id": "ETCH_MAIN", "tool_id": "ETCH-02", "chamber_id": "CH-A", "odds_ratio": 1.2},
+                        ]
+                    },
+                },
+            ],
+        }
+    )
+    nan_ctx = json.loads(nan_ctx_str)
+    assert nan_ctx["meta"]["yield_pct"] is None
+    assert nan_ctx["evidence_trace"]["commonality"]["suspects"][0]["odds_ratio"] is None
+    assert nan_ctx["evidence_trace"]["commonality"]["suspects"][0]["wafer_visited"] is False
+    assert nan_ctx["evidence_trace"]["commonality"]["suspects"][1]["wafer_visited"] is True
+
+
+
 

@@ -683,6 +683,7 @@ def _build_followup_context(rec: dict[str, Any], max_chars: int = 6000) -> str:
     onnx_summary: dict[str, Any] | None = None
     vlm_summary: dict[str, Any] | None = None
     commonality_summary: dict[str, Any] | None = None
+    wafer_routing_rows: list[dict[str, Any]] = []
     pitfall_warnings: list[dict[str, Any]] = []
     fallback_knowledge_docs: list[dict[str, Any]] = []
     tool_evidences: list[dict[str, Any]] = []
@@ -719,8 +720,24 @@ def _build_followup_context(rec: dict[str, Any], max_chars: int = 6000) -> str:
                 "normal_wafers": data.get("normal_wafers"),
                 "fdr_method": data.get("fdr_method"),
                 "composite_unmasked": bool(data.get("composite_unmasked", False)),
-                "suspects": (data.get("suspects") or [])[:4],
+                "suspects": [
+                    dict(s) for s in (data.get("suspects") or [])[:4] if isinstance(s, dict)
+                ],
             }
+        elif node == "wafer_routing":
+            raw_routing = data.get("routing")
+            if isinstance(raw_routing, list):
+                wafer_routing_rows = [
+                    {
+                        "step_seq": r.get("step_seq"),
+                        "step_id": r.get("step_id"),
+                        "tool_id": r.get("tool_id"),
+                        "chamber_id": r.get("chamber_id"),
+                        "recipe_id": r.get("recipe_id"),
+                    }
+                    for r in raw_routing
+                    if isinstance(r, dict)
+                ][:12]
         elif node == "pitfall_guard":
             raw_pitfalls = data.get("pitfalls")
             if isinstance(raw_pitfalls, list):
@@ -744,12 +761,33 @@ def _build_followup_context(rec: dict[str, Any], max_chars: int = 6000) -> str:
                 }
             )
 
+    if wafer_routing_rows and commonality_summary and isinstance(commonality_summary.get("suspects"), list):
+        visited_set = {
+            (
+                str(r.get("step_id") or "").strip(),
+                str(r.get("tool_id") or "").strip(),
+                str(r.get("chamber_id") or "").strip(),
+            )
+            for r in wafer_routing_rows
+            if r.get("step_id") and r.get("tool_id") and r.get("chamber_id")
+        }
+        if visited_set:
+            for s in commonality_summary["suspects"]:
+                ent = (
+                    str(s.get("step_id") or "").strip(),
+                    str(s.get("tool_id") or "").strip(),
+                    str(s.get("chamber_id") or "").strip(),
+                )
+                s["wafer_visited"] = ent in visited_set
+
     evidence_trace: dict[str, Any] = {
         "onnx": onnx_summary,
         "vlm": vlm_summary,
         "commonality": commonality_summary,
         "tool_evidences": tool_evidences,
     }
+    if wafer_routing_rows:
+        evidence_trace["wafer_routing"] = wafer_routing_rows
     if pitfall_warnings:
         evidence_trace["rejected_pitfalls"] = pitfall_warnings
     if fallback_knowledge_docs:
@@ -769,7 +807,7 @@ def _build_followup_context(rec: dict[str, Any], max_chars: int = 6000) -> str:
         "evidence_trace": evidence_trace,
     }
 
-    serialized = json.dumps(ctx, ensure_ascii=False)
+    serialized = json.dumps(sanitize_json_value(ctx), ensure_ascii=False, allow_nan=False)
     if len(serialized) <= max_chars:
         return serialized
 
@@ -786,14 +824,14 @@ def _build_followup_context(rec: dict[str, Any], max_chars: int = 6000) -> str:
                 }
             )
         ctx["evidence_trace"]["tool_evidences"] = compact_tools
-        serialized = json.dumps(ctx, ensure_ascii=False)
+        serialized = json.dumps(sanitize_json_value(ctx), ensure_ascii=False, allow_nan=False)
         if len(serialized) <= max_chars:
             return serialized
 
     if len(ctx["evidence_trace"]["tool_evidences"]) > 4:
         ctx["evidence_trace"]["tool_evidences"] = ctx["evidence_trace"]["tool_evidences"][-4:]
         ctx["evidence_trace"]["tool_evidences_truncated"] = True
-        serialized = json.dumps(ctx, ensure_ascii=False)
+        serialized = json.dumps(sanitize_json_value(ctx), ensure_ascii=False, allow_nan=False)
     return serialized
 
 
