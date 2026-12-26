@@ -316,10 +316,16 @@ def build_deterministic_fallback_report(
                 actions.append(act_clean)
 
     if not actions:
-        actions = [
-            "对 Top-1 嫌疑腔室执行停机点检与工艺参数核对",
-            "复测同批次对照晶圆并核查近期 PM 日志",
-        ]
+        if hyps:
+            actions = [
+                "对 Top-1 嫌疑腔室执行停机点检与工艺参数核对",
+                "复测同批次对照晶圆并核查近期 PM 日志",
+            ]
+        else:
+            actions = [
+                "结合晶圆空间缺陷分布核查关联工序机台参数与近期 PM 日志",
+                "复测同批次对照晶圆并补充 MES 过站路由后再定位嫌疑腔室",
+            ]
 
     severity: Literal["normal", "medium", "high", "critical"]
     if final_pattern == "none" and yield_pct >= 96.0:
@@ -341,7 +347,8 @@ def build_deterministic_fallback_report(
     elif hyps:
         top_str = f"{hyps[0]['step_id']} / {hyps[0]['tool_id']} / {hyps[0]['chamber_id']}"
     else:
-        top_str = "未检测到当前晶圆过站的单一显著腔室" if unvisited_sig_note else "未检测到单一显著腔室"
+        top_str = ""
+
     if unvisited_sig_note:
         summary = (
             f"[确定性规则报告 · {fallback_reason}] 晶圆 {wafer_id}（批次 {lot_id}）良率 {yield_pct:.2f}%，"
@@ -353,7 +360,7 @@ def build_deterministic_fallback_report(
             "隔离当前异常晶圆待 PIE/YE 复核，避免误停无关腔室",
             "核对单片过站记录与同批次对照晶圆缺陷分布",
         ]
-    else:
+    elif hyps:
         summary = (
             f"[确定性规则报告 · {fallback_reason}] 晶圆 {wafer_id}（批次 {lot_id}）良率 {yield_pct:.2f}%，"
             f"缺陷模式判定为 {final_pattern}{'（复合缺陷）' if is_composite else ''}；"
@@ -363,6 +370,28 @@ def build_deterministic_fallback_report(
         d3_containment = [
             f"临时 Hold 经过 {top_str} 的在制高风险批次",
             "隔离同批次异常晶圆待 PIE/YE 复核",
+        ]
+    else:
+        no_suspect_note = (
+            "独立上传晶圆缺少 MES 过站与批次共性数据，暂无法自动锁定单一嫌疑腔室"
+            if is_custom_upload_lot(lot_id)
+            else "当前批次未检测到统计学显著的单一嫌疑腔室，暂不自动锁定机台"
+        )
+        summary = (
+            f"[确定性规则报告 · {fallback_reason}] 晶圆 {wafer_id}（批次 {lot_id}）良率 {yield_pct:.2f}%，"
+            f"缺陷模式判定为 {final_pattern}{'（复合缺陷）' if is_composite else ''}；"
+            f"{no_suspect_note}。"
+        )
+        d4_root = " ".join(mech_parts) or (
+            f"{no_suspect_note}，需结合空间缺陷机理、机台 PM 与 FDC 波形进一步排查。"
+        )
+        d3_containment = [
+            (
+                "隔离当前上传异常晶圆待 PIE/YE 复核，补充对应批次 MES 过站路由前避免误停无关机台"
+                if is_custom_upload_lot(lot_id)
+                else "隔离当前异常晶圆待 PIE/YE 复核，避免在未锁定嫌疑腔室前误停无关机台"
+            ),
+            "核对同批次对照晶圆缺陷分布及关联工序近期 PM 日志",
         ]
 
     return {

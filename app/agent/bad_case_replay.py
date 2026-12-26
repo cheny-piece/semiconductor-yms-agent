@@ -37,6 +37,34 @@ def _safe_yield_pct(raw: Any) -> float | None:
     return round(val, 2) if math.isfinite(val) else None
 
 
+def _split_pattern_components(pattern: str | None) -> list[str]:
+    """Split a single or composite ('A+B') defect pattern string into non-empty trimmed components."""
+    if not pattern:
+        return []
+    return [part.strip() for part in str(pattern).split("+") if part.strip()]
+
+
+def _onnx_matches_ground_truth(replay_pattern: str | None, true_pattern: str | None) -> tuple[bool | None, bool]:
+    """Evaluate single-label ONNX prediction against single or composite ('A+B') ground truth.
+
+    Returns (matches_or_none, truth_is_composite):
+    - Single-label truth ('Edge-Ring'): exact component match required.
+    - Composite truth ('Edge-Ring+Scratch'): single-label ONNX counts as matching if its top-1
+      prediction hits any constituent defect component (never partial substrings).
+    - Empty / separator-only truth ('', ' + '): returns (None, False) so it is not scored.
+    """
+    components = _split_pattern_components(true_pattern)
+    if not components:
+        return None, False
+    truth_is_composite = len(components) > 1
+    pred_clean = str(replay_pattern or "").strip()
+    if not pred_clean:
+        return False, truth_is_composite
+    pred_lower = pred_clean.lower()
+    matched = any(pred_lower == comp.lower() for comp in components)
+    return matched, truth_is_composite
+
+
 def _format_suspect_entry(suspect: dict[str, Any]) -> dict[str, Any]:
     """Serialize one commonality suspect cleanly for bad-case replay output."""
     entry: dict[str, Any] = {
@@ -189,6 +217,7 @@ def run_bad_case_replay(
         replay_confidence: float | None = None
         needs_vlm_review: bool | None = None
         onnx_matches_truth: bool | None = None
+        truth_is_composite = False
         pattern_changed = False
         replay_yield_pct = _safe_yield_pct(rec.get("yield_pct")) if rec is not None else None
         replayed_ok = False
@@ -210,16 +239,17 @@ def run_bad_case_replay(
 
             if replayed_ok and pred is not None:
                 replayed_with_duckdb += 1
-                true_pattern = str(rec.get("true_pattern") or "") or None
+                truth_components = _split_pattern_components(rec.get("true_pattern"))
+                true_pattern = "+".join(truth_components) if truth_components else None
                 replay_pattern = pred.top1_label
                 replay_confidence = round(float(pred.top1_prob), 4)
                 needs_vlm_review = bool(pred.needs_vlm_review)
                 pattern_changed = bool(orig_pattern and replay_pattern != orig_pattern)
                 if pattern_changed:
                     pattern_changed_count += 1
-                if true_pattern is not None:
+                onnx_matches_truth, truth_is_composite = _onnx_matches_ground_truth(replay_pattern, true_pattern)
+                if onnx_matches_truth is not None:
                     truth_evaluated += 1
-                    onnx_matches_truth = replay_pattern == true_pattern
                     if onnx_matches_truth:
                         onnx_truth_match += 1
 
@@ -295,6 +325,7 @@ def run_bad_case_replay(
                 "replay_confidence": replay_confidence,
                 "needs_vlm_review": needs_vlm_review,
                 "onnx_matches_truth": onnx_matches_truth,
+                "truth_is_composite": truth_is_composite,
                 "pattern_changed": pattern_changed,
                 "composite_unmasked": composite_unmasked,
                 "replay_top_suspect": replay_top_suspect,

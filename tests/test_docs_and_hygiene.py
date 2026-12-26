@@ -831,3 +831,145 @@ def test_round66_p2_17_sparse_csv_graph_import_and_eval_load_script_hygiene(
     assert inproc_rep["errors"] == 0
     assert not prod_db.exists()
     assert inproc_async_closed == 1 and inproc_sync_closed == 1
+
+
+def test_round75_p2_19_empty_suspect_fallback_grammar_and_dockerfile_nonempty_duckdb_guard(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from dataclasses import replace
+
+    from app.agent.verifier import build_deterministic_fallback_report, render_8d_markdown, verify_report
+    from app.config import get_settings
+    from app.db.sqlite_store import YmsSqliteStore
+    import app.main as main_mod
+    from app.analytics.duckdb_store import YmsDuckDBStore
+    from scripts import seed_yms_db
+
+    # 1. Verifier fallback with empty suspects: grammatical D1/D3/D4/D5 for both MES lot and CUSTOM_UPLOAD (case-insensitive)
+    for lot_val, expected_phrase in [
+        ("LOT-202612-06", "未检测到统计学显著的单一嫌疑腔室"),
+        ("CUSTOM_UPLOAD", "独立上传晶圆缺少 MES 过站与批次共性数据"),
+        ("custom_upload", "独立上传晶圆缺少 MES 过站与批次共性数据"),
+    ]:
+        rep = build_deterministic_fallback_report(
+            wafer_id="W-EMPTY-1",
+            lot_id=lot_val,
+            final_pattern="Random",
+            is_composite=False,
+            yield_pct=86.5,
+            commonality={"suspects": []},
+            kb_docs=[],
+            vlm_result=None,
+            fallback_reason="no_deepseek_api_key",
+        )
+        assert rep["root_cause_hypotheses"] == []
+        assert expected_phrase in rep["executive_summary"]
+        d8 = rep["eight_d_draft"]
+        joined_text = " ".join(
+            [
+                rep["executive_summary"],
+                d8["d2_problem"],
+                *d8["d3_containment"],
+                d8["d4_root_cause"],
+                *d8["d5_corrective_actions"],
+            ]
+        )
+        # Negative: broken phrases from interpolating '未检测到单一显著腔室' into suspect template must never appear
+        for broken in ("经过 未检测到", "指向首要嫌疑机台 未检测到", "共性统计指向 未检测到", "Top-1 嫌疑腔室"):
+            assert broken not in joined_text, f"Ungrammatical fallback text found ({broken!r}): {joined_text}"
+        # Schema + entity grounding validation passes cleanly with valid_entities=set()
+        parsed, errs = verify_report(rep, set(rep["cited_evidence_ids"]), valid_entities=set())
+        assert parsed is not None and errs == []
+        # 8D Markdown renders cleanly without broken phrases
+        md = render_8d_markdown(
+            {
+                "analysis_id": "YMS-R75-EMPTY",
+                "wafer_id": "W-EMPTY-1",
+                "lot_id": lot_val,
+                "yield_pct": 86.5,
+                "report": rep,
+                "trace": [],
+            }
+        )
+        assert "经过 未检测到" not in md
+
+    # Boundary: non-empty suspects still keep concrete chamber Hold D3 & Top-1 action wording
+    grounded_rep = build_deterministic_fallback_report(
+        wafer_id="LOT-202612-01-W01",
+        lot_id="LOT-202612-01",
+        final_pattern="Edge-Ring",
+        is_composite=False,
+        yield_pct=80.1,
+        commonality={
+            "suspects": [
+                {
+                    "evidence_id": "STAT-01",
+                    "step_id": "ETCH_MAIN",
+                    "tool_id": "ETCH-03",
+                    "chamber_id": "CH-B",
+                    "p_value": 0.0001,
+                    "p_value_fdr": 0.001,
+                    "odds_ratio": 22.0,
+                    "abnormal_coverage": 0.9,
+                    "yield_delta_pct": -15.2,
+                    "is_significant": True,
+                }
+            ]
+        },
+        kb_docs=[],
+        vlm_result=None,
+        fallback_reason="no_deepseek_api_key",
+    )
+    assert "临时 Hold 经过 ETCH_MAIN / ETCH-03 / CH-B 的在制高风险批次" in grounded_rep["eight_d_draft"]["d3_containment"][0]
+    assert "Top-1 嫌疑腔室" in grounded_rep["eight_d_draft"]["d5_corrective_actions"][0]
+
+    # 2. Write -> Read-Back via POST /api/yms/analyses/stream (CUSTOM_UPLOAD fallback) -> GET analysis & report.md
+    db_path = tmp_path / "r75_custom_fallback.db"
+    sdb = YmsSqliteStore(db_path)
+    cfg = replace(get_settings(), sqlite_path=db_path, deepseek_api_key="", vlm_api_key="", vision_vlm_enabled=False)
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _c=None: sdb)
+
+    client = TestClient(app)
+    csv_text = "\n".join(
+        ",".join("2" if (r in (0, 7) or c in (0, 7)) else "1" for c in range(8)) for r in range(8)
+    )
+    with client.stream(
+        "POST",
+        "/api/yms/analyses/stream",
+        json={"wafer_id": "CUSTOM-R75-01", "lot_id": "CUSTOM_UPLOAD", "csv_text": csv_text, "force_deep": True},
+    ) as resp:
+        assert resp.status_code == 200
+        raw_sse = "".join(resp.iter_text())
+    done_lines = [ln for ln in raw_sse.splitlines() if ln.startswith("data: ") and '"analysis_id"' in ln]
+    assert done_lines
+    aid = json.loads(done_lines[-1][len("data: "):])["analysis_id"]
+
+    persisted = client.get(f"/api/yms/analyses/{aid}")
+    assert persisted.status_code == 200
+    p_d3 = persisted.json()["report"]["eight_d_draft"]["d3_containment"]
+    assert p_d3 and all("未检测到" not in item for item in p_d3)
+
+    md_resp = client.get(f"/api/yms/analyses/{aid}/report.md")
+    assert md_resp.status_code == 200
+    assert "经过 未检测到" not in md_resp.text
+    assert "指向首要嫌疑机台 未检测到" not in md_resp.text
+
+    # 3. Dockerfile uses ! -s (non-empty file check) for DuckDB & ONNX guards, and seed_yms_db recovers 0-byte DuckDB
+    dockerfile = (PROJECT_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert '[ ! -s "${DUCKDB_PATH:-data/yms_analytics.duckdb}" ]' in dockerfile or '[ ! -s \\"${DUCKDB_PATH:-data/yms_analytics.duckdb}\\" ]' in dockerfile
+    assert "[ ! -s models/wafer_classifier.onnx ]" in dockerfile
+    assert "[ ! -f " not in dockerfile
+
+    zero_byte_db = tmp_path / "zero_placeholder.duckdb"
+    zero_byte_db.write_bytes(b"")
+    assert zero_byte_db.exists() and zero_byte_db.stat().st_size == 0
+    monkeypatch.setattr(seed_yms_db, "_load_real_wm811k_pools", lambda _p: {})
+    stats = seed_yms_db.main(db_path=zero_byte_db)
+    assert stats["wafers"] == 150
+    assert zero_byte_db.stat().st_size > 0
+    YmsDuckDBStore.clear_caches()
+    recovered = YmsDuckDBStore(zero_byte_db)
+    assert recovered.is_ready() is True
+    assert len(recovered.list_lots()) == 6
+

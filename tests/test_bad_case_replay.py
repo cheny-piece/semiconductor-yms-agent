@@ -786,3 +786,150 @@ def test_round67_p1_23_replay_pitfall_pool_beyond_30_and_no_reason_leakage(tmp_p
         assert api_by_id[aid]["pitfall_injected"] is True
         assert set(api_by_id[aid]["pitfall_evidence_ids"]).issubset(expected_donut_eids)
 
+
+def test_round75_p2_19_composite_truth_replay_scoring(tmp_path, monkeypatch) -> None:
+    from app.agent import bad_case_replay as replay_mod
+    from app.vision.onnx_infer import VisionPrediction, WaferOnnxClassifier
+
+    # 1. Unit Happy / Boundary / Negative checks for _split_pattern_components & _onnx_matches_ground_truth
+    assert replay_mod._split_pattern_components("Edge-Ring+Scratch") == ["Edge-Ring", "Scratch"]
+    assert replay_mod._split_pattern_components(" Edge-Ring + Scratch ") == ["Edge-Ring", "Scratch"]
+    assert replay_mod._split_pattern_components(" + ") == []
+    assert replay_mod._split_pattern_components(None) == []
+
+    # Composite truth matches either constituent component (single-label ONNX)
+    assert replay_mod._onnx_matches_ground_truth("Edge-Ring", "Edge-Ring+Scratch") == (True, True)
+    assert replay_mod._onnx_matches_ground_truth("Scratch", "Edge-Ring+Scratch") == (True, True)
+    assert replay_mod._onnx_matches_ground_truth("edge-ring", "Edge-Ring + Scratch") == (True, True)
+    # Negative: unrelated class, 'none', blank prediction, or partial substring MUST NOT match
+    assert replay_mod._onnx_matches_ground_truth("Random", "Edge-Ring+Scratch") == (False, True)
+    assert replay_mod._onnx_matches_ground_truth("none", "Edge-Ring+Scratch") == (False, True)
+    assert replay_mod._onnx_matches_ground_truth("", "Edge-Ring+Scratch") == (False, True)
+    assert replay_mod._onnx_matches_ground_truth("Edge", "Edge-Ring+Scratch") == (False, True)
+    assert replay_mod._onnx_matches_ground_truth("Loc", "Edge-Loc+Scratch") == (False, True)
+    # Single-label truth & separator-only/empty truth boundaries
+    assert replay_mod._onnx_matches_ground_truth("Edge-Ring", "Edge-Ring") == (True, False)
+    assert replay_mod._onnx_matches_ground_truth("Scratch", "Edge-Ring") == (False, False)
+    assert replay_mod._onnx_matches_ground_truth("Edge-Ring", " + ") == (None, False)
+    assert replay_mod._onnx_matches_ground_truth("Edge-Ring", None) == (None, False)
+
+    # 2. Controlled replay batch: composite primary hit, composite secondary hit, composite miss,
+    #    substring trap ('Loc' vs 'Edge-Loc+Scratch'), and malformed '+' truth (excluded from denominator)
+    class _CompositeStubClf:
+        def __init__(self, labels: list[str]) -> None:
+            self._labels = list(labels)
+            self._idx = 0
+
+        def predict(self, _wm, settings=None):
+            lbl = self._labels[self._idx]
+            self._idx += 1
+            return VisionPrediction(
+                top1_label=lbl,
+                top1_prob=0.82,
+                top2_label="Scratch" if lbl != "Scratch" else "Edge-Ring",
+                top2_prob=0.12,
+                margin=0.70,
+                probabilities={lbl: 0.82},
+                needs_vlm_review=True,
+                vlm_trigger_reasons=["composite_suspected"],
+                inference_ms=1.0,
+                feature_summary={},
+                feature_vector=[0.0] * 28,
+            )
+
+    class _CompositeDuckDB:
+        db_path = None
+        _records = {
+            "W-COMP-PRI": {"wafer_id": "W-COMP-PRI", "yield_pct": 72.0, "true_pattern": "Edge-Ring+Scratch", "wafer_map": [[1, 2], [2, 1]]},
+            "W-COMP-SEC": {"wafer_id": "W-COMP-SEC", "yield_pct": 74.0, "true_pattern": " Edge-Ring + Scratch ", "wafer_map": [[1, 2], [2, 1]]},
+            "W-COMP-MISS": {"wafer_id": "W-COMP-MISS", "yield_pct": 75.0, "true_pattern": "Edge-Ring+Scratch", "wafer_map": [[1, 2], [2, 1]]},
+            "W-SUBSTR-TRAP": {"wafer_id": "W-SUBSTR-TRAP", "yield_pct": 80.0, "true_pattern": "Edge-Loc+Scratch", "wafer_map": [[1, 2], [2, 1]]},
+            "W-PLUS-ONLY": {"wafer_id": "W-PLUS-ONLY", "yield_pct": 81.0, "true_pattern": " + ", "wafer_map": [[1, 2], [2, 1]]},
+        }
+
+        def get_wafer_records_batch(self, wafer_ids: list[str]):
+            return {wid: self._records.get(wid) for wid in wafer_ids}
+
+    sdb_unit = YmsSqliteStore(tmp_path / "r75_unit.db")
+    stub_clf = _CompositeStubClf(["Edge-Ring", "Scratch", "Random", "Loc", "Edge-Ring"])
+    monkeypatch.setattr(WaferOnnxClassifier, "get_instance", classmethod(lambda _cls, _cfg=None: stub_clf))
+
+    batch_res = replay_mod.run_bad_case_replay(
+        sdb_unit,
+        _CompositeDuckDB(),  # type: ignore[arg-type]
+        get_settings(),
+        bad_cases=[
+            {"analysis_id": "C-1", "wafer_id": "W-COMP-PRI", "lot_id": "CUSTOM_UPLOAD", "predicted_pattern": "Random"},
+            {"analysis_id": "C-2", "wafer_id": "W-COMP-SEC", "lot_id": "CUSTOM_UPLOAD", "predicted_pattern": "Random"},
+            {"analysis_id": "C-3", "wafer_id": "W-COMP-MISS", "lot_id": "CUSTOM_UPLOAD", "predicted_pattern": "Edge-Ring"},
+            {"analysis_id": "C-4", "wafer_id": "W-SUBSTR-TRAP", "lot_id": "CUSTOM_UPLOAD", "predicted_pattern": "Edge-Loc"},
+            {"analysis_id": "C-5", "wafer_id": "W-PLUS-ONLY", "lot_id": "CUSTOM_UPLOAD", "predicted_pattern": "Edge-Ring"},
+        ],
+        limit=10,
+    )
+    by_aid = {it["analysis_id"]: it for it in batch_res["items"]}
+    assert batch_res["truth_evaluated_count"] == 4
+    assert batch_res["onnx_truth_match_count"] == 2
+    assert batch_res["onnx_truth_match_rate"] == 0.5
+    assert by_aid["C-1"]["onnx_matches_truth"] is True and by_aid["C-1"]["truth_is_composite"] is True
+    assert by_aid["C-2"]["onnx_matches_truth"] is True and by_aid["C-2"]["true_pattern"] == "Edge-Ring+Scratch"
+    assert by_aid["C-3"]["onnx_matches_truth"] is False and by_aid["C-3"]["truth_is_composite"] is True
+    assert by_aid["C-4"]["onnx_matches_truth"] is False and by_aid["C-4"]["truth_is_composite"] is True
+    assert by_aid["C-5"]["onnx_matches_truth"] is None and by_aid["C-5"]["true_pattern"] is None
+    json.dumps(batch_res, allow_nan=False)
+
+    # 3. Write -> Read-Back E2E on real DuckDB composite wafer (LOT-202612-05, true_pattern='Edge-Ring+Scratch')
+    monkeypatch.undo()
+    real_ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    lot05_wafers = real_ddb.list_wafers("LOT-202612-05")
+    comp_wafer = next((w for w in lot05_wafers if "+" in str(w.get("true_pattern") or "")), None)
+    assert comp_wafer is not None, "Expected at least one composite wafer in LOT-202612-05"
+    comp_wid = comp_wafer["wafer_id"]
+    comp_truth = str(comp_wafer["true_pattern"])
+    comp_parts = [p.strip() for p in comp_truth.split("+") if p.strip()]
+    assert len(comp_parts) == 2
+
+    db_live = tmp_path / "r75_live_comp.db"
+    sdb_live = YmsSqliteStore(db_live)
+    cfg_live = replace(get_settings(), sqlite_path=db_live)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _c=None: sdb_live)
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg_live)
+
+    sdb_live.save_analysis(
+        analysis_id="YMS-R75-COMP-LIVE",
+        wafer_id=comp_wid,
+        lot_id="LOT-202612-05",
+        vision_route="onnx_only",
+        final_pattern="Random",
+        yield_pct=71.5,
+        status="pending_review",
+        report={
+            "defect_pattern": "Random",
+            "is_composite": False,
+            "severity": "critical",
+            "executive_summary": "误判复合缺陷晶圆为 Random",
+            "root_cause_hypotheses": [],
+            "cited_evidence_ids": ["ONNX-01"],
+        },
+        trace=[],
+        usage={},
+    )
+    client = TestClient(app)
+    rej = client.post(
+        "/api/yms/analyses/YMS-R75-COMP-LIVE/review",
+        json={"decision": "rejected", "rejection_reason": "视觉误判", "reviewer_note": "实为复合缺陷"},
+    )
+    assert rej.status_code == 200
+
+    api_replay = client.get("/api/yms/analyses/bad-cases/replay?limit=10")
+    assert api_replay.status_code == 200
+    body = api_replay.json()
+    item = next(it for it in body["items"] if it["analysis_id"] == "YMS-R75-COMP-LIVE")
+    assert item["true_pattern"] == comp_truth
+    assert item["truth_is_composite"] is True
+    expected_match = item["replay_pattern"] in comp_parts
+    assert item["onnx_matches_truth"] is expected_match
+    assert body["truth_evaluated_count"] == 1
+    assert body["onnx_truth_match_count"] == (1 if expected_match else 0)
+
+
