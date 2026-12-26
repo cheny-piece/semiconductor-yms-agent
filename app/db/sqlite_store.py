@@ -208,6 +208,13 @@ class YmsSqliteStore:
             return
 
         now = _utc_now()
+        existing_vca_by_aid: dict[str, set[str]] = {}
+        for er in conn.execute("SELECT case_id, analysis_id FROM verified_case_analyses").fetchall():
+            e_aid = str(er["analysis_id"] or "").strip()
+            e_cid = str(er["case_id"] or "").strip()
+            if e_aid and e_cid:
+                existing_vca_by_aid.setdefault(e_aid, set()).add(e_cid)
+
         sig_to_case: dict[tuple[str, str, str, str], str] = {}
         aid_to_case: dict[str, str] = {}
         for vc in vc_rows:
@@ -223,6 +230,9 @@ class YmsSqliteStore:
                 sig_to_case[sig] = cid
             if aid:
                 aid_to_case.setdefault(aid, cid)
+                existing_cases = existing_vca_by_aid.get(aid)
+                if existing_cases and cid not in existing_cases:
+                    continue
                 ana = conn.execute(
                     "SELECT status FROM analyses WHERE analysis_id = ?",
                     (aid,),
@@ -235,6 +245,9 @@ class YmsSqliteStore:
                         """,
                         (cid, aid, str(vc["created_at"] or now)),
                     )
+                    existing_vca_by_aid.setdefault(aid, set()).add(cid)
+
+        already_linked_aids = set(existing_vca_by_aid.keys())
 
         confirmed_rows = conn.execute(
             """
@@ -245,9 +258,11 @@ class YmsSqliteStore:
         ).fetchall()
         for cr in confirmed_rows:
             aid = str(cr["analysis_id"])
+            if aid in already_linked_aids:
+                continue
             c_rep = _safe_json_loads(cr["report_json"], dict, dict)
             c_sig = _extract_case_signature(c_rep, str(cr["final_pattern"] or ""))
-            target_cid = sig_to_case.get(c_sig) or aid_to_case.get(aid)
+            target_cid = aid_to_case.get(aid) or sig_to_case.get(c_sig)
             if target_cid:
                 conn.execute(
                     """
@@ -256,6 +271,7 @@ class YmsSqliteStore:
                     """,
                     (target_cid, aid, str(cr["updated_at"] or cr["created_at"] or now)),
                 )
+                already_linked_aids.add(aid)
 
     def _seed_missing_case_links_conn(
         self,
@@ -293,10 +309,21 @@ class YmsSqliteStore:
                 )
         confirmed_rows = conn.execute(
             """
-            SELECT analysis_id, final_pattern, report_json
-            FROM analyses
-            WHERE status = 'confirmed'
-            """
+            SELECT a.analysis_id, a.final_pattern, a.report_json
+            FROM analyses a
+            WHERE a.status = 'confirmed'
+              AND NOT EXISTS (
+                  SELECT 1 FROM verified_case_analyses vca
+                  WHERE vca.analysis_id = a.analysis_id
+                    AND vca.case_id != ?
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM verified_cases vc
+                  WHERE vc.analysis_id = a.analysis_id
+                    AND vc.case_id != ?
+              )
+            """,
+            (case_id, case_id),
         ).fetchall()
         for cr in confirmed_rows:
             aid = str(cr["analysis_id"])
@@ -868,13 +895,31 @@ class YmsSqliteStore:
             else:
                 # Rejecting an analysis must remove its case links and clean up any active verified_cases
                 # it backed so RAG never retrieves conflicting CASE-* and PITFALL-* records simultaneously.
-                if was_confirmed:
+                has_explicit_case_link = (
+                    conn.execute(
+                        """
+                        SELECT 1 FROM verified_case_analyses WHERE analysis_id = ?
+                        UNION ALL
+                        SELECT 1 FROM verified_cases WHERE analysis_id = ?
+                        LIMIT 1
+                        """,
+                        (analysis_id, analysis_id),
+                    ).fetchone()
+                    is not None
+                )
+                if was_confirmed and not has_explicit_case_link:
+                    # Legacy fallback: only match unlinked active cases by signature when neither this
+                    # analysis nor the target case has explicit verified_case_analyses ownership.
                     active_targets = conn.execute(
                         """
                         SELECT case_id, analysis_id, hit_count, defect_pattern,
                                COALESCE(root_step, '') AS root_step,
                                COALESCE(root_tool, '') AS root_tool,
-                               COALESCE(root_chamber, '') AS root_chamber
+                               COALESCE(root_chamber, '') AS root_chamber,
+                               EXISTS (
+                                   SELECT 1 FROM verified_case_analyses vca_any
+                                   WHERE vca_any.case_id = verified_cases.case_id
+                               ) AS has_vca_links
                         FROM verified_cases
                         WHERE COALESCE(NULLIF(TRIM(status), ''), 'active') = 'active'
                           AND (
@@ -885,7 +930,11 @@ class YmsSqliteStore:
                                       AND vca.analysis_id = ?
                                 )
                                 OR (
-                                    defect_pattern = ?
+                                    NOT EXISTS (
+                                        SELECT 1 FROM verified_case_analyses vca_any
+                                        WHERE vca_any.case_id = verified_cases.case_id
+                                    )
+                                    AND defect_pattern = ?
                                     AND COALESCE(root_step, '') = ?
                                     AND COALESCE(root_tool, '') = ?
                                     AND COALESCE(root_chamber, '') = ?
@@ -901,7 +950,11 @@ class YmsSqliteStore:
                         SELECT case_id, analysis_id, hit_count, defect_pattern,
                                COALESCE(root_step, '') AS root_step,
                                COALESCE(root_tool, '') AS root_tool,
-                               COALESCE(root_chamber, '') AS root_chamber
+                               COALESCE(root_chamber, '') AS root_chamber,
+                               EXISTS (
+                                   SELECT 1 FROM verified_case_analyses vca_any
+                                   WHERE vca_any.case_id = verified_cases.case_id
+                               ) AS has_vca_links
                         FROM verified_cases
                         WHERE COALESCE(NULLIF(TRIM(status), ''), 'active') = 'active'
                           AND (
@@ -940,20 +993,53 @@ class YmsSqliteStore:
                 )
 
                 if active_targets:
-                    remaining_confirmed_rows = conn.execute(
-                        """
-                        SELECT analysis_id, final_pattern, report_json
-                        FROM analyses
-                        WHERE status = 'confirmed' AND analysis_id != ?
-                        ORDER BY updated_at DESC, created_at DESC
-                        """,
-                        (analysis_id,),
-                    ).fetchall()
-                    sig_to_confirmed: dict[tuple[str, str, str, str], list[str]] = {}
-                    for cr in remaining_confirmed_rows:
-                        c_rep = _safe_json_loads(cr["report_json"], dict, dict)
-                        c_sig = _extract_case_signature(c_rep, str(cr["final_pattern"] or ""))
-                        sig_to_confirmed.setdefault(c_sig, []).append(str(cr["analysis_id"]))
+                    needs_legacy_sig_scan = any(not bool(t["has_vca_links"]) for t in active_targets)
+                    legacy_confirmed_candidates: list[tuple[str, tuple[str, str, str, str], set[str]]] = []
+                    if needs_legacy_sig_scan:
+                        # Legacy fallback only for cases without verified_case_analyses rows.
+                        # Exclude analyses linked to revoked cases (or owned by another case) so
+                        # manually revoked case analyses can never resurrect onto an active case.
+                        remaining_confirmed_rows = conn.execute(
+                            """
+                            SELECT a.analysis_id, a.final_pattern, a.report_json
+                            FROM analyses a
+                            WHERE a.status = 'confirmed'
+                              AND a.analysis_id != ?
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM verified_case_analyses vca
+                                  JOIN verified_cases vc ON vc.case_id = vca.case_id
+                                  WHERE vca.analysis_id = a.analysis_id
+                                    AND vc.status = 'revoked'
+                              )
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM verified_cases vc
+                                  WHERE vc.analysis_id = a.analysis_id
+                                    AND vc.status = 'revoked'
+                              )
+                            ORDER BY a.updated_at DESC, a.created_at DESC
+                            """,
+                            (analysis_id,),
+                        ).fetchall()
+                        bound_cases_by_aid: dict[str, set[str]] = {}
+                        for br in conn.execute(
+                            """
+                            SELECT analysis_id, case_id FROM verified_case_analyses
+                            UNION
+                            SELECT analysis_id, case_id FROM verified_cases
+                            WHERE analysis_id IS NOT NULL AND TRIM(analysis_id) != ''
+                            """
+                        ).fetchall():
+                            b_aid = str(br["analysis_id"] or "").strip()
+                            b_cid = str(br["case_id"] or "").strip()
+                            if b_aid and b_cid:
+                                bound_cases_by_aid.setdefault(b_aid, set()).add(b_cid)
+                        for cr in remaining_confirmed_rows:
+                            cr_aid = str(cr["analysis_id"])
+                            c_rep = _safe_json_loads(cr["report_json"], dict, dict)
+                            c_sig = _extract_case_signature(c_rep, str(cr["final_pattern"] or ""))
+                            legacy_confirmed_candidates.append(
+                                (cr_aid, c_sig, bound_cases_by_aid.get(cr_aid, set()))
+                            )
 
                     revoke_note = (
                         f"关联分析 {analysis_id} 已被人工驳回"
@@ -961,6 +1047,7 @@ class YmsSqliteStore:
                     )
                     for target in active_targets:
                         t_cid = str(target["case_id"])
+                        t_has_vca_links = bool(target["has_vca_links"])
                         t_sig = (
                             str(target["defect_pattern"] or ""),
                             str(target["root_step"] or ""),
@@ -980,9 +1067,15 @@ class YmsSqliteStore:
                                 (t_cid, analysis_id),
                             ).fetchall()
                         ]
-                        remaining_ids = list(
-                            dict.fromkeys(linked_remaining + sig_to_confirmed.get(t_sig, []))
-                        )
+                        if t_has_vca_links:
+                            remaining_ids = list(dict.fromkeys(linked_remaining))
+                        else:
+                            legacy_matches = [
+                                cr_aid
+                                for cr_aid, c_sig, bound_cids in legacy_confirmed_candidates
+                                if c_sig == t_sig and (not bound_cids or bound_cids == {t_cid})
+                            ]
+                            remaining_ids = list(dict.fromkeys(linked_remaining + legacy_matches))
                         for rem_aid in remaining_ids:
                             conn.execute(
                                 """

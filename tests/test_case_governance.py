@@ -415,3 +415,213 @@ def test_round67_p1_23_merged_case_idempotent_hits_linked_case_id_and_legacy_bac
     assert leg_reconf["case_id"] == "CASE-LEG01"
     assert legacy_store.list_verified_cases(status="active")[0]["hit_count"] == 2
 
+
+def test_round74_p1_27_reject_does_not_resurrect_revoked_case_analysis_or_pollute_rag(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import json
+    import sqlite3
+
+    db_path = tmp_path / "round74_p1_27.db"
+    store = YmsSqliteStore(db_path)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: store)
+    client = TestClient(app)
+
+    # 1. Core Happy Path + Write -> Read-Back + RAG Contract:
+    #    Confirm A1 -> CASE-1 -> manually revoke CASE-1 -> confirm A2 (same signature) -> CASE-2
+    #    -> reject A2 MUST auto-revoke CASE-2, NEVER steal/resurrect A1 from revoked CASE-1,
+    #    and RAG MUST return PITFALL-A2 with ZERO active CASE-* (no CASE-*/PITFALL-* double-active pollution).
+    _seed_analysis(store, "ANA-R74-A1", "ETCH-03/CH-B 旧版聚焦环磨损结论")
+    _seed_analysis(store, "ANA-R74-A2", "ETCH-03/CH-B 新版聚焦环磨损结论")
+
+    r_a1 = client.post("/api/yms/analyses/ANA-R74-A1/review", json={"decision": "confirmed"})
+    assert r_a1.status_code == 200
+    case1_id = r_a1.json()["case_id"]
+    assert case1_id
+
+    rev_c1 = client.post(f"/api/yms/cases/{case1_id}/revoke", json={"reason": "旧工艺结论已废弃"})
+    assert rev_c1.status_code == 200
+
+    r_a2 = client.post("/api/yms/analyses/ANA-R74-A2/review", json={"decision": "confirmed"})
+    assert r_a2.status_code == 200
+    case2_id = r_a2.json()["case_id"]
+    assert case2_id and case2_id != case1_id and r_a2.json()["merged"] is False
+
+    # Simulate service restart (_init_schema / _backfill_verified_case_links):
+    # must NOT cross-link A1 (revoked CASE-1) onto active CASE-2.
+    YmsSqliteStore._INITIALIZED_PATHS.discard(db_path.resolve())
+    store = YmsSqliteStore(db_path)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: store)
+    with sqlite3.connect(str(db_path)) as conn:
+        c2_links = {
+            r[0]
+            for r in conn.execute(
+                "SELECT analysis_id FROM verified_case_analyses WHERE case_id = ?",
+                (case2_id,),
+            ).fetchall()
+        }
+        c1_links = {
+            r[0]
+            for r in conn.execute(
+                "SELECT analysis_id FROM verified_case_analyses WHERE case_id = ?",
+                (case1_id,),
+            ).fetchall()
+        }
+    assert c2_links == {"ANA-R74-A2"}
+    assert c1_links == {"ANA-R74-A1"}
+
+    # Reject A2: CASE-2 MUST be revoked cleanly; A1 MUST stay solely on revoked CASE-1.
+    rej_a2 = client.post(
+        "/api/yms/analyses/ANA-R74-A2/review",
+        json={"decision": "rejected", "rejection_reason": "归因机台错误", "reviewer_note": "实为外围传输划伤"},
+    )
+    assert rej_a2.status_code == 200
+    rej_body = rej_a2.json()
+    assert rej_body["status"] == "rejected"
+    assert rej_body["case_id"] is None
+    assert rej_body["revoked_case_ids"] == [case2_id]
+
+    cases_after = client.get("/api/yms/cases?status=all").json()
+    assert cases_after["active_count"] == 0
+    assert cases_after["revoked_count"] == 2
+    by_cid = {c["case_id"]: c for c in cases_after["cases"]}
+    assert by_cid[case1_id]["status"] == "revoked"
+    assert by_cid[case1_id]["analysis_id"] == "ANA-R74-A1"
+    assert by_cid[case2_id]["status"] == "revoked"
+    assert by_cid[case2_id]["analysis_id"] == "ANA-R74-A2"
+
+    # A2 has linked_case_id=None, and direct restore of auto-revoked CASE-2 is blocked (409)
+    assert client.get("/api/yms/analyses/ANA-R74-A2").json()["linked_case_id"] is None
+    assert client.post(f"/api/yms/cases/{case2_id}/restore").status_code == 409
+
+    # RAG retrieval returns PITFALL-ANA-R74-A2 and ZERO active CASE-* (zero double-active pollution)
+    rag_hits = search_knowledge_and_cases(
+        "Edge-Ring ETCH-03 聚焦环",
+        defect_type="Edge-Ring",
+        sqlite_store=store,
+        top_k=10,
+        include_pitfalls=True,
+    )
+    assert any(h["evidence_id"] == "PITFALL-ANA-R74-A2" for h in rag_hits)
+    assert all(not str(h["evidence_id"]).startswith("CASE-") for h in rag_hits)
+
+    # 2. Boundary: merged active CASE-3 (A3 + A4) coexisting with manually revoked CASE-1 (A1):
+    #    - Rejecting A3 decrements CASE-3 hit_count 2 -> 1 (does NOT pull A1 to inflate back to 2)
+    #    - Rejecting A1 (owned by revoked CASE-1) does NOT disturb active CASE-3 (backed by A4)
+    #    - Rejecting A4 then revokes CASE-3 cleanly
+    _seed_analysis(store, "ANA-R74-A3", "ETCH-03/CH-B 第三次边缘环")
+    _seed_analysis(store, "ANA-R74-A4", "ETCH-03/CH-B 第四次边缘环")
+    r_a3 = client.post("/api/yms/analyses/ANA-R74-A3/review", json={"decision": "confirmed"})
+    r_a4 = client.post("/api/yms/analyses/ANA-R74-A4/review", json={"decision": "confirmed"})
+    assert r_a3.status_code == 200 and r_a4.status_code == 200
+    case3_id = r_a3.json()["case_id"]
+    assert r_a4.json()["case_id"] == case3_id and r_a4.json()["merged"] is True
+    assert store.list_verified_cases(status="active")[0]["hit_count"] == 2
+
+    rej_a3 = client.post(
+        "/api/yms/analyses/ANA-R74-A3/review",
+        json={"decision": "rejected", "rejection_reason": "视觉误判"},
+    )
+    assert rej_a3.status_code == 200
+    assert rej_a3.json()["revoked_case_ids"] == []
+    active_after_a3 = store.list_verified_cases(status="active")
+    assert len(active_after_a3) == 1
+    assert active_after_a3[0]["case_id"] == case3_id
+    assert active_after_a3[0]["hit_count"] == 1
+    assert active_after_a3[0]["analysis_id"] == "ANA-R74-A4"
+
+    # Negative / cross-case isolation: rejecting A1 (from revoked CASE-1) leaves active CASE-3 intact
+    rej_a1 = client.post(
+        "/api/yms/analyses/ANA-R74-A1/review",
+        json={"decision": "rejected", "rejection_reason": "确认废弃"},
+    )
+    assert rej_a1.status_code == 200
+    assert rej_a1.json()["revoked_case_ids"] == []
+    active_after_a1 = store.list_verified_cases(status="active")
+    assert len(active_after_a1) == 1
+    assert active_after_a1[0]["case_id"] == case3_id
+    assert active_after_a1[0]["hit_count"] == 1
+    assert active_after_a1[0]["analysis_id"] == "ANA-R74-A4"
+    # And now revoked CASE-1 can no longer be restored because A1 is rejected (409)
+    assert client.post(f"/api/yms/cases/{case1_id}/restore").status_code == 409
+
+    # Rejecting final backing A4 revokes CASE-3
+    rej_a4 = client.post(
+        "/api/yms/analyses/ANA-R74-A4/review",
+        json={"decision": "rejected", "rejection_reason": "归因偏差"},
+    )
+    assert rej_a4.status_code == 200
+    assert rej_a4.json()["revoked_case_ids"] == [case3_id]
+    assert store.get_verified_case_counts() == {"active_count": 0, "revoked_count": 3}
+
+    # 3. Legacy fallback boundary (unlinked DB rows without verified_case_analyses):
+    #    - CASE-LEG-REV (revoked, analysis_id='LEG-REV-1') and CASE-LEG-ACT (active, analysis_id='LEG-ACT-2',
+    #      plus unlinked merged 'LEG-ACT-1') exist without vca rows.
+    #    - Rejecting LEG-ACT-2 keeps LEG-ACT-1 (hit_count=1) and EXCLUDES LEG-REV-1;
+    #    - Rejecting LEG-ACT-1 then revokes CASE-LEG-ACT cleanly and NEVER resurrects LEG-REV-1.
+    legacy_db = tmp_path / "round74_legacy_no_vca.db"
+    legacy_store = YmsSqliteStore(legacy_db)
+    rep_json = json.dumps(
+        {
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "legacy summary",
+            "root_cause_hypotheses": [{"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}],
+            "eight_d_draft": {"d5_corrective_actions": ["更换聚焦环"]},
+        },
+        ensure_ascii=False,
+    )
+    with sqlite3.connect(str(legacy_db)) as conn:
+        for aid, ts in (
+            ("LEG-REV-1", "2026-12-20T01:00:00+00:00"),
+            ("LEG-ACT-1", "2026-12-20T02:00:00+00:00"),
+            ("LEG-ACT-2", "2026-12-20T03:00:00+00:00"),
+        ):
+            conn.execute(
+                "INSERT INTO analyses VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (aid, "W-LEG", "LOT-LEG", "onnx_only", "Edge-Ring", 80.0, "confirmed", None, None, rep_json, "[]", "{}", ts, ts),
+            )
+        # Insert revoked and active cases directly with NO verified_case_analyses rows
+        conn.execute(
+            "INSERT INTO verified_cases VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("CASE-LEG-REV", "LEG-REV-1", "Edge-Ring", "ETCH_MAIN", "ETCH-03", "CH-B", "old", "fix", "revoked", "手动废弃", "2026-12-20T01:30:00+00:00", 1, "2026-12-20T01:00:00+00:00"),
+        )
+        conn.execute(
+            "INSERT INTO verified_cases VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("CASE-LEG-ACT", "LEG-ACT-2", "Edge-Ring", "ETCH_MAIN", "ETCH-03", "CH-B", "new", "fix", "active", None, None, 2, "2026-12-20T02:00:00+00:00"),
+        )
+        conn.commit()
+
+    # Reject LEG-ACT-2: legacy fallback recovers ONLY unlinked LEG-ACT-1, excluding revoked LEG-REV-1
+    leg_rej1 = legacy_store.submit_review("LEG-ACT-2", decision="rejected", rejection_reason="样本误判")
+    assert leg_rej1["revoked_case_ids"] == []
+    leg_active = legacy_store.list_verified_cases(status="active")
+    assert len(leg_active) == 1
+    assert leg_active[0]["case_id"] == "CASE-LEG-ACT"
+    assert leg_active[0]["hit_count"] == 1
+    assert leg_active[0]["analysis_id"] == "LEG-ACT-1"
+
+    # Reject LEG-ACT-1: CASE-LEG-ACT must now be revoked; LEG-REV-1 must NEVER resurrect
+    leg_rej2 = legacy_store.submit_review("LEG-ACT-1", decision="rejected", rejection_reason="归因错误")
+    assert leg_rej2["revoked_case_ids"] == ["CASE-LEG-ACT"]
+    assert legacy_store.get_verified_case_counts() == {"active_count": 0, "revoked_count": 2}
+
+    # Confirming a new LEG-NEW-1 into a legacy unlinked active case via _seed_missing_case_links_conn
+    # also excludes LEG-REV-1 from revoked CASE-LEG-REV
+    with sqlite3.connect(str(legacy_db)) as conn:
+        conn.execute(
+            "INSERT INTO analyses VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("LEG-SOLO-1", "W-LEG", "LOT-LEG", "onnx_only", "Edge-Ring", 80.0, "confirmed", None, None, rep_json, "[]", "{}", "2026-12-21T01:00:00+00:00", "2026-12-21T01:00:00+00:00"),
+        )
+        conn.execute(
+            "INSERT INTO verified_cases VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("CASE-LEG-SOLO", "LEG-SOLO-1", "Edge-Ring", "ETCH_MAIN", "ETCH-03", "CH-B", "solo", "fix", "active", None, None, 1, "2026-12-21T01:00:00+00:00"),
+        )
+        conn.commit()
+    _seed_analysis(legacy_store, "LEG-SOLO-2", "ETCH-03/CH-B 合并到无关联表旧案例")
+    leg_merge = legacy_store.submit_review("LEG-SOLO-2", decision="confirmed")
+    assert leg_merge["case_id"] == "CASE-LEG-SOLO" and leg_merge["merged"] is True
+    # Must be 2 (LEG-SOLO-1 + LEG-SOLO-2), NOT 3 (LEG-REV-1 must stay excluded!)
+    assert legacy_store.list_verified_cases(status="active")[0]["hit_count"] == 2
+
+
