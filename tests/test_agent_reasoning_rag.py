@@ -754,6 +754,10 @@ def test_graph_helpers_and_stream_branches_vlm_custom_breaker_and_fallbacks(tmp_
             sqlite_store=sdb_llm,
         )
     )
+    bad_json_tc = next(e["data"] for e in fail_evts if e["event"] == "tool_call")
+    assert bad_json_tc["tool"] == "find_similar_wafers"
+    assert bad_json_tc["result"]["ok"] is False
+    assert bad_json_tc["result"]["error_type"] == "invalid_arguments"
     verify_list = [e["data"] for e in fail_evts if e["event"] == "verify"]
     assert len(verify_list) == 2
     assert verify_list[0]["passed"] is False and verify_list[0]["attempt"] == 1
@@ -3728,6 +3732,374 @@ def test_round78_rag_explicit_defect_chinese_alias_isolation_and_vlm_resilience(
     persisted = client.get(f"/api/yms/analyses/{done_evt['analysis_id']}").json()
     assert persisted["vision_route"] == "text_fallback"
     assert persisted["usage"]["vlm_calls"] == 0
+
+
+def test_round81_p1_31_defect_pattern_normalization_and_malformed_tool_args(tmp_path, monkeypatch) -> None:
+    """Round 81 (YMS-P1-31): canonical defect_pattern normalization, Chinese/bracket rejection,
+    strict malformed tool-arg invalid_arguments handling, and anti-signature-split case merge."""
+    from app.agent.tools import YmsToolExecutor
+    from app.agent.verifier import (
+        CANONICAL_DEFECT_CLASSES,
+        build_deterministic_fallback_report,
+        normalize_defect_pattern,
+    )
+    from app.vision.features import DEFECT_CLASSES
+
+    # 1. Contract: verifier canonical class tuple matches vision DEFECT_CLASSES 1:1
+    assert CANONICAL_DEFECT_CLASSES == tuple(DEFECT_CLASSES)
+
+    # 2. Happy & boundary normalization for single & composite defect_pattern
+    for raw_in, expected in (
+        ("Edge-Ring", "Edge-Ring"),
+        ("  edge-ring  ", "Edge-Ring"),
+        ("edge_ring", "Edge-Ring"),
+        ("Edge Ring", "Edge-Ring"),
+        ("EdgeRing", "Edge-Ring"),
+        ("NEAR_FULL", "Near-full"),
+        ("Near-Full", "Near-full"),
+        ("edge_loc", "Edge-Loc"),
+        ("NONE", "none"),
+        ("edge_ring + scratch", "Edge-Ring+Scratch"),
+        ("Edge-Ring+Scratch", "Edge-Ring+Scratch"),
+        ("Edge-Ring+Edge-Ring", "Edge-Ring"),
+        ("donut + center + scratch", "Donut+Center+Scratch"),
+    ):
+        norm, err = normalize_defect_pattern(raw_in)
+        assert err is None, f"unexpected error for {raw_in!r}: {err}"
+        assert norm == expected
+
+    # 3. Negative cases: empty, Chinese, parentheses/brackets, invalid separators, unknown labels, none+defect
+    for bad_raw in (
+        "",
+        "   ",
+        "Edge-Ring（边缘环）",
+        "Edge-Ring (边缘环状缺陷)",
+        "Edge-Ring (Focus Ring)",
+        "Edge-Ring+Scratch（复合缺陷）",
+        "[Edge-Ring]",
+        "边缘环",
+        "边缘环+划痕",
+        "Edge-Ring 边缘环",
+        "Edge-Ring/Scratch",
+        "Edge-Ring, Scratch",
+        "Edge-Ring+",
+        "+Scratch",
+        "Edge-Ring++Scratch",
+        "-Edge-Ring",
+        "Edge-Ring-",
+        "UnknownDefect",
+        "Edge-Ring+Unknown",
+        "none+Scratch",
+        "Edge-Ring+none",
+        "none+none",
+    ):
+        norm, err = normalize_defect_pattern(bad_raw)
+        assert norm is None, f"should reject {bad_raw!r}, got {norm!r}"
+        assert err is not None and "defect_pattern" in err
+
+    # 4. verify_report normalizes canonical variants & syncs is_composite; rejects Chinese/parentheses
+    base_valid = {
+        "defect_pattern": "edge_ring + scratch",
+        "is_composite": False,
+        "severity": "critical",
+        "executive_summary": "双腔室复合缺陷确认",
+        "root_cause_hypotheses": [
+            {
+                "step_id": "ETCH_MAIN",
+                "tool_id": "ETCH-03",
+                "chamber_id": "CH-B",
+                "confidence": 0.93,
+                "rationale": "STAT-01 指向 ETCH-03 CH-B",
+                "evidence_ids": ["STAT-01"],
+            }
+        ],
+        "cited_evidence_ids": ["ONNX-01", "STAT-01"],
+        "eight_d_draft": {
+            "d2_problem": "Edge-Ring+Scratch 异常",
+            "d3_containment": ["暂停 CH-B"],
+            "d4_root_cause": "聚焦环磨损叠加机械划伤",
+            "d5_corrective_actions": ["更换聚焦环并排查传输路径"],
+            "d6_verification": ["控片验证 >=96%"],
+        },
+    }
+    parsed_comp, errs_comp = verify_report(
+        base_valid,
+        {"ONNX-01", "STAT-01"},
+        valid_entities={("ETCH_MAIN", "ETCH-03", "CH-B")},
+    )
+    assert errs_comp == [] and parsed_comp is not None
+    assert parsed_comp.defect_pattern == "Edge-Ring+Scratch"
+    assert parsed_comp.is_composite is True
+
+    parsed_none, errs_none = verify_report(
+        {
+            **base_valid,
+            "defect_pattern": "NONE",
+            "is_composite": True,
+            "severity": "normal",
+            "root_cause_hypotheses": [],
+            "cited_evidence_ids": ["ONNX-01"],
+        },
+        {"ONNX-01"},
+        valid_entities=set(),
+    )
+    assert errs_none == [] and parsed_none is not None
+    assert parsed_none.defect_pattern == "none"
+    assert parsed_none.is_composite is False
+
+    parsed_zh_bad, errs_zh_bad = verify_report(
+        {**base_valid, "defect_pattern": "Edge-Ring（边缘环）"},
+        {"ONNX-01", "STAT-01"},
+        valid_entities={("ETCH_MAIN", "ETCH-03", "CH-B")},
+    )
+    assert parsed_zh_bad is None
+    assert any("defect_pattern" in e and "parenthetical" in e for e in errs_zh_bad)
+
+    fb_rep = build_deterministic_fallback_report(
+        wafer_id="LOT-202612-01-W01",
+        lot_id="LOT-202612-01",
+        final_pattern="edge_ring + scratch",
+        is_composite=False,
+        yield_pct=78.0,
+        commonality={"suspects": []},
+        kb_docs=[],
+        vlm_result=None,
+        fallback_reason="unit_test",
+    )
+    assert fb_rep["defect_pattern"] == "Edge-Ring+Scratch"
+    assert fb_rep["is_composite"] is True
+
+    # 5. Strict tool-call argument parser unit coverage
+    assert graph_mod._parse_tool_call_arguments("find_similar_wafers", None) == ({}, None)
+    assert graph_mod._parse_tool_call_arguments("find_similar_wafers", "") == ({}, None)
+    assert graph_mod._parse_tool_call_arguments("find_similar_wafers", "   ") == ({}, None)
+    assert graph_mod._parse_tool_call_arguments("find_similar_wafers", {"top_k": 3}) == ({"top_k": 3}, None)
+    assert graph_mod._parse_tool_call_arguments("find_similar_wafers", '{"top_k": 3}') == ({"top_k": 3}, None)
+    for bad_arg in ("{not-json", '{"sql": "SELECT', "[1, 2]", "123", "null", '"str"', '{"top_k": NaN}', [1, 2], 42):
+        parsed_arg, arg_err = graph_mod._parse_tool_call_arguments("find_similar_wafers", bad_arg)
+        assert parsed_arg == {}
+        assert arg_err is not None and "find_similar_wafers" in arg_err
+
+    # 6. Full E2E + Write -> Read-Back: malformed tool JSON -> explicit invalid_arguments (no executor call) ->
+    #    LLM self-recovers -> Chinese bracket defect_pattern blocked on attempt 1 -> reflection retry fixes to
+    #    variant English -> normalized & merged into single verified_case without signature split.
+    db_path = tmp_path / "round81_p1_31.db"
+    sdb = YmsSqliteStore(db_path)
+    ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    rec = ddb.get_wafer_record("LOT-202612-01-W01")
+    assert rec is not None
+    wafer_map = np.asarray(rec["wafer_map"], dtype=np.uint8)
+
+    executed_tool_calls: list[tuple[str, dict]] = []
+    orig_execute = YmsToolExecutor.execute
+
+    def _spy_execute(self, tool_name: str, arguments: dict):
+        executed_tool_calls.append((tool_name, dict(arguments) if isinstance(arguments, dict) else {}))
+        return orig_execute(self, tool_name, arguments)
+
+    monkeypatch.setattr(YmsToolExecutor, "execute", _spy_execute)
+
+    run_mode = "run1_malformed_and_reflect"
+    call_idx = 0
+    captured_messages: list[list[dict]] = []
+
+    class _FakeResp81:
+        def __init__(self, msg: dict) -> None:
+            self._msg = msg
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "choices": [{"message": self._msg}],
+                "usage": {"prompt_tokens": 30, "completion_tokens": 20, "total_tokens": 50},
+            }
+
+    def _make_report(pattern_str: str) -> str:
+        return json.dumps(
+            {
+                "defect_pattern": pattern_str,
+                "is_composite": False,
+                "severity": "high",
+                "executive_summary": "ETCH-03 CH-B 聚焦环磨损引发边缘环良率异常",
+                "root_cause_hypotheses": [
+                    {
+                        "step_id": "ETCH_MAIN",
+                        "tool_id": "ETCH-03",
+                        "chamber_id": "CH-B",
+                        "confidence": 0.94,
+                        "rationale": "STAT-01 共性检验显著指向 ETCH-03 CH-B",
+                        "evidence_ids": ["STAT-01"],
+                    }
+                ],
+                "cited_evidence_ids": ["ONNX-01", "STAT-01"],
+                "eight_d_draft": {
+                    "d2_problem": "LOT-202612-01-W01 出现边缘环缺陷",
+                    "d3_containment": ["暂停 CH-B 派工"],
+                    "d4_root_cause": "CH-B Focus Ring 磨损",
+                    "d5_corrective_actions": ["更换 CH-B Focus Ring"],
+                    "d6_verification": ["连续 2 批控片良率 >= 96%"],
+                },
+            },
+            ensure_ascii=False,
+        )
+
+    class _FakeClient81:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url: str, headers=None, json=None):
+            nonlocal call_idx
+            call_idx += 1
+            captured_messages.append(list(json["messages"]))
+            if run_mode == "run1_malformed_and_reflect":
+                if call_idx == 1:
+                    return _FakeResp81(
+                        {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "tc-malformed-json",
+                                    "type": "function",
+                                    "function": {"name": "find_similar_wafers", "arguments": '{"top_k": '},
+                                },
+                                {
+                                    "id": "tc-non-object-json",
+                                    "type": "function",
+                                    "function": {"name": "run_readonly_sql", "arguments": "[1, 2]"},
+                                },
+                            ],
+                        }
+                    )
+                if call_idx == 2:
+                    return _FakeResp81(
+                        {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "tc-recovered",
+                                    "type": "function",
+                                    "function": {"name": "find_similar_wafers", "arguments": '{"top_k": 2}'},
+                                }
+                            ],
+                        }
+                    )
+                if call_idx == 3:
+                    # Initial draft violates defect_pattern rule with Chinese parentheses
+                    return _FakeResp81({"role": "assistant", "content": _make_report("Edge-Ring（边缘环）")})
+                # Reflection retry fixes to lowercase/underscore English variant -> must normalize to "Edge-Ring"
+                return _FakeResp81({"role": "assistant", "content": _make_report("edge_ring")})
+
+            # Run 2: outputs space-separated variant "Edge Ring" -> must normalize & merge into same verified_case
+            return _FakeResp81({"role": "assistant", "content": _make_report("Edge Ring")})
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient81)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _c=None: sdb)
+
+    cfg = SimpleNamespace(
+        deepseek_api_key="test-key",
+        deepseek_base_url="https://example.invalid/v1",
+        deepseek_model="deepseek-chat",
+        vlm_api_key="",
+        vlm_base_url="https://example.invalid/v1",
+        vlm_model="glm-4v-flash",
+        vision_vlm_enabled=False,
+        vision_vlm_confidence_threshold=0.78,
+        vision_vlm_margin_threshold=0.18,
+        onnx_model_path=BASE_DIR / "models" / "wafer_classifier.onnx",
+        duckdb_path=BASE_DIR / "data" / "yms_analytics.duckdb",
+        sqlite_path=db_path,
+        registry_path=BASE_DIR / "config" / "agent_registry.json",
+        fdc_base_url="http://127.0.0.1:8001",
+        fdc_admin_api_key="",
+        max_daily_llm_calls=50,
+        max_daily_vlm_calls=50,
+        normal_yield_fast_pass_threshold=96.0,
+        max_agent_steps=3,
+    )
+
+    async def _run_stream(wid: str) -> list[dict]:
+        out = []
+        async for ev in graph_mod.stream_yms_analysis(
+            wafer_map=wafer_map,
+            wafer_id=wid,
+            lot_id=rec["lot_id"],
+            force_deep=True,
+            settings=cfg,
+            duckdb_store=ddb,
+            sqlite_store=sdb,
+        ):
+            out.append(ev)
+        return out
+
+    evts1 = asyncio.run(_run_stream(rec["wafer_id"]))
+    tc_evts1 = [e["data"] for e in evts1 if e["event"] == "tool_call"]
+    assert len(tc_evts1) == 3
+    assert tc_evts1[0]["result"]["ok"] is False
+    assert tc_evts1[0]["result"]["error_type"] == "invalid_arguments"
+    assert "Malformed JSON" in tc_evts1[0]["result"]["error"]
+    assert tc_evts1[1]["result"]["ok"] is False
+    assert tc_evts1[1]["result"]["error_type"] == "invalid_arguments"
+    assert "JSON object" in tc_evts1[1]["result"]["error"]
+    assert tc_evts1[2]["result"]["ok"] is True
+    assert tc_evts1[2]["result"]["evidence_id"] == "SIM-01"
+    # Executor was ONLY invoked once (for the recovered call), never for malformed args
+    assert executed_tool_calls == [("find_similar_wafers", {"top_k": 2})]
+
+    # Step 2 tool feedback exposed invalid_arguments to LLM
+    step2_tool_msgs = [m for m in captured_messages[1] if m.get("role") == "tool"]
+    assert len(step2_tool_msgs) == 2
+    assert all(json.loads(m["content"])["error_type"] == "invalid_arguments" for m in step2_tool_msgs)
+
+    # Attempt 1 rejected Chinese parentheses; reflection prompt included defect_pattern guidance; attempt 2 normalized
+    verify_evts1 = [e["data"] for e in evts1 if e["event"] == "verify"]
+    assert len(verify_evts1) == 2
+    assert verify_evts1[0]["passed"] is False
+    assert any("defect_pattern" in e for e in verify_evts1[0]["errors"])
+    assert verify_evts1[1]["passed"] is True
+    assert "defect_pattern 必须严格为标准英文类别" in captured_messages[3][-1]["content"]
+
+    done1 = next(e["data"] for e in evts1 if e["event"] == "done")
+    aid1 = done1["analysis_id"]
+    assert done1["report"]["defect_pattern"] == "Edge-Ring"
+
+    client = TestClient(app)
+    read1 = client.get(f"/api/yms/analyses/{aid1}").json()
+    assert read1["final_pattern"] == "Edge-Ring"
+    assert read1["report"]["defect_pattern"] == "Edge-Ring"
+
+    # Confirm Run 1 -> Run 2 with "Edge Ring" -> Confirm Run 2 -> verify NO signature split in verified_cases
+    rev1 = client.post(f"/api/yms/analyses/{aid1}/review", json={"decision": "confirmed"})
+    assert rev1.status_code == 200
+    cid1 = rev1.json()["case_id"]
+    assert cid1 and rev1.json()["merged"] is False
+
+    run_mode = "run2_variant_merge"
+    call_idx = 0
+    evts2 = asyncio.run(_run_stream("LOT-202612-01-W02"))
+    done2 = next(e["data"] for e in evts2 if e["event"] == "done")
+    aid2 = done2["analysis_id"]
+    assert done2["report"]["defect_pattern"] == "Edge-Ring"
+
+    rev2 = client.post(f"/api/yms/analyses/{aid2}/review", json={"decision": "confirmed"})
+    assert rev2.status_code == 200
+    assert rev2.json()["case_id"] == cid1
+    assert rev2.json()["merged"] is True
+
+    active_cases = client.get("/api/yms/cases", params={"status": "active"}).json()["cases"]
+    assert len(active_cases) == 1
+    assert active_cases[0]["case_id"] == cid1
+    assert active_cases[0]["defect_pattern"] == "Edge-Ring"
+    assert active_cases[0]["hit_count"] == 2
 
 
 

@@ -12,6 +12,7 @@ import numpy as np
 from app.agent.knowledge import compact_documents_for_llm, search_knowledge_and_cases, search_rejected_pitfalls
 from app.agent.tools import DUCKDB_SCHEMA_HINT, YmsToolExecutor, build_tool_schemas
 from app.agent.verifier import (
+    CANONICAL_DEFECT_CLASSES,
     _extract_entity_tuple,
     build_deterministic_fallback_report,
     collect_valid_entities,
@@ -39,6 +40,36 @@ from app.vision.vlm_reviewer import _text_feature_fallback, review_wafer_with_vl
 
 
 _MAX_TOOL_CALLS_PER_STEP = 6
+
+
+def _reject_nonstandard_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant: {token}")
+
+
+def _parse_tool_call_arguments(
+    fn_name: str,
+    raw_args: Any,
+) -> tuple[dict[str, Any], str | None]:
+    """Parse tool-call arguments strictly as a JSON object; never silently coerce malformed JSON to {}."""
+    label = fn_name or "unknown"
+    if raw_args is None:
+        return {}, None
+    if isinstance(raw_args, dict):
+        return raw_args, None
+    if isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if not stripped:
+            return {}, None
+        try:
+            parsed = json.loads(stripped, parse_constant=_reject_nonstandard_json_constant)
+        except json.JSONDecodeError as exc:
+            return {}, f"Malformed JSON arguments for tool '{label}': {exc.msg} (pos {exc.pos})."
+        except ValueError as exc:
+            return {}, f"Malformed JSON arguments for tool '{label}': {exc}."
+        if not isinstance(parsed, dict):
+            return {}, f"Tool '{label}' arguments must be a JSON object, got {type(parsed).__name__}."
+        return parsed, None
+    return {}, f"Tool '{label}' arguments must be a JSON object, got {type(raw_args).__name__}."
 
 
 SYSTEM_PROMPT = f"""你是半导体晶圆厂资深 YMS（良率管理系统）首席归因分析师。
@@ -660,17 +691,7 @@ async def stream_yms_analysis(
                         fn_block = tc_dict.get("function") if isinstance(tc_dict.get("function"), dict) else {}
                         fn_name = str(fn_block.get("name") or "").strip()
                         raw_args = fn_block.get("arguments")
-                        if isinstance(raw_args, dict):
-                            fn_args: Any = raw_args
-                        elif isinstance(raw_args, str):
-                            try:
-                                fn_args = json.loads(raw_args or "{}")
-                            except json.JSONDecodeError:
-                                fn_args = {}
-                        elif raw_args is None:
-                            fn_args = {}
-                        else:
-                            fn_args = {}
+                        fn_args, args_error = _parse_tool_call_arguments(fn_name, raw_args)
 
                         t_tool = time.perf_counter()
                         if tc_idx >= _MAX_TOOL_CALLS_PER_STEP:
@@ -685,13 +706,19 @@ async def stream_yms_analysis(
                                 "error_type": "invalid_tool_call",
                                 "error": "Tool call missing function name.",
                             }
+                        elif args_error is not None:
+                            tool_res = {
+                                "ok": False,
+                                "error_type": "invalid_arguments",
+                                "error": args_error,
+                            }
                         else:
                             tool_res = await asyncio.to_thread(executor.execute, fn_name, fn_args)
                         tool_ms = round((time.perf_counter() - t_tool) * 1000.0, 1)
                         call_record = {
                             "step": step + 1,
                             "tool": fn_name or "unknown",
-                            "arguments": fn_args if isinstance(fn_args, dict) else {},
+                            "arguments": fn_args,
                             "result": tool_res,
                             "elapsed_ms": tool_ms,
                         }
@@ -742,13 +769,19 @@ async def stream_yms_analysis(
                             if valid_entities
                             else "\n当前分析为独立 CSV 上传或无 MES 过站/共性实测机台实体，请将 root_cause_hypotheses 设为 []，严禁归因至跨批次或虚构机台/腔室。"
                         )
+                        defect_hint = (
+                            f"\ndefect_pattern 必须严格为标准英文类别（{'|'.join(CANONICAL_DEFECT_CLASSES)}）"
+                            "或 '+' 连接的复合格式（如 Edge-Ring+Scratch），严禁附加中文或括号说明。"
+                            if any("defect_pattern" in e for e in errors)
+                            else ""
+                        )
                         messages.append(
                             {
                                 "role": "user",
                                 "content": (
                                     "你的 JSON 报告未通过后端证据校验，错误如下：\n"
                                     + "\n".join(f"- {e}" for e in errors)
-                                    + f"\n请严格仅输出合法 JSON 对象（可用 evidence_ids: {sorted(executor.valid_evidence_ids)}{entity_hint}）。"
+                                    + f"\n请严格仅输出合法 JSON 对象（可用 evidence_ids: {sorted(executor.valid_evidence_ids)}{entity_hint}{defect_hint}）。"
                                 ),
                             }
                         )

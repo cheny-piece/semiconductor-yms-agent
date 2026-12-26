@@ -1,11 +1,90 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
 from app.utils import is_custom_upload_lot, normalize_lot_id
+
+CANONICAL_DEFECT_CLASSES: tuple[str, ...] = (
+    "Center",
+    "Donut",
+    "Edge-Loc",
+    "Edge-Ring",
+    "Loc",
+    "Near-full",
+    "Random",
+    "Scratch",
+    "none",
+)
+
+_DEFECT_CLASS_CANONICAL_MAP: dict[str, str] = {}
+for _cls in CANONICAL_DEFECT_CLASSES:
+    _low = _cls.lower()
+    _DEFECT_CLASS_CANONICAL_MAP[_low] = _cls
+    _DEFECT_CLASS_CANONICAL_MAP[_low.replace("-", "")] = _cls
+    _DEFECT_CLASS_CANONICAL_MAP[_low.replace("-", "_")] = _cls
+    _DEFECT_CLASS_CANONICAL_MAP[_low.replace("-", " ")] = _cls
+
+_FORBIDDEN_DEFECT_BRACKET_RE = re.compile(r"[()（）\[\]【】{}<>《》]")
+_VALID_DEFECT_SEGMENT_RE = re.compile(r"^[A-Za-z]+(?:[\s_\-]+[A-Za-z]+)*$")
+
+
+def normalize_defect_pattern(raw: Any) -> tuple[str | None, str | None]:
+    """Normalize defect_pattern into canonical English class or 'A+B' composite; reject Chinese/brackets/unknown labels."""
+    text = str(raw or "").strip()
+    if not text:
+        return None, "defect_pattern must be non-empty."
+    if _FORBIDDEN_DEFECT_BRACKET_RE.search(text):
+        return (
+            None,
+            f"defect_pattern '{text}' must not contain parenthetical or bracketed annotations; "
+            f"use canonical English class(es) only ({'|'.join(CANONICAL_DEFECT_CLASSES)}) "
+            "or '+' composite format like 'Edge-Ring+Scratch'.",
+        )
+    if any(ord(ch) > 127 for ch in text):
+        return (
+            None,
+            f"defect_pattern '{text}' must use canonical English class names "
+            f"({'|'.join(CANONICAL_DEFECT_CLASSES)}) or '+' composite format without Chinese/non-ASCII text.",
+        )
+
+    raw_parts = text.split("+")
+    canonical_parts: list[str] = []
+    for part in raw_parts:
+        seg = part.strip()
+        if not seg:
+            return (
+                None,
+                f"defect_pattern '{text}' contains an empty composite component around '+'.",
+            )
+        if not _VALID_DEFECT_SEGMENT_RE.fullmatch(seg):
+            return (
+                None,
+                f"defect_pattern '{text}' contains invalid component '{seg}'; "
+                f"use canonical English class(es) ({'|'.join(CANONICAL_DEFECT_CLASSES)}) separated only by '+'.",
+            )
+        norm_key = re.sub(r"[\s_\-]+", "-", seg.lower())
+        canonical = _DEFECT_CLASS_CANONICAL_MAP.get(norm_key) or _DEFECT_CLASS_CANONICAL_MAP.get(
+            norm_key.replace("-", "")
+        )
+        if canonical is None:
+            return (
+                None,
+                f"Unknown defect_pattern component '{seg}'; expected one of: {', '.join(CANONICAL_DEFECT_CLASSES)}.",
+            )
+        canonical_parts.append(canonical)
+
+    if len(raw_parts) > 1 and "none" in canonical_parts:
+        return (
+            None,
+            f"defect_pattern '{text}' cannot combine 'none' in a composite pattern.",
+        )
+
+    deduped = list(dict.fromkeys(canonical_parts))
+    return "+".join(deduped), None
 
 
 class RootCauseHypothesis(BaseModel):
@@ -139,12 +218,18 @@ def verify_report(
     except ValidationError as exc:
         return None, [f"Schema validation error: {err['loc']} - {err['msg']}" for err in exc.errors()]
 
-    parsed.defect_pattern = parsed.defect_pattern.strip()
+    norm_pattern, pattern_err = normalize_defect_pattern(parsed.defect_pattern)
     parsed.executive_summary = parsed.executive_summary.strip()
     parsed.eight_d_draft.d2_problem = parsed.eight_d_draft.d2_problem.strip()
     parsed.eight_d_draft.d4_root_cause = parsed.eight_d_draft.d4_root_cause.strip()
-    if not parsed.defect_pattern:
-        errors.append("defect_pattern must be non-empty.")
+    if pattern_err is not None or norm_pattern is None:
+        errors.append(pattern_err or "defect_pattern must be non-empty.")
+    else:
+        parsed.defect_pattern = norm_pattern
+        if "+" in norm_pattern:
+            parsed.is_composite = True
+        elif norm_pattern == "none":
+            parsed.is_composite = False
     if not parsed.executive_summary:
         errors.append("executive_summary must be non-empty.")
     if not parsed.eight_d_draft.d2_problem:
@@ -239,6 +324,13 @@ def build_deterministic_fallback_report(
     wafer_routing: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Safe deterministic fallback report when LLM is unavailable or verification fails."""
+    norm_final_pattern, _ = normalize_defect_pattern(final_pattern)
+    if norm_final_pattern:
+        final_pattern = norm_final_pattern
+        if "+" in final_pattern:
+            is_composite = True
+        elif final_pattern == "none":
+            is_composite = False
     suspects = [s for s in (commonality.get("suspects") or []) if isinstance(s, dict)]
     raw_sig_suspects = [s for s in suspects if s.get("is_significant")]
     visited_entities: set[tuple[str, str, str]] = set()
