@@ -8,6 +8,22 @@ from typing import Any
 import numpy as np
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+CUSTOM_UPLOAD_LOT_ID = "CUSTOM_UPLOAD"
+
+
+def normalize_lot_id(lot_id: Any, *, default: str = "") -> str:
+    """Normalize a lot_id string, canonicalizing any case/whitespace variant of CUSTOM_UPLOAD."""
+    cleaned = str(lot_id or "").strip()
+    if not cleaned:
+        return default
+    if cleaned.upper() == CUSTOM_UPLOAD_LOT_ID:
+        return CUSTOM_UPLOAD_LOT_ID
+    return cleaned
+
+
+def is_custom_upload_lot(lot_id: Any) -> bool:
+    """Return True if lot_id represents a standalone CUSTOM_UPLOAD (case/whitespace insensitive)."""
+    return normalize_lot_id(lot_id) == CUSTOM_UPLOAD_LOT_ID
 
 
 def safe_nonneg_int(val: Any) -> int:

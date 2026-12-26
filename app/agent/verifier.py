@@ -5,6 +5,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
+from app.utils import is_custom_upload_lot, normalize_lot_id
+
 
 class RootCauseHypothesis(BaseModel):
     step_id: str
@@ -62,13 +64,15 @@ def collect_valid_entities(
        are valid attribution targets (blocks attributing a wafer to an unvisited chamber
        from lot-level commonality suspects or cross-chamber SQL/tool-history comparisons).
     3. Lot-scoped analysis without per-wafer routing (e.g., CSV bound to an existing lot_id):
-       grounds from lot commonality suspects and ignores cross-lot tool rows; if commonality
-       was supplied with no suspects (unknown lot / DuckDB unavailable), returns empty set().
+       grounds from lot commonality suspects and ONLY evidence_catalog payloads/rows that
+       explicitly carry a matching lot_id (never harvesting un-lotted SQL/tool-history/FDC
+       rows that could belong to another lot); if commonality was supplied with no suspects
+       (unknown lot / DuckDB unavailable), returns empty set().
     """
-    effective_lot_id = str(
+    effective_lot_id = normalize_lot_id(
         lot_id if lot_id is not None else ((commonality or {}).get("lot_id") or "")
-    ).strip()
-    if effective_lot_id.upper() == "CUSTOM_UPLOAD":
+    )
+    if is_custom_upload_lot(effective_lot_id):
         return set()
 
     visited_entities: set[tuple[str, str, str]] = set()
@@ -96,20 +100,22 @@ def collect_valid_entities(
         # Never treat rejected bad-case wrong attributions or historical KB/case entities as current-wafer grounded tools
         if str(payload.get("source") or "") in _NON_CURRENT_ENTITY_SOURCES:
             continue
-        payload_lot = str(payload.get("lot_id") or "").strip()
+        payload_lot = normalize_lot_id(payload.get("lot_id"))
         if effective_lot_id and payload_lot and payload_lot != effective_lot_id:
             continue
-        ent = _extract_entity_tuple(payload)
-        if ent:
-            entities.add(ent)
+        if not effective_lot_id or payload_lot == effective_lot_id:
+            ent = _extract_entity_tuple(payload)
+            if ent:
+                entities.add(ent)
         for row_key in ("rows", "recent_records"):
             items = payload.get(row_key)
             if isinstance(items, list):
                 for row in items:
                     if not isinstance(row, dict):
                         continue
-                    row_lot = str(row.get("lot_id") or "").strip()
-                    if effective_lot_id and row_lot and row_lot != effective_lot_id:
+                    row_lot = normalize_lot_id(row.get("lot_id"))
+                    effective_row_lot = row_lot or payload_lot
+                    if effective_lot_id and effective_row_lot != effective_lot_id:
                         continue
                     row_ent = _extract_entity_tuple(row)
                     if row_ent:

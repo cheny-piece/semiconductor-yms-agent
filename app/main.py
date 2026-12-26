@@ -30,7 +30,12 @@ from app.db.sqlite_store import ReviewStateError, YmsSqliteStore
 from app.http_pool import borrow_async_client, close_shared_async_clients, close_shared_sync_client
 from app.hub.fdc_client import query_fdc_equipment_async
 from app.hub.registry import get_hub_agents_status
-from app.utils import safe_nonneg_int, sanitize_json_value
+from app.utils import (
+    CUSTOM_UPLOAD_LOT_ID,
+    normalize_lot_id,
+    safe_nonneg_int,
+    sanitize_json_value,
+)
 from app.vision.features import parse_wafer_csv
 from app.vision.onnx_infer import WaferOnnxClassifier
 
@@ -277,7 +282,7 @@ async def analyze_wafer_stream(request: Request) -> StreamingResponse:
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         wafer_id = wafer_id_clean or "CUSTOM-WAFER"
-        lot_id = (req.lot_id or "").strip() or "CUSTOM_UPLOAD"
+        lot_id = normalize_lot_id(req.lot_id, default=CUSTOM_UPLOAD_LOT_ID)
     elif wafer_id_clean:
         try:
             rec = await asyncio.to_thread(ddb.get_wafer_record, wafer_id_clean)

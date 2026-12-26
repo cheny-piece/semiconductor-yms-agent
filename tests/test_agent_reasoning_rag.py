@@ -3004,5 +3004,473 @@ def test_round68_perspective_d_rag_cross_chamber_isolation_zh_recall_routing_fol
     assert nan_ctx["evidence_trace"]["commonality"]["suspects"][1]["wafer_visited"] is True
 
 
+def test_round72_p1_28_un_lotted_entity_leakage_empty_draft_retry_and_custom_upload_case(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from app.agent import bad_case_replay as replay_mod
+    from app.analytics.commonality import run_lot_commonality_analysis
+    from app.utils import is_custom_upload_lot, normalize_lot_id
+
+    # 1. Unit scoping: missing per-wafer routing must NOT harvest un-lotted SQL/HIST/FDC rows
+    assert normalize_lot_id("  custom_upload  ") == "CUSTOM_UPLOAD"
+    assert normalize_lot_id("Custom_Upload") == "CUSTOM_UPLOAD"
+    assert normalize_lot_id("  ", default="CUSTOM_UPLOAD") == "CUSTOM_UPLOAD"
+    assert normalize_lot_id(" LOT-202612-01 ") == "LOT-202612-01"
+    assert is_custom_upload_lot("custom_upload") is True
+    assert is_custom_upload_lot("LOT-202612-01") is False
+
+    mixed_catalog = {
+        "SQL-01": {
+            "ok": True,
+            "evidence_id": "SQL-01",
+            "rows": [
+                # Explicitly same-lot row -> allowed
+                {"lot_id": "LOT-202612-01", "step_id": "CVD_OXIDE", "tool_id": "CVD-02", "chamber_id": "CH-A"},
+                # Explicitly other-lot row -> blocked
+                {"lot_id": "LOT-202612-02", "step_id": "CMP_POLISH", "tool_id": "CMP-01", "chamber_id": "PLATEN-2"},
+                # Un-lotted SQL row (e.g. SELECT step_id, tool_id, chamber_id FROM v_tool_history) -> blocked
+                {"step_id": "LITHO_DUV", "tool_id": "SCAN-04", "chamber_id": "STAGE-1"},
+            ],
+        },
+        "SQL-02": {
+            "ok": True,
+            "evidence_id": "SQL-02",
+            "lot_id": "LOT-202612-01",
+            "rows": [
+                # Inherits parent payload lot_id -> allowed
+                {"step_id": "ETCH_MAIN", "tool_id": "ETCH-02", "chamber_id": "CH-A"},
+                # Child overrides with foreign lot_id -> blocked
+                {"lot_id": "LOT-202612-09", "step_id": "CMP_POLISH", "tool_id": "CMP-09", "chamber_id": "PLATEN-9"},
+            ],
+        },
+        "HIST-01": {
+            "ok": True,
+            "evidence_id": "HIST-01",
+            "step_id": "CMP_POLISH",
+            "tool_id": "CMP-01",
+            "recent_records": [
+                {"step_id": "CMP_POLISH", "tool_id": "CMP-01", "chamber_id": "PLATEN-1"},
+            ],
+        },
+        "FDC-01": {
+            "ok": True,
+            "connected": True,
+            "evidence_id": "FDC-01",
+            "step_id": "ETCH_MAIN",
+            "tool_id": "ETCH-02",
+            "chamber_id": "CH-B",
+        },
+    }
+    scoped_no_route = collect_valid_entities(
+        commonality={
+            "lot_id": "LOT-202612-01",
+            "suspects": [
+                {"evidence_id": "STAT-01", "step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}
+            ],
+        },
+        evidence_catalog=mixed_catalog,
+        routing=[],
+        lot_id="LOT-202612-01",
+    )
+    assert scoped_no_route == {
+        ("ETCH_MAIN", "ETCH-03", "CH-B"),
+        ("CVD_OXIDE", "CVD-02", "CH-A"),
+        ("ETCH_MAIN", "ETCH-02", "CH-A"),
+    }
+    assert ("LITHO_DUV", "SCAN-04", "STAGE-1") not in scoped_no_route
+    assert ("CMP_POLISH", "CMP-01", "PLATEN-1") not in scoped_no_route
+    assert ("CMP_POLISH", "CMP-01", "PLATEN-2") not in scoped_no_route
+    assert ("CMP_POLISH", "CMP-09", "PLATEN-9") not in scoped_no_route
+    assert ("ETCH_MAIN", "ETCH-02", "CH-B") not in scoped_no_route
+
+    # Case-variant custom_upload returns empty set even with populated catalog
+    assert (
+        collect_valid_entities(
+            commonality={"lot_id": "custom_upload", "suspects": []},
+            evidence_catalog=mixed_catalog,
+            routing=[],
+            lot_id=" Custom_Upload ",
+        )
+        == set()
+    )
+
+    # 2. E2E empty-draft reflection retry: both step-0 empty draft and post-tool max_agent_steps empty draft
+    #    MUST never emit consecutive 'user' -> 'user' messages (HTTP 400 on DeepSeek) and must recover cleanly.
+    db_path = tmp_path / "round72_p1_28.db"
+    sdb = YmsSqliteStore(db_path)
+    ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    rec = ddb.get_wafer_record("LOT-202612-01-W01")
+    assert rec is not None
+    w01_map = np.asarray(rec["wafer_map"], dtype=np.uint8)
+
+    cfg = SimpleNamespace(
+        deepseek_api_key="test-key",
+        deepseek_base_url="https://example.invalid/v1",
+        deepseek_model="deepseek-chat",
+        vlm_api_key="",
+        vlm_base_url="",
+        vlm_model="glm-4v-flash",
+        vision_vlm_enabled=False,
+        vision_vlm_confidence_threshold=0.78,
+        vision_vlm_margin_threshold=0.18,
+        onnx_model_path=BASE_DIR / "models" / "wafer_classifier.onnx",
+        duckdb_path=BASE_DIR / "data" / "yms_analytics.duckdb",
+        sqlite_path=db_path,
+        registry_path=BASE_DIR / "config" / "agent_registry.json",
+        fdc_base_url="http://127.0.0.1:8001",
+        fdc_admin_api_key="",
+        max_daily_llm_calls=50,
+        max_daily_vlm_calls=50,
+        normal_yield_fast_pass_threshold=96.0,
+        max_agent_steps=1,
+    )
+
+    valid_w01_report = {
+        "defect_pattern": "Edge-Ring",
+        "is_composite": False,
+        "severity": "high",
+        "executive_summary": "重试恢复：基于 STAT-01 确认 ETCH-03 CH-B 聚焦环磨损",
+        "root_cause_hypotheses": [
+            {
+                "step_id": "ETCH_MAIN",
+                "tool_id": "ETCH-03",
+                "chamber_id": "CH-B",
+                "confidence": 0.95,
+                "rationale": "STAT-01 显著且过站确认 CH-B",
+                "evidence_ids": ["STAT-01"],
+            }
+        ],
+        "cited_evidence_ids": ["ONNX-01", "STAT-01"],
+        "eight_d_draft": {
+            "d2_problem": "Edge-Ring 良率下降",
+            "d3_containment": ["暂停 CH-B 派工"],
+            "d4_root_cause": "Focus Ring 磨损",
+            "d5_corrective_actions": ["更换 CH-B 聚焦环"],
+            "d6_verification": ["连续 2 批控片 >= 96%"],
+        },
+    }
+
+    def _assert_no_adjacent_user(msgs: list[dict]) -> None:
+        roles = [m.get("role") for m in msgs]
+        for a, b in zip(roles, roles[1:]):
+            assert not (a == "user" and b == "user"), f"Consecutive user messages detected: {roles}"
+
+    class _StrictAlternationResp:
+        def __init__(self, msg: dict) -> None:
+            self._msg = msg
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "choices": [{"message": self._msg}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 15, "total_tokens": 35},
+            }
+
+    comm_lot01 = run_lot_commonality_analysis(ddb, lot_id="LOT-202612-01", top_k=6)
+    lot01_suspect_ents = {
+        (s["step_id"], s["tool_id"], s["chamber_id"]) for s in (comm_lot01.get("suspects") or [])
+    }
+    hist_probe = ddb.execute_readonly_sql(
+        "SELECT DISTINCT step_id, tool_id, chamber_id FROM v_tool_history LIMIT 20",
+        max_limit=20,
+    )
+    non_suspect_ent = next(
+        (r["step_id"], r["tool_id"], r["chamber_id"])
+        for r in hist_probe["rows"]
+        if (r["step_id"], r["tool_id"], r["chamber_id"]) not in lot01_suspect_ents
+    )
+    ns_step, ns_tool, ns_ch = non_suspect_ent
+
+    scenario = {"mode": "step0_empty", "turn": 0}
+    recorded_role_seqs: list[list[str]] = []
+
+    class _StrictAlternationClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url: str, headers=None, json=None):
+            msgs = list(json["messages"])
+            _assert_no_adjacent_user(msgs)
+            recorded_role_seqs.append([m["role"] for m in msgs])
+            scenario["turn"] += 1
+            t = scenario["turn"]
+            mode = scenario["mode"]
+
+            if mode == "step0_empty":
+                if t == 1:
+                    return _StrictAlternationResp({"role": "assistant", "content": "   \n  "})
+                return _StrictAlternationResp({"role": "assistant", "content": json_dumps_72(valid_w01_report)})
+
+            if mode == "final_step_empty":
+                if t == 1:
+                    return _StrictAlternationResp(
+                        {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "tc-72-1",
+                                    "type": "function",
+                                    "function": {"name": "find_similar_wafers", "arguments": '{"top_k": 2}'},
+                                }
+                            ],
+                        }
+                    )
+                if t == 2:
+                    # Final step (allow_tools=False after user JSON nudge) returns empty content with ignored tool_calls
+                    return _StrictAlternationResp(
+                        {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "tc-ignored",
+                                    "type": "function",
+                                    "function": {"name": "find_similar_wafers", "arguments": '{"top_k": 1}'},
+                                }
+                            ],
+                        }
+                    )
+                return _StrictAlternationResp({"role": "assistant", "content": json_dumps_72(valid_w01_report)})
+
+            if mode == "un_lotted_sql":
+                if t == 1:
+                    return _StrictAlternationResp(
+                        {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "tc-72-sql",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "run_readonly_sql",
+                                        "arguments": json_dumps_72(
+                                            {
+                                                "sql": (
+                                                    "SELECT step_id, tool_id, chamber_id FROM v_tool_history "
+                                                    f"WHERE step_id = '{ns_step}' AND tool_id = '{ns_tool}' "
+                                                    f"AND chamber_id = '{ns_ch}' LIMIT 2"
+                                                ),
+                                                "purpose": f"查 {ns_tool} {ns_ch} 历史（无 lot_id 字段）",
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        }
+                    )
+                if t == 2:
+                    # Tries to blame non-suspect entity from un-lotted v_tool_history row on LOT-202612-01 (no per-wafer routing)
+                    bad_rep = {
+                        **valid_w01_report,
+                        "root_cause_hypotheses": [
+                            {
+                                "step_id": ns_step,
+                                "tool_id": ns_tool,
+                                "chamber_id": ns_ch,
+                                "confidence": 0.9,
+                                "rationale": f"SQL-01 returned {ns_tool}/{ns_ch} without lot_id",
+                                "evidence_ids": ["SQL-01"],
+                            }
+                        ],
+                        "cited_evidence_ids": ["ONNX-01", "SQL-01"],
+                    }
+                    return _StrictAlternationResp({"role": "assistant", "content": json_dumps_72(bad_rep)})
+                return _StrictAlternationResp({"role": "assistant", "content": json_dumps_72(valid_w01_report)})
+
+            # custom_upload_variant
+            return _StrictAlternationResp(
+                {
+                    "role": "assistant",
+                    "content": json_dumps_72(
+                        {
+                            **valid_w01_report,
+                            "root_cause_hypotheses": [],
+                            "cited_evidence_ids": ["ONNX-01"],
+                        }
+                    ),
+                }
+            )
+
+    def json_dumps_72(obj: dict) -> str:
+        return json.dumps(obj, ensure_ascii=False)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _StrictAlternationClient)
+
+    async def _collect(**kwargs) -> list[dict]:
+        evts = []
+        async for ev in graph_mod.stream_yms_analysis(**kwargs):
+            evts.append(ev)
+        return evts
+
+    # 2a. Step-0 empty draft -> assistant placeholder inserted -> strict alternation -> verified recovery
+    evts_s0 = asyncio.run(
+        _collect(
+            wafer_map=w01_map,
+            wafer_id=rec["wafer_id"],
+            lot_id=rec["lot_id"],
+            force_deep=True,
+            settings=cfg,
+            duckdb_store=ddb,
+            sqlite_store=sdb,
+        )
+    )
+    assert recorded_role_seqs[-1] == ["system", "user", "assistant", "user"]
+    done_s0 = next(e["data"] for e in evts_s0 if e["event"] == "done")
+    assert done_s0["report"]["generation_mode"] == "deepseek_verified:deepseek-chat"
+
+    # 2b. Final-step (post-tool + user JSON nudge) empty draft -> assistant placeholder inserted -> verified recovery
+    scenario["mode"] = "final_step_empty"
+    scenario["turn"] = 0
+    recorded_role_seqs.clear()
+    evts_fs = asyncio.run(
+        _collect(
+            wafer_map=w01_map,
+            wafer_id=rec["wafer_id"],
+            lot_id=rec["lot_id"],
+            force_deep=True,
+            settings=cfg,
+            duckdb_store=ddb,
+            sqlite_store=sdb,
+        )
+    )
+    assert recorded_role_seqs[-1] == ["system", "user", "assistant", "tool", "user", "assistant", "user"]
+    done_fs = next(e["data"] for e in evts_fs if e["event"] == "done")
+    assert done_fs["report"]["generation_mode"] == "deepseek_verified:deepseek-chat"
+
+    # 2c. Lot-scoped CSV without per-wafer routing: un-lotted v_tool_history CMP-01 row MUST be rejected
+    scenario["mode"] = "un_lotted_sql"
+    scenario["turn"] = 0
+    evts_unlotted = asyncio.run(
+        _collect(
+            wafer_map=w01_map,
+            wafer_id="CSV-NO-ROUTE-72",
+            lot_id="LOT-202612-01",
+            force_deep=True,
+            include_wafer_snapshot=True,
+            settings=cfg,
+            duckdb_store=ddb,
+            sqlite_store=sdb,
+        )
+    )
+    verifies_unlotted = [e["data"] for e in evts_unlotted if e["event"] == "verify"]
+    assert len(verifies_unlotted) == 2
+    assert verifies_unlotted[0]["passed"] is False
+    assert any(ns_tool in err and ns_ch in err for err in verifies_unlotted[0]["errors"])
+    assert verifies_unlotted[1]["passed"] is True
+    done_unlotted = next(e["data"] for e in evts_unlotted if e["event"] == "done")
+    assert done_unlotted["report"]["root_cause_hypotheses"][0]["tool_id"] == "ETCH-03"
+
+    # 3. CUSTOM_UPLOAD case-variant canonicalization across /api/yms/analyses/stream, graph.py, and bad_case_replay.py
+    scenario["mode"] = "custom_upload_variant"
+    scenario["turn"] = 0
+    commonality_calls: list[str] = []
+    orig_comm_with_routing = graph_mod.run_lot_commonality_with_wafer_routing
+
+    def _spy_comm_with_routing(store, *, lot_id: str, wafer_id: str, top_k: int = 6):
+        commonality_calls.append(lot_id)
+        return orig_comm_with_routing(store, lot_id=lot_id, wafer_id=wafer_id, top_k=top_k)
+
+    monkeypatch.setattr(graph_mod, "run_lot_commonality_with_wafer_routing", _spy_comm_with_routing)
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _c=None: sdb)
+    monkeypatch.setattr(main_mod.YmsDuckDBStore, "from_settings", lambda _c=None: ddb)
+
+    csv_rows = ["1,1,2,2,1,1"] * 6
+    client = TestClient(app)
+    resp = client.post(
+        "/api/yms/analyses/stream",
+        json={
+            "csv_text": "\n".join(csv_rows),
+            "wafer_id": "CUSTOM-CASE-72",
+            "lot_id": "  custom_upload  ",
+            "force_deep": True,
+        },
+    )
+    assert resp.status_code == 200
+    assert commonality_calls == []
+
+    sse_events: list[tuple[str, dict]] = []
+    cur_ev = ""
+    for line in resp.text.splitlines():
+        if line.startswith("event: "):
+            cur_ev = line[len("event: "):].strip()
+        elif line.startswith("data: "):
+            sse_events.append((cur_ev, json.loads(line[len("data: "):])))
+    comm_payload = next(d for ev, d in sse_events if ev == "commonality")
+    done_payload = next(d for ev, d in sse_events if ev == "done")
+    assert comm_payload["lot_id"] == "CUSTOM_UPLOAD"
+    assert comm_payload["total_wafers"] == 1 and comm_payload["suspects"] == []
+    assert done_payload["lot_id"] == "CUSTOM_UPLOAD"
+    assert done_payload["report"]["root_cause_hypotheses"] == []
+
+    # Write -> Read-Back via API confirms canonical lot_id and snapshot persisted
+    persisted_custom = client.get(f"/api/yms/analyses/{done_payload['analysis_id']}").json()
+    assert persisted_custom["lot_id"] == "CUSTOM_UPLOAD"
+    ingest_node = next(t for t in persisted_custom["trace"] if t.get("node") == "ingest_and_classify")
+    assert isinstance(ingest_node["data"].get("wafer_map_snapshot"), dict)
+
+    # Direct graph call with mixed-case Custom_Upload and include_wafer_snapshot=False still snapshots & skips DuckDB
+    direct_evts = asyncio.run(
+        _collect(
+            wafer_map=w01_map,
+            wafer_id="DIRECT-CUSTOM-72",
+            lot_id="Custom_Upload",
+            force_deep=True,
+            include_wafer_snapshot=False,
+            settings=cfg,
+            duckdb_store=ddb,
+            sqlite_store=sdb,
+        )
+    )
+    assert commonality_calls == []
+    direct_done = next(e["data"] for e in direct_evts if e["event"] == "done")
+    assert direct_done["lot_id"] == "CUSTOM_UPLOAD"
+    direct_persisted = sdb.get_analysis(direct_done["analysis_id"])
+    assert direct_persisted is not None and direct_persisted["lot_id"] == "CUSTOM_UPLOAD"
+    direct_ingest = next(t for t in direct_persisted["trace"] if t.get("node") == "ingest_and_classify")
+    assert isinstance(direct_ingest["data"].get("wafer_map_snapshot"), dict)
+
+    # Bad-case replay skips DuckDB commonality for lowercase/mixed-case custom_upload records
+    replay_comm_calls: list[str] = []
+    orig_replay_comm = replay_mod.run_lot_commonality_analysis
+
+    def _spy_replay_comm(store, *, lot_id: str, top_k: int = 6):
+        replay_comm_calls.append(lot_id)
+        return orig_replay_comm(store, lot_id=lot_id, top_k=top_k)
+
+    monkeypatch.setattr(replay_mod, "run_lot_commonality_analysis", _spy_replay_comm)
+    replay_res = replay_mod.run_bad_case_replay(
+        sdb,
+        ddb,
+        cfg,
+        bad_cases=[
+            {
+                "analysis_id": "YMS-LEGACY-LOWER-72",
+                "wafer_id": "CUSTOM-LEGACY-72",
+                "lot_id": " custom_upload ",
+                "predicted_pattern": "Edge-Ring",
+                "yield_pct": 81.2,
+                "rejection_reason": "视觉误判",
+            }
+        ],
+    )
+    assert replay_comm_calls == []
+    assert replay_res["total_bad_cases"] == 1
+    assert replay_res["items"][0]["lot_id"] == "CUSTOM_UPLOAD"
+    assert replay_res["items"][0]["replay_top_suspect"] is None
+
+
+
 
 

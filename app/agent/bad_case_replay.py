@@ -16,6 +16,7 @@ from app.analytics.commonality import run_lot_commonality_analysis
 from app.analytics.duckdb_store import YmsDuckDBStore
 from app.config import Settings, get_settings
 from app.db.sqlite_store import YmsSqliteStore
+from app.utils import is_custom_upload_lot, normalize_lot_id
 from app.vision.onnx_infer import WaferOnnxClassifier
 
 
@@ -157,7 +158,7 @@ def run_bad_case_replay(
     for bc in cases:
         aid = str(bc.get("analysis_id") or "")
         wafer_id = str(bc.get("wafer_id") or "").strip()
-        lot_id = str(bc.get("lot_id") or "")
+        lot_id = normalize_lot_id(bc.get("lot_id"))
         orig_pattern = str(bc.get("predicted_pattern") or bc.get("final_pattern") or "")
         orig_yield_pct = _safe_yield_pct(bc.get("yield_pct"))
         reason = str(bc.get("rejection_reason") or "未填写原因")
@@ -228,7 +229,7 @@ def run_bad_case_replay(
         replay_top_suspect: dict[str, Any] | None = None
         replay_significant_suspects: list[dict[str, Any]] = []
         composite_unmasked = False
-        if lot_id and lot_id != "CUSTOM_UPLOAD":
+        if lot_id and not is_custom_upload_lot(lot_id):
             if lot_id not in lot_cache:
                 try:
                     lot_cache[lot_id] = run_lot_commonality_analysis(duckdb_store, lot_id=lot_id, top_k=6)

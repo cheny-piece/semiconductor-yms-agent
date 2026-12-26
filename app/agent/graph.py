@@ -29,6 +29,8 @@ from app.http_pool import borrow_async_client
 from app.hub.fdc_client import list_fdc_bridge_targets, resolve_fdc_bridge_mapping
 from app.utils import (
     extract_json_object as _extract_json_obj,
+    is_custom_upload_lot,
+    normalize_lot_id,
     safe_nonneg_int as _safe_nonneg_int,
     sanitize_json_value,
 )
@@ -195,6 +197,8 @@ async def stream_yms_analysis(
     cfg = settings or get_settings()
     ddb = duckdb_store or YmsDuckDBStore.from_settings(cfg)
     sdb = sqlite_store or YmsSqliteStore.from_settings(cfg)
+    lot_id = normalize_lot_id(lot_id)
+    is_custom_lot = is_custom_upload_lot(lot_id)
     analysis_id = f"YMS-{uuid.uuid4().hex[:8].upper()}"
     t_start = time.perf_counter()
 
@@ -225,7 +229,7 @@ async def stream_yms_analysis(
         "feature_summary": pred.feature_summary,
     }
     trace_onnx_payload = dict(onnx_payload)
-    if include_wafer_snapshot or lot_id == "CUSTOM_UPLOAD":
+    if include_wafer_snapshot or is_custom_lot:
         snapshot = encode_wafer_map_snapshot(wafer_map)
         if snapshot is not None:
             trace_onnx_payload["wafer_map_snapshot"] = snapshot
@@ -340,7 +344,7 @@ async def stream_yms_analysis(
 
     # --- Node 3: Deterministic MES Commonality Analysis ---
     yield {"event": "stage", "data": {"analysis_id": analysis_id, "node": "commonality_engine", "message": f"正在对批次 {lot_id} 执行 Fisher 精确检验共性归因..."}}
-    if lot_id and lot_id != "CUSTOM_UPLOAD":
+    if lot_id and not is_custom_lot:
         try:
             if (
                 run_lot_commonality_analysis is _DEFAULT_RUN_LOT_COMMONALITY
@@ -678,7 +682,7 @@ async def stream_yms_analysis(
                     else:
                         if last_assistant_draft.strip():
                             messages.append({"role": "assistant", "content": last_assistant_draft[:4000]})
-                        elif messages and messages[-1].get("role") == "tool":
+                        elif messages and messages[-1].get("role") in {"tool", "user"}:
                             messages.append({"role": "assistant", "content": "{}"})
                         entity_hint = (
                             f"\n当前晶圆实际过站且已验证的实体列表 (step_id, tool_id, chamber_id): {sorted(valid_entities)}"
