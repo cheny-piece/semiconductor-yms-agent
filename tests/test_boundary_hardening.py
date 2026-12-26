@@ -438,7 +438,7 @@ def test_stream_yms_recovers_when_llm_calls_blocked_sql_and_weird_tool_args(tmp_
     def json_dumps(obj: dict) -> str:
         return json.dumps(obj, ensure_ascii=False)
 
-    monkeypatch.setattr(graph_mod.httpx, "AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
 
     async def _run() -> list[dict]:
         events: list[dict] = []
@@ -1297,7 +1297,7 @@ def test_vlm_multimodal_list_llm_malformed_tools_and_review_idempotency(tmp_path
             }
             return _LlmResp({"choices": [{"message": {"role": "assistant", "content": json.dumps(report, ensure_ascii=False)}}], "usage": None})
 
-    monkeypatch.setattr(graph_mod.httpx, "AsyncClient", _LlmClient)
+    monkeypatch.setattr(httpx, "AsyncClient", _LlmClient)
 
     async def _run_stream() -> list[dict]:
         evts = []

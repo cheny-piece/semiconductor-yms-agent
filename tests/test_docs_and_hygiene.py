@@ -621,3 +621,213 @@ def test_round65_p2_16_seed_duckdb_path_healthcheck_and_compose_env_file(
     # 3. docker-compose.yml marks .env optional via required: false
     compose = (PROJECT_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     assert re.search(r"env_file:\s*\n\s*-\s*path:\s*\.env\s*\n\s*required:\s*false", compose) is not None
+
+
+def test_round66_p2_17_sparse_csv_graph_import_and_eval_load_script_hygiene(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import asyncio
+    from dataclasses import replace
+    import httpx
+    import pytest
+
+    from app.agent import graph as graph_mod
+    from app.config import get_settings
+    from app.vision.features import parse_wafer_csv
+    from scripts import eval_e2e, eval_vision_ablation, load_test
+
+    # 1. Sparse 2D matrix CSV preserves leading/internal empty cells as 0 without left-shift
+    sparse_ring = (
+        ",,1,1,,\n"
+        ",1,2,2,1,\n"
+        "1,1,2,2,1,1\n"
+        ",1,1,1,1,\n"
+        ",,1,1,,\n"
+    )
+    arr = parse_wafer_csv(sparse_ring)
+    assert arr.tolist() == [
+        [0, 0, 1, 1, 0, 0],
+        [0, 1, 2, 2, 1, 0],
+        [1, 1, 2, 2, 1, 1],
+        [0, 1, 1, 1, 1, 0],
+        [0, 0, 1, 1, 0, 0],
+    ]
+
+    # Quoted empty cells & internal blanks stay aligned; uniform trailing commas don't add phantom column
+    assert parse_wafer_csv('"","1","","2"\n1,,2,1\n').tolist() == [[0, 1, 0, 2], [1, 0, 2, 1]]
+    assert parse_wafer_csv("0,1,2,\n1,2,1,\n").tolist() == [[0, 1, 2], [1, 2, 1]]
+    assert parse_wafer_csv(",,,\n,1,2\n1,1,1\n").tolist() == [[0, 1, 2], [1, 1, 1]]
+
+    # Boundary & negative: sparse columns exceeding max_dim, junk cells, and empty coordinate cells still rejected
+    with pytest.raises(ValueError, match="columns"):
+        parse_wafer_csv(",1,1,1,1\n1,1,1,1,1\n", max_dim=4)
+    with pytest.raises(ValueError, match="CSV"):
+        parse_wafer_csv(",bad,1\n1,1,1\n")
+    with pytest.raises(ValueError, match="CSV"):
+        parse_wafer_csv("x,y,status\n,1,fail\n1,1,pass\n")
+
+    # 2. Unused `import httpx` removed from app/agent/graph.py
+    graph_src = (PROJECT_ROOT / "app" / "agent" / "graph.py").read_text(encoding="utf-8")
+    assert "import httpx" not in graph_src
+    assert not hasattr(graph_mod, "httpx")
+
+    # 3. scripts/eval_e2e.py isolates SQLite away from live sqlite_path & always closes shared HTTP clients
+    prod_db = tmp_path / "live_prod_must_stay_untouched.db"
+    eval_cfg = replace(
+        get_settings(),
+        sqlite_path=prod_db,
+        deepseek_api_key="",
+        vlm_api_key="",
+        vision_vlm_enabled=False,
+    )
+    e2e_async_closed = 0
+    e2e_sync_closed = 0
+    seen_sqlite_paths: list[Path] = []
+
+    async def _count_e2e_async_close() -> None:
+        nonlocal e2e_async_closed
+        e2e_async_closed += 1
+
+    def _count_e2e_sync_close() -> None:
+        nonlocal e2e_sync_closed
+        e2e_sync_closed += 1
+
+    async def _fake_stream_ok(**kwargs):
+        seen_sqlite_paths.append(Path(kwargs["sqlite_store"].db_path))
+        wid = kwargs["wafer_id"]
+        is_fp = wid == "LOT-202612-06-W01"
+        yield {
+            "event": "done",
+            "data": {
+                "vision_route": "onnx_fast_pass" if is_fp else "onnx_only",
+                "report": {
+                    "generation_mode": "zero_token_fast_pass" if is_fp else "deterministic_fallback",
+                    "root_cause_hypotheses": [] if is_fp else [{"tool_id": "ETCH-03", "chamber_id": "CH-B"}],
+                },
+                "usage": {"total_tokens": 0, "total_latency_ms": 5.0},
+            },
+        }
+
+    monkeypatch.setattr(eval_e2e, "close_shared_async_clients", _count_e2e_async_close)
+    monkeypatch.setattr(eval_e2e, "close_shared_sync_client", _count_e2e_sync_close)
+    monkeypatch.setattr(eval_e2e, "stream_yms_analysis", _fake_stream_ok)
+
+    e2e_report = asyncio.run(eval_e2e.run_e2e_eval(settings=eval_cfg, write_report=False))
+    assert e2e_report["total_cases"] == len(eval_e2e.E2E_CASES)
+    assert not prod_db.exists()
+    assert seen_sqlite_paths and all(p != prod_db for p in seen_sqlite_paths)
+    assert e2e_async_closed == 1 and e2e_sync_closed == 1
+
+    # Negative: mid-run failure still triggers client cleanup in finally
+    async def _fake_stream_boom(**_kwargs):
+        raise RuntimeError("simulated eval boom")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(eval_e2e, "stream_yms_analysis", _fake_stream_boom)
+    with pytest.raises(RuntimeError, match="simulated eval boom"):
+        asyncio.run(eval_e2e.run_e2e_eval(settings=eval_cfg, write_report=False))
+    assert e2e_async_closed == 2 and e2e_sync_closed == 2
+
+    # 4. scripts/eval_vision_ablation.py closes pooled async clients cleanly in finally
+    vis_closed = 0
+
+    async def _count_vis_close() -> None:
+        nonlocal vis_closed
+        vis_closed += 1
+
+    monkeypatch.setattr(eval_vision_ablation, "close_shared_async_clients", _count_vis_close)
+    monkeypatch.setattr(eval_vision_ablation, "BASE_DIR", tmp_path)
+    vis_cfg = replace(eval_cfg, vlm_api_key="", vision_vlm_enabled=False)
+    vis_res = asyncio.run(
+        eval_vision_ablation.run_vision_ablation(
+            samples_per_class=2,
+            composite_samples=2,
+            vlm_live_sample_size=0,
+            settings=vis_cfg,
+            write_report=False,
+        )
+    )
+    assert vis_res["eval_name"] == "L1_vision_ablation"
+    assert vis_closed == 1
+
+    # 5. scripts/load_test.py validates inputs, defaults remote mode to read-only (zero SQLite pollution),
+    #    and supports isolated in-process ASGI fast-pass benchmarking with client cleanup
+    for bad_conc, bad_total in ((0, 4), (True, 4), (2, 0), (2, -5), (2, False)):
+        with pytest.raises(ValueError):
+            asyncio.run(load_test.run_load_test(concurrency=bad_conc, total_requests=bad_total, write_report=False))  # type: ignore[arg-type]
+
+    remote_calls: list[tuple[str, str]] = []
+
+    class _FakeLoadResp:
+        def __init__(self, status_code: int, payload: dict, text: str = "") -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text
+
+        def json(self):
+            return self._payload
+
+    class _FakeLoadClient:
+        def __init__(self, *args, **kwargs) -> None:
+            self.closed = False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            self.closed = True
+            return False
+
+        async def get(self, url: str, **kwargs):
+            remote_calls.append(("GET", url))
+            if url.endswith("/health"):
+                return _FakeLoadResp(200, {"status": "ok"})
+            return _FakeLoadResp(200, {"lots": []})
+
+        async def post(self, url: str, **kwargs):
+            remote_calls.append(("POST", url))
+            return _FakeLoadResp(200, {}, text="onnx_fast_pass")
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeLoadClient)
+    remote_rep = asyncio.run(
+        load_test.run_load_test(
+            base_url="http://127.0.0.1:8002/",
+            concurrency=2,
+            total_requests=4,
+            write_report=False,
+        )
+    )
+    assert remote_rep["mode"] == "remote_readonly"
+    assert remote_rep["errors"] == 0
+    assert all(method == "GET" for method, _ in remote_calls)
+    assert all("//api" not in url and "//health" not in url for _, url in remote_calls)
+
+    # Restore real AsyncClient and exercise isolated in-process ASGI mode (real fast-pass stream + temp SQLite)
+    monkeypatch.undo()
+    monkeypatch.setattr(load_test, "get_settings", lambda: eval_cfg)
+    inproc_async_closed = 0
+    inproc_sync_closed = 0
+
+    async def _count_inproc_async() -> None:
+        nonlocal inproc_async_closed
+        inproc_async_closed += 1
+
+    def _count_inproc_sync() -> None:
+        nonlocal inproc_sync_closed
+        inproc_sync_closed += 1
+
+    monkeypatch.setattr(load_test, "close_shared_async_clients", _count_inproc_async)
+    monkeypatch.setattr(load_test, "close_shared_sync_client", _count_inproc_sync)
+
+    inproc_rep = asyncio.run(
+        load_test.run_load_test(
+            concurrency=2,
+            total_requests=4,
+            in_process=True,
+            write_report=False,
+        )
+    )
+    assert inproc_rep["mode"] == "in_process_isolated"
+    assert inproc_rep["errors"] == 0
+    assert not prod_db.exists()
+    assert inproc_async_closed == 1 and inproc_sync_closed == 1

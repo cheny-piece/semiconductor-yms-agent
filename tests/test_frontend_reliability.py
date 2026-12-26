@@ -2568,6 +2568,180 @@ def test_round63_p1_25_wafer_canvas_perf_keep_alive_esc_mobile_drawer_and_fdc_st
     assert any(c["case_id"] == cid and c["analysis_id"] == "YMS-R63-001" for c in cases_back.json()["cases"])
 
 
+def _run_tablist_nav_helper(key: str, current_index, tab_count) -> object:
+    node = _find_node()
+    if not node:
+        pytest.skip("Node.js runtime not found")
+    util_url = (FRONTEND_SRC / "utils" / "tablistNav.js").resolve().as_uri()
+    script = (
+        f"import {{ resolveNextTabIndex }} from '{util_url}';"
+        "const [key, cur, count] = JSON.parse(process.argv[1]);"
+        "console.log(JSON.stringify(resolveNextTabIndex(key, cur, count)));"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script, json.dumps([key, current_index, tab_count])],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def test_round66_p2_17_sparse_csv_parity_aria_tabpanels_contrast_and_chart_a11y(
+    tmp_path, monkeypatch
+) -> None:
+    from dataclasses import replace
+    from app.config import get_settings
+
+    # 1. Sparse matrix CSV frontend-backend parity (no empty-cell left-shift distortion)
+    sparse_csv = (
+        ",,1,1,,\n"
+        ",1,2,2,1,\n"
+        "1,1,2,2,1,1\n"
+        ",1,1,1,1,\n"
+        ",,1,1,,\n"
+    )
+    local_sparse = _run_parse_wafer_csv_local(sparse_csv)
+    backend_sparse = parse_wafer_csv(sparse_csv).tolist()
+    assert local_sparse is not None
+    assert local_sparse["waferMap"] == backend_sparse
+    assert local_sparse["waferMap"] == [
+        [0, 0, 1, 1, 0, 0],
+        [0, 1, 2, 2, 1, 0],
+        [1, 1, 2, 2, 1, 1],
+        [0, 1, 1, 1, 1, 0],
+        [0, 0, 1, 1, 0, 0],
+    ]
+
+    for extra_csv in (
+        '"","1","","2"\n1,,2,1\n',
+        "0,1,2,\n1,2,1,\n",
+        ",,,\n,1,2\n1,1,1\n",
+    ):
+        loc = _run_parse_wafer_csv_local(extra_csv)
+        assert loc is not None
+        assert loc["waferMap"] == parse_wafer_csv(extra_csv).tolist()
+
+    # Boundary & negative: oversized sparse row, non-numeric cell, empty coordinate cell -> null
+    assert _run_parse_wafer_csv_local(",1,1,1,1\n1,1,1,1,1\n", max_dim=4) is None
+    assert _run_parse_wafer_csv_local(",bad,1\n1,1,1\n") is None
+    assert _run_parse_wafer_csv_local("x,y,status\n,1,fail\n1,1,pass\n") is None
+
+    # 2. WAI-ARIA tablist keyboard navigation helper in Node (happy, wrap-around, Home/End, negative)
+    assert _run_tablist_nav_helper("ArrowRight", 0, 2) == 1
+    assert _run_tablist_nav_helper("ArrowRight", 1, 2) == 0
+    assert _run_tablist_nav_helper("ArrowLeft", 0, 2) == 1
+    assert _run_tablist_nav_helper("ArrowLeft", 1, 2) == 0
+    assert _run_tablist_nav_helper("Home", 1, 3) == 0
+    assert _run_tablist_nav_helper("End", 0, 3) == 2
+    assert _run_tablist_nav_helper("Enter", 0, 2) is None
+    assert _run_tablist_nav_helper("Tab", 0, 2) is None
+    assert _run_tablist_nav_helper("ArrowRight", 0, 0) is None
+    assert _run_tablist_nav_helper("ArrowRight", -1, 2) == 1
+
+    # 3. Frontend contracts: ARIA tabpanel, keyboard nav, light-mode contrast & chart keyboard A11y
+    app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
+    fdc_view = (FRONTEND_SRC / "components" / "FdcWorkbenchView.jsx").read_text(encoding="utf-8")
+    registry_view = (FRONTEND_SRC / "components" / "AgentRegistryView.jsx").read_text(encoding="utf-8")
+
+    for token in (
+        'import { resolveNextTabIndex } from "./utils/tablistNav.js"',
+        "ymsTabRefs",
+        'id="yms-tab-diagnose"',
+        'aria-controls="yms-panel-diagnose"',
+        'id="yms-tab-kb-cases"',
+        'aria-controls="yms-panel-kb-cases"',
+        'tabIndex={ymsSubTab === "diagnose" ? 0 : -1}',
+        'tabIndex={ymsSubTab === "kb_cases" ? 0 : -1}',
+        'id="yms-panel-kb-cases"',
+        'id="yms-panel-diagnose"',
+        'role="tabpanel"',
+        'aria-labelledby="yms-tab-kb-cases"',
+        'aria-labelledby="yms-tab-diagnose"',
+    ):
+        assert token in app_jsx
+    assert 'text-[10px] text-slate-400 font-mono' not in app_jsx
+    assert 'text-[10px] text-slate-400">未接入' not in app_jsx
+
+    for token in (
+        'import { resolveNextTabIndex } from "../utils/tablistNav.js"',
+        "fdcTabRefs",
+        'id="fdc-tab-diagnose"',
+        'aria-controls="fdc-panel-diagnose"',
+        'id="fdc-tab-kb-settings"',
+        'aria-controls="fdc-panel-kb-settings"',
+        'tabIndex={subTab === "diagnose" ? 0 : -1}',
+        'tabIndex={subTab === "kb_settings" ? 0 : -1}',
+        'id="fdc-panel-kb-settings"',
+        'id="fdc-panel-diagnose"',
+        'role="tabpanel"',
+        'aria-labelledby="fdc-tab-kb-settings"',
+        'aria-labelledby="fdc-tab-diagnose"',
+    ):
+        assert token in fdc_view
+    assert "text-slate-400 dark:text-slate-500" not in fdc_view
+
+    for token in (
+        "activeLatencyId",
+        "activeTokenId",
+        'role="list"',
+        'role="listitem"',
+        "aria-label={detailLabel}",
+        "aria-pressed={isFocused}",
+        "onFocus={() => setActiveLatencyId(item.analysis_id)}",
+        "onFocus={() => setActiveTokenId(item.analysis_id)}",
+        "使用 Tab 聚焦或悬停柱条查看单次分析延迟与路由详情",
+        "使用 Tab 聚焦或悬停柱条查看单次 Token 与估算成本",
+    ):
+        assert token in registry_view
+    assert "text-slate-400 dark:text-slate-500" not in registry_view
+
+    # 4. Write -> Read-Back closed loop: sparse CSV upload -> stream -> trace snapshot geometry -> confirm -> observability trend
+    db_path = tmp_path / "round66_p2_17.db"
+    sdb = YmsSqliteStore(db_path)
+    cfg = replace(
+        get_settings(),
+        sqlite_path=db_path,
+        deepseek_api_key="",
+        vlm_api_key="",
+        vision_vlm_enabled=False,
+    )
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    client = TestClient(app)
+
+    stream_resp = client.post(
+        "/api/yms/analyses/stream",
+        json={"csv_text": sparse_csv, "wafer_id": "SPARSE-R66-W01", "lot_id": "CUSTOM_UPLOAD"},
+    )
+    assert stream_resp.status_code == 200
+    events = _run_sse_helper("chunks", {"chunks": [stream_resp.text], "flush": True})["events"]
+    done_evts = [e["data"] for e in events if e["event"] == "done"]
+    assert len(done_evts) == 1
+    aid = done_evts[0]["analysis_id"]
+    assert aid
+
+    # Read back persisted analysis and verify wafer_map_snapshot preserved exact unshifted sparse geometry
+    rec_resp = client.get(f"/api/yms/analyses/{aid}")
+    assert rec_resp.status_code == 200
+    rec_body = rec_resp.json()
+    classify_node = next(n["data"] for n in rec_body["trace"] if n["node"] == "ingest_and_classify")
+    snap = classify_node["wafer_map_snapshot"]
+    assert snap["rows"] == 5 and snap["cols"] == 6
+    assert snap["data"] == ["001100", "012210", "112211", "011110", "001100"]
+
+    # Confirm review -> read back active case & observability trend
+    rev = client.post(f"/api/yms/analyses/{aid}/review", json={"decision": "confirmed"})
+    assert rev.status_code == 200
+    cid = rev.json()["case_id"]
+    assert cid
+    cases_back = client.get("/api/yms/cases?status=active").json()
+    assert any(c["case_id"] == cid and c["analysis_id"] == aid for c in cases_back["cases"])
+    obs_back = client.get("/api/hub/observability").json()
+    assert any(item["analysis_id"] == aid for item in obs_back["recent_trend"])
+
+
 
 
 

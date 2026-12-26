@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 from sklearn.metrics import f1_score
 
-from app.config import BASE_DIR, get_settings
+from app.config import BASE_DIR, Settings, get_settings
+from app.http_pool import close_shared_async_clients
 from app.vision.features import DEFECT_CLASSES
 from app.vision.onnx_infer import VisionPrediction, WaferOnnxClassifier
 from app.vision.synthetic import generate_synthetic_wafer
@@ -57,8 +59,12 @@ async def run_vision_ablation(
     composite_samples: int = 12,
     vlm_live_sample_size: int = 9,
     seed: int = 999,
+    *,
+    settings: Settings | None = None,
+    write_report: bool = True,
+    output_path: Path | None = None,
 ) -> dict[str, Any]:
-    cfg = get_settings()
+    cfg = settings or get_settings()
     clf = WaferOnnxClassifier.get_instance(cfg)
     rng = np.random.default_rng(seed)
 
@@ -109,41 +115,44 @@ async def run_vision_ablation(
     onnx_macro_f1 = float(f1_score(y_true, y_pred_onnx, average="macro"))
     onnx_acc = float(np.mean([a == b for a, b in zip(y_true, y_pred_onnx)]))
 
-    # Check composite routing rate on composite_wafers
+    # Check composite routing rate on composite_wafers & pure VLM live sample
     comp_routed = 0
     comp_vlm_detected = 0
     comp_vlm_latencies: list[float] = []
     comp_vlm_tokens = 0
-    for idx, (wm, primary, secondary) in enumerate(composite_wafers):
-        pred = clf.predict(wm, settings=cfg)
-        if pred.needs_vlm_review:
-            comp_routed += 1
-            if idx < 4 and cfg.vlm_api_key:
-                # Run live VLM review on subset to keep eval fast and polite to free rate limits
-                v_res = await review_wafer_with_vlm(wm, pred, settings=cfg)
-                if v_res.get("route") == "vlm_reviewed":
-                    comp_vlm_latencies.append(float(v_res.get("latency_ms", 0.0)))
-                    comp_vlm_tokens += int((v_res.get("usage") or {}).get("total_tokens") or 0)
-                    if v_res.get("is_composite"):
-                        comp_vlm_detected += 1
-                await asyncio.sleep(0.5)
-
-    # --- Strategy B: Pure VLM live sample (1 per class = 9 wafers) ---
     vlm_pure_latencies: list[float] = []
     vlm_pure_correct = 0
     vlm_pure_tokens = 0
     vlm_tested = 0
-    if cfg.vlm_api_key and vlm_live_sample_size > 0:
-        neutral_pred = _build_neutral_vlm_prediction()
-        for wm, cls in _select_one_wafer_per_class(single_wafers, vlm_live_sample_size):
-            v_res = await review_wafer_with_vlm(wm, neutral_pred, settings=cfg)
-            if v_res.get("route") == "vlm_reviewed":
-                vlm_tested += 1
-                vlm_pure_latencies.append(float(v_res.get("latency_ms", 0.0)))
-                vlm_pure_tokens += int((v_res.get("usage") or {}).get("total_tokens") or 0)
-                if v_res.get("final_label") == cls:
-                    vlm_pure_correct += 1
-            await asyncio.sleep(0.5)
+    try:
+        for idx, (wm, primary, secondary) in enumerate(composite_wafers):
+            pred = clf.predict(wm, settings=cfg)
+            if pred.needs_vlm_review:
+                comp_routed += 1
+                if idx < 4 and cfg.vlm_api_key:
+                    # Run live VLM review on subset to keep eval fast and polite to free rate limits
+                    v_res = await review_wafer_with_vlm(wm, pred, settings=cfg)
+                    if v_res.get("route") == "vlm_reviewed":
+                        comp_vlm_latencies.append(float(v_res.get("latency_ms", 0.0)))
+                        comp_vlm_tokens += int((v_res.get("usage") or {}).get("total_tokens") or 0)
+                        if v_res.get("is_composite"):
+                            comp_vlm_detected += 1
+                    await asyncio.sleep(0.5)
+
+        # --- Strategy B: Pure VLM live sample (1 per class = 9 wafers) ---
+        if cfg.vlm_api_key and vlm_live_sample_size > 0:
+            neutral_pred = _build_neutral_vlm_prediction()
+            for wm, cls in _select_one_wafer_per_class(single_wafers, vlm_live_sample_size):
+                v_res = await review_wafer_with_vlm(wm, neutral_pred, settings=cfg)
+                if v_res.get("route") == "vlm_reviewed":
+                    vlm_tested += 1
+                    vlm_pure_latencies.append(float(v_res.get("latency_ms", 0.0)))
+                    vlm_pure_tokens += int((v_res.get("usage") or {}).get("total_tokens") or 0)
+                    if v_res.get("final_label") == cls:
+                        vlm_pure_correct += 1
+                await asyncio.sleep(0.5)
+    finally:
+        await close_shared_async_clients()
 
     total_wafers = len(single_wafers) + len(composite_wafers)
     overall_routing_rate = (routed_single + comp_routed) / float(total_wafers)
@@ -187,9 +196,10 @@ async def run_vision_ablation(
         },
     }
 
-    out_path = BASE_DIR / "reports" / "eval_vision_ablation.json"
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    if write_report:
+        out_path = output_path or (BASE_DIR / "reports" / "eval_vision_ablation.json")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return report
 
 

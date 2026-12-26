@@ -5,6 +5,7 @@ from dataclasses import replace
 import json
 from pathlib import Path
 
+import httpx
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
@@ -395,7 +396,7 @@ def test_stream_yms_bridges_etch_and_blocks_non_etch_write_read_back(tmp_path, m
         def json_dumps(obj: dict) -> str:
             return json.dumps(obj, ensure_ascii=False)
 
-        monkeypatch.setattr(graph_mod.httpx, "AsyncClient", _FakeAsyncClient)
+        monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
         cfg = replace(
             get_settings(),
             deepseek_api_key="test-key",

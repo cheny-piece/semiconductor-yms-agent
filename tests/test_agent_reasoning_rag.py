@@ -477,7 +477,7 @@ def test_stream_yms_rejects_uncalled_kb_and_fake_entity_then_recovers_and_persis
     def json_module_dumps(obj: dict) -> str:
         return json.dumps(obj, ensure_ascii=False)
 
-    monkeypatch.setattr(graph_mod.httpx, "AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
 
     async def _run() -> list[dict]:
         events: list[dict] = []
@@ -731,7 +731,7 @@ def test_graph_helpers_and_stream_branches_vlm_custom_breaker_and_fallbacks(tmp_
             # Both initial answer and reflect_retry return invalid report (missing required fields / unverified ID)
             return _FakeResp({"role": "assistant", "content": '{"defect_pattern": "Edge-Ring", "cited_evidence_ids": ["FAKE-99"]}'})
 
-    monkeypatch.setattr(graph_mod.httpx, "AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
     cfg_llm = dc_replace(
         get_settings(),
         deepseek_api_key="test-key",
@@ -1094,7 +1094,7 @@ def test_reflection_retry_turn_alternation_rag_defect_isolation_and_followup_com
     def json_dumps_safe(obj: dict) -> str:
         return json.dumps(obj, ensure_ascii=False)
 
-    monkeypatch.setattr(graph_mod.httpx, "AsyncClient", _TurnClient)
+    monkeypatch.setattr(httpx, "AsyncClient", _TurnClient)
 
     async def _run_stream() -> list[dict]:
         evts = []
@@ -1575,7 +1575,7 @@ def test_perspective_d_rag_aliases_vlm_label_norm_routing_context_and_verifier_g
         normal_yield_fast_pass_threshold=96.0,
         max_agent_steps=2,
     )
-    monkeypatch.setattr(graph_mod.httpx, "AsyncClient", _CtxClient)
+    monkeypatch.setattr(httpx, "AsyncClient", _CtxClient)
 
     async def _run_ctx_stream() -> list[dict]:
         evts = []
@@ -1747,7 +1747,7 @@ def test_p1_19_custom_upload_empty_valid_entities_guard_and_vlm_fallback_seconda
                 }
             )
 
-    monkeypatch.setattr(graph_mod.httpx, "AsyncClient", _CustomClient)
+    monkeypatch.setattr(httpx, "AsyncClient", _CustomClient)
     cfg = SimpleNamespace(
         deepseek_api_key="test-key",
         deepseek_base_url="https://example.invalid/v1",
@@ -2098,7 +2098,7 @@ def test_round56_perspective_d_rag_aliases_routing_fallback_proactive_pitfalls_a
     def json_dumps_56(obj: dict) -> str:
         return json.dumps(obj, ensure_ascii=False)
 
-    monkeypatch.setattr(graph_mod.httpx, "AsyncClient", _E2EClient)
+    monkeypatch.setattr(httpx, "AsyncClient", _E2EClient)
     monkeypatch.setattr(main_mod.httpx, "AsyncClient", _E2EClient)
 
     async def _run_e2e() -> list[dict]:
@@ -2393,7 +2393,7 @@ def test_round61_p1_22_entity_grounding_scope_and_fallback_kb_trace_followup(
     def json_dumps_61(obj: dict) -> str:
         return json.dumps(obj, ensure_ascii=False)
 
-    monkeypatch.setattr(graph_mod.httpx, "AsyncClient", _CustomSqlClient)
+    monkeypatch.setattr(httpx, "AsyncClient", _CustomSqlClient)
     custom_wafer = np.ones((16, 16), dtype=np.uint8)
     custom_wafer[0, :] = 2
     custom_wafer[-1, :] = 2
@@ -2532,7 +2532,7 @@ def test_round61_p1_22_entity_grounding_scope_and_fallback_kb_trace_followup(
                 }
             )
 
-    monkeypatch.setattr(graph_mod.httpx, "AsyncClient", _UnvisitedChamberClient)
+    monkeypatch.setattr(httpx, "AsyncClient", _UnvisitedChamberClient)
     reg_evts = asyncio.run(
         _collect_stream(
             wafer_map=np.asarray(rec["wafer_map"], dtype=np.uint8),

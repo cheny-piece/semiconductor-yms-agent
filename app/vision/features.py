@@ -143,11 +143,13 @@ def parse_wafer_csv(
             grid[y - min_y, x - min_x] = v
         return grid
 
-    # Case 2: 2D numeric matrix CSV (early-stop on row/col count exceeding max_dim)
+    # Case 2: 2D numeric matrix CSV (preserve leading/internal empty cells as 0; early-stop on max_dim)
     rows: list[list[int]] = []
     max_w = 0
     for ln in lines:
-        parts = [_clean_csv_cell(p) for p in ln.split(",") if _clean_csv_cell(p) != ""]
+        parts = [_clean_csv_cell(p) for p in ln.split(",")]
+        while parts and parts[-1] == "":
+            parts.pop()
         if not parts:
             continue
         if len(rows) >= max_dim:
@@ -157,6 +159,9 @@ def parse_wafer_csv(
         parsed_row: list[int] = []
         try:
             for p in parts:
+                if p == "":
+                    parsed_row.append(0)
+                    continue
                 fv = float(p)
                 if not math.isfinite(fv):
                     raise ValueError("Non-finite matrix value")

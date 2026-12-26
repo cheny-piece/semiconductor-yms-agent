@@ -37,6 +37,7 @@ import { extractReplayFromTrace, extractWaferMapFromTrace } from "./utils/traceR
 import { readHttpError } from "./utils/httpError.js";
 import { persistTheme, readStoredTheme } from "./utils/theme.js";
 import { readSseStream } from "./utils/sse.js";
+import { resolveNextTabIndex } from "./utils/tablistNav.js";
 
 const ROUTE_BADGE = {
   onnx_fast_pass: {
@@ -146,7 +147,7 @@ function ToolCallCard({ tc }) {
           Step {tc.step} · {tc.tool}
         </button>
         <div className="flex items-center gap-1.5">
-          {tc.elapsed_ms != null && <span className="text-[10px] text-slate-400 font-mono">{tc.elapsed_ms}ms</span>}
+          {tc.elapsed_ms != null && <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono">{tc.elapsed_ms}ms</span>}
           {res.evidence_id && (
             <span
               className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-medium ${
@@ -174,7 +175,7 @@ function ToolCallCard({ tc }) {
           {isSql && rows.length > 0 ? (
             <div className="overflow-x-auto max-h-40">
               <table className="w-full text-[11px] text-left font-mono">
-                <thead className="text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                <thead className="text-slate-600 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
                   <tr>
                     {cols.map((c) => (
                       <th key={c} className="py-1 pr-2">{c}</th>
@@ -260,6 +261,7 @@ export default function App() {
   const fileInputRef = useRef(null);
   const mobileMenuBtnRef = useRef(null);
   const asideToggleBtnRef = useRef(null);
+  const ymsTabRefs = useRef([]);
   const pendingWaferRef = useRef(null);
   const pendingCsvRollbackRef = useRef(null);
   const rejectTriggerRef = useRef(null);
@@ -1012,7 +1014,7 @@ export default function App() {
             ref={asideToggleBtnRef}
             type="button"
             onClick={() => (mobileDrawerOpen ? closeMobileDrawer(true) : setSidebarOpen((o) => !o))}
-            className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 mx-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+            className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 mx-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
             title={sidebarOpen ? "收起侧栏" : "展开侧栏"}
             aria-label={sidebarOpen ? "收起侧栏" : "展开侧栏"}
             aria-expanded={sidebarOpen}
@@ -1150,30 +1152,60 @@ export default function App() {
           <div className="border-b border-slate-200 dark:border-slate-800/80 bg-white dark:bg-slate-900/60 px-3 sm:px-5 py-2 flex flex-wrap items-center justify-between gap-2">
             <div role="tablist" aria-label="YMS 功能视图切换" className="flex flex-wrap items-center gap-1.5">
               <button
+                ref={(el) => {
+                  ymsTabRefs.current[0] = el;
+                }}
+                id="yms-tab-diagnose"
                 type="button"
                 role="tab"
                 aria-selected={ymsSubTab === "diagnose"}
+                aria-controls="yms-panel-diagnose"
+                tabIndex={ymsSubTab === "diagnose" ? 0 : -1}
                 onClick={() => setYmsSubTab("diagnose")}
+                onKeyDown={(e) => {
+                  const nextIdx = resolveNextTabIndex(e.key, 0, 2);
+                  if (nextIdx === null) return;
+                  e.preventDefault();
+                  const nextTab = nextIdx === 0 ? "diagnose" : "kb_cases";
+                  setYmsSubTab(nextTab);
+                  if (nextTab === "kb_cases") refreshCases();
+                  ymsTabRefs.current[nextIdx]?.focus();
+                }}
                 className={`px-3 py-1 rounded-lg text-xs font-semibold transition ${
                   ymsSubTab === "diagnose"
                     ? "bg-indigo-600 text-white"
-                    : "text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    : "text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
                 }`}
               >
                 🔍 良率归因工作台
               </button>
               <button
+                ref={(el) => {
+                  ymsTabRefs.current[1] = el;
+                }}
+                id="yms-tab-kb-cases"
                 type="button"
                 role="tab"
                 aria-selected={ymsSubTab === "kb_cases"}
+                aria-controls="yms-panel-kb-cases"
+                tabIndex={ymsSubTab === "kb_cases" ? 0 : -1}
                 onClick={() => {
                   setYmsSubTab("kb_cases");
                   refreshCases();
                 }}
+                onKeyDown={(e) => {
+                  const nextIdx = resolveNextTabIndex(e.key, 1, 2);
+                  if (nextIdx === null) return;
+                  e.preventDefault();
+                  const nextTab = nextIdx === 0 ? "diagnose" : "kb_cases";
+                  setYmsSubTab(nextTab);
+                  if (nextTab === "kb_cases") refreshCases();
+                  ymsTabRefs.current[nextIdx]?.focus();
+                }}
                 className={`px-3 py-1 rounded-lg text-xs font-semibold transition ${
                   ymsSubTab === "kb_cases"
                     ? "bg-indigo-600 text-white"
-                    : "text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    : "text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
                 }`}
               >
                 📚 工艺知识库 · 案例治理 ({casesData.active_count})
@@ -1202,7 +1234,13 @@ export default function App() {
             )}
           </div>
 
-          <div className={ymsSubTab === "kb_cases" ? "flex-1" : "hidden"}>
+          <div
+            id="yms-panel-kb-cases"
+            role="tabpanel"
+            aria-labelledby="yms-tab-kb-cases"
+            hidden={ymsSubTab !== "kb_cases"}
+            className={ymsSubTab === "kb_cases" ? "flex-1" : "hidden"}
+          >
             <YmsCaseKnowledgeView
               casesData={casesData}
               casesError={casesError}
@@ -1215,7 +1253,13 @@ export default function App() {
             />
           </div>
 
-          <div className={ymsSubTab === "diagnose" ? "flex-1 flex flex-col" : "hidden"}>
+          <div
+            id="yms-panel-diagnose"
+            role="tabpanel"
+            aria-labelledby="yms-tab-diagnose"
+            hidden={ymsSubTab !== "diagnose"}
+            className={ymsSubTab === "diagnose" ? "flex-1 flex flex-col" : "hidden"}
+          >
           <div className="border-b border-slate-200 dark:border-slate-800/80 bg-slate-100/70 dark:bg-slate-900/40 px-3 sm:px-5 py-2 flex flex-wrap items-center gap-2.5 sm:gap-3">
             <div className="flex items-center gap-2 min-w-0 max-w-full">
               <label htmlFor="yms-lot-select" className="text-xs font-medium text-slate-600 dark:text-slate-400 shrink-0">
@@ -1506,7 +1550,7 @@ export default function App() {
                                     波形
                                   </button>
                                 ) : (
-                                  <span className="text-[10px] text-slate-400">未接入</span>
+                                  <span className="text-[10px] text-slate-500 dark:text-slate-400">未接入</span>
                                 )}
                               </td>
                             </tr>

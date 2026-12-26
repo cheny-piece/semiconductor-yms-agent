@@ -60,6 +60,8 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
   const [obs, setObs] = useState(null);
   const [obsLoading, setObsLoading] = useState(false);
   const [obsError, setObsError] = useState("");
+  const [activeLatencyId, setActiveLatencyId] = useState(null);
+  const [activeTokenId, setActiveTokenId] = useState(null);
   const obsAbortRef = useRef(null);
   const benchAbortRef = useRef(null);
   const benchLoadedRef = useRef(false);
@@ -153,6 +155,8 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
   const perf = obs?.performance;
   const recentTrend = obs?.recent_trend || [];
   const dailyHistory = obs?.daily_history || [];
+  const activeLatencyItem = recentTrend.find((item) => item.analysis_id === activeLatencyId) || null;
+  const activeTokenItem = recentTrend.find((item) => item.analysis_id === activeTokenId) || null;
   const maxLatencyMs = Math.max(100, ...recentTrend.map((t) => Number(t.latency_ms) || 0));
   const maxTokens = Math.max(100, ...recentTrend.map((t) => Number(t.total_tokens) || 0));
   const llmUtilPct = clampPercent(quota?.llm_utilization_pct, 0);
@@ -457,27 +461,48 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
                   </div>
                 </div>
                 <div
-                  role="img"
+                  role="list"
                   aria-label={`最近 ${recentTrend.length} 次分析延迟趋势柱状图，最大耗时 ${maxLatencyMs} 毫秒`}
                   className="h-24 flex items-end gap-1.5 pt-2"
                 >
                   {recentTrend.map((item) => {
-                    const pct = Math.max(6, Math.round(((Number(item.latency_ms) || 0) / maxLatencyMs) * 100));
+                    const latencyMs = Number(item.latency_ms) || 0;
+                    const tokens = Number(item.total_tokens) || 0;
+                    const pct = Math.max(6, Math.round((latencyMs / maxLatencyMs) * 100));
                     const barCls = ROUTE_BAR_COLOR[item.vision_route] || ROUTE_BAR_COLOR.unknown;
                     const routeName = ROUTE_LABEL_ZH[item.vision_route] || item.vision_route;
+                    const isFocused = activeLatencyId === item.analysis_id;
+                    const detailLabel = `${item.wafer_id || item.analysis_id} · ${routeName} · ${latencyMs} ms · ${tokens} tok`;
                     return (
-                      <div key={item.analysis_id} className="flex-1 min-w-0 flex flex-col items-center justify-end h-full group">
-                        <div
-                          title={`${item.wafer_id || item.analysis_id} · ${routeName} · ${Number(item.latency_ms || 0)}ms · ${Number(item.total_tokens || 0)} tok`}
-                          className={`w-full max-w-[26px] rounded-t ${barCls} opacity-85 group-hover:opacity-100 transition-opacity`}
+                      <div key={item.analysis_id} role="listitem" className="flex-1 min-w-0 flex flex-col items-center justify-end h-full group">
+                        <button
+                          type="button"
+                          title={detailLabel}
+                          aria-label={detailLabel}
+                          aria-pressed={isFocused}
+                          onFocus={() => setActiveLatencyId(item.analysis_id)}
+                          onBlur={() => setActiveLatencyId((prev) => (prev === item.analysis_id ? null : prev))}
+                          onMouseEnter={() => setActiveLatencyId(item.analysis_id)}
+                          onMouseLeave={() => setActiveLatencyId((prev) => (prev === item.analysis_id ? null : prev))}
+                          onClick={() => setActiveLatencyId((prev) => (prev === item.analysis_id ? null : item.analysis_id))}
+                          className={`w-full max-w-[26px] rounded-t ${barCls} ${isFocused ? "opacity-100 ring-2 ring-indigo-500 ring-offset-1 ring-offset-slate-50 dark:ring-offset-slate-950" : "opacity-85 group-hover:opacity-100"} transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500`}
                           style={{ height: `${pct}%` }}
                         />
-                        <span className="text-[9px] font-mono text-slate-400 dark:text-slate-500 mt-1 truncate max-w-full">
+                        <span className="text-[9px] font-mono text-slate-600 dark:text-slate-400 mt-1 truncate max-w-full">
                           {formatShortId(item.analysis_id)}
                         </span>
                       </div>
                     );
                   })}
+                </div>
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="mt-2 pt-1.5 border-t border-slate-200/80 dark:border-slate-800 text-[10px] font-mono text-slate-600 dark:text-slate-300 truncate"
+                >
+                  {activeLatencyItem
+                    ? `${activeLatencyItem.wafer_id || activeLatencyItem.analysis_id} · ${ROUTE_LABEL_ZH[activeLatencyItem.vision_route] || activeLatencyItem.vision_route} · ${Number(activeLatencyItem.latency_ms) || 0} ms · ${Number(activeLatencyItem.total_tokens) || 0} tok`
+                    : "使用 Tab 聚焦或悬停柱条查看单次分析延迟与路由详情"}
                 </div>
               </div>
 
@@ -487,31 +512,51 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
                     <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
                       最近 {recentTrend.length} 次 Token 消耗趋势
                     </span>
-                    <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                    <span className="text-[10px] text-slate-600 dark:text-slate-400">
                       单次均值 {perf?.avg_tokens != null ? `${perf.avg_tokens} tok` : "--"}
                     </span>
                   </div>
                   <div
-                    role="img"
+                    role="list"
                     aria-label={`最近 ${recentTrend.length} 次 Token 消耗趋势柱状图，最高 ${maxTokens} tokens`}
                     className="h-20 flex items-end gap-1.5 pt-1"
                   >
                     {recentTrend.map((item) => {
                       const tok = Number(item.total_tokens) || 0;
+                      const cost = Number(item.estimated_cost_cny || 0).toFixed(4);
                       const pct = tok === 0 ? 4 : Math.max(8, Math.round((tok / maxTokens) * 100));
+                      const isFocused = activeTokenId === item.analysis_id;
+                      const detailLabel = `${item.wafer_id || item.analysis_id} · ${tok} tokens · ¥${cost}`;
                       return (
-                        <div key={`tok-${item.analysis_id}`} className="flex-1 min-w-0 flex flex-col items-center justify-end h-full group">
-                          <div
-                            title={`${item.wafer_id || item.analysis_id} · ${tok} tokens · ¥${Number(item.estimated_cost_cny || 0).toFixed(4)}`}
-                            className={`w-full max-w-[26px] rounded-t ${tok === 0 ? "bg-emerald-400/60 dark:bg-emerald-500/50" : "bg-indigo-500 dark:bg-indigo-400"} opacity-85 group-hover:opacity-100 transition-opacity`}
+                        <div key={`tok-${item.analysis_id}`} role="listitem" className="flex-1 min-w-0 flex flex-col items-center justify-end h-full group">
+                          <button
+                            type="button"
+                            title={detailLabel}
+                            aria-label={detailLabel}
+                            aria-pressed={isFocused}
+                            onFocus={() => setActiveTokenId(item.analysis_id)}
+                            onBlur={() => setActiveTokenId((prev) => (prev === item.analysis_id ? null : prev))}
+                            onMouseEnter={() => setActiveTokenId(item.analysis_id)}
+                            onMouseLeave={() => setActiveTokenId((prev) => (prev === item.analysis_id ? null : prev))}
+                            onClick={() => setActiveTokenId((prev) => (prev === item.analysis_id ? null : item.analysis_id))}
+                            className={`w-full max-w-[26px] rounded-t ${tok === 0 ? "bg-emerald-500/70 dark:bg-emerald-500/50" : "bg-indigo-500 dark:bg-indigo-400"} ${isFocused ? "opacity-100 ring-2 ring-indigo-500 ring-offset-1 ring-offset-slate-50 dark:ring-offset-slate-950" : "opacity-85 group-hover:opacity-100"} transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500`}
                             style={{ height: `${pct}%` }}
                           />
-                          <span className="text-[9px] font-mono text-slate-400 dark:text-slate-500 mt-1 truncate max-w-full">
+                          <span className="text-[9px] font-mono text-slate-600 dark:text-slate-400 mt-1 truncate max-w-full">
                             {tok > 999 ? `${(tok / 1000).toFixed(1)}k` : tok}
                           </span>
                         </div>
                       );
                     })}
+                  </div>
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="mt-2 pt-1.5 border-t border-slate-200/80 dark:border-slate-800 text-[10px] font-mono text-slate-600 dark:text-slate-300 truncate"
+                  >
+                    {activeTokenItem
+                      ? `${activeTokenItem.wafer_id || activeTokenItem.analysis_id} · ${Number(activeTokenItem.total_tokens) || 0} tokens · ¥${Number(activeTokenItem.estimated_cost_cny || 0).toFixed(4)}`
+                      : "使用 Tab 聚焦或悬停柱条查看单次 Token 与估算成本"}
                   </div>
                 </div>
                 {dailyHistory.length > 0 && (

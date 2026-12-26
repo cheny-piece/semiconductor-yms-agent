@@ -7,7 +7,6 @@ import time
 import uuid
 from typing import Any, AsyncGenerator
 
-import httpx
 import numpy as np
 
 from app.agent.knowledge import compact_documents_for_llm, search_knowledge_and_cases, search_rejected_pitfalls

@@ -90,19 +90,23 @@ export function parseWaferCsvLocal(csvText, maxDim = 128, maxCoordRows = maxDim 
       grid[y - minY][x - minX] = v;
     }
   } else {
-    // Case 2: 2D numeric matrix CSV (early-stop on row/col limits)
+    // Case 2: 2D numeric matrix CSV (preserve leading/internal empty cells as 0; early-stop on limits)
     const rows = [];
     let maxW = 0;
     for (const ln of lines) {
-      const parts = ln
-        .split(",")
-        .map((p) => cleanCsvCell(p))
-        .filter((p) => p !== "");
+      const parts = ln.split(",").map((p) => cleanCsvCell(p));
+      while (parts.length > 0 && parts[parts.length - 1] === "") {
+        parts.pop();
+      }
       if (!parts.length) continue;
       if (rows.length >= maxDim || parts.length > maxDim) return null;
       const row = [];
       for (const p of parts) {
-        const fv = Number(p);
+        if (p === "") {
+          row.push(0);
+          continue;
+        }
+        const fv = parseStrictNumber(p);
         if (!Number.isFinite(fv)) return null;
         const iv = Math.trunc(fv);
         row.push(iv >= 2 ? 2 : iv === 1 ? 1 : 0);
