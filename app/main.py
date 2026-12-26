@@ -684,6 +684,7 @@ def _build_followup_context(rec: dict[str, Any], max_chars: int = 6000) -> str:
     vlm_summary: dict[str, Any] | None = None
     commonality_summary: dict[str, Any] | None = None
     pitfall_warnings: list[dict[str, Any]] = []
+    fallback_knowledge_docs: list[dict[str, Any]] = []
     tool_evidences: list[dict[str, Any]] = []
 
     for item in trace:
@@ -724,6 +725,15 @@ def _build_followup_context(rec: dict[str, Any], max_chars: int = 6000) -> str:
             raw_pitfalls = data.get("pitfalls")
             if isinstance(raw_pitfalls, list):
                 pitfall_warnings = [p for p in raw_pitfalls if isinstance(p, dict)][:2]
+        elif node == "fallback_knowledge":
+            raw_docs = data.get("documents")
+            if isinstance(raw_docs, list):
+                fallback_knowledge_docs = compact_documents_for_llm(
+                    raw_docs,
+                    max_positive=3,
+                    max_pitfalls=0,
+                    max_mechanism_chars=220,
+                )
         elif node == "tool_call":
             res = data.get("result")
             tool_evidences.append(
@@ -742,6 +752,8 @@ def _build_followup_context(rec: dict[str, Any], max_chars: int = 6000) -> str:
     }
     if pitfall_warnings:
         evidence_trace["rejected_pitfalls"] = pitfall_warnings
+    if fallback_knowledge_docs:
+        evidence_trace["fallback_knowledge"] = fallback_knowledge_docs
 
     ctx: dict[str, Any] = {
         "meta": {

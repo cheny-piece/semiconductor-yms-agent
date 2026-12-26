@@ -2155,3 +2155,547 @@ def test_round56_perspective_d_rag_aliases_routing_fallback_proactive_pitfalls_a
     assert "那历史驳回案例呢？\n这次分析是否避开了历史误判？" == sent_fu[3]["content"]
 
 
+def test_round61_p1_22_entity_grounding_scope_and_fallback_kb_trace_followup(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from app.agent.verifier import build_deterministic_fallback_report
+
+    # 1. Unit scoping rules for collect_valid_entities:
+    #    (a) Standalone CUSTOM_UPLOAD must return set() even when SQL/HIST/FDC tools returned cross-lot entities
+    cross_lot_catalog = {
+        "SQL-01": {
+            "ok": True,
+            "evidence_id": "SQL-01",
+            "rows": [
+                {"lot_id": "LOT-202612-01", "step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"},
+                {"lot_id": "LOT-202612-02", "step_id": "CMP_POLISH", "tool_id": "CMP-01", "chamber_id": "PLATEN-2"},
+            ],
+        },
+        "HIST-01": {
+            "ok": True,
+            "evidence_id": "HIST-01",
+            "step_id": "ETCH_MAIN",
+            "tool_id": "ETCH-03",
+            "recent_records": [
+                {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-A"},
+                {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"},
+            ],
+        },
+        "FDC-01": {
+            "ok": True,
+            "connected": True,
+            "evidence_id": "FDC-01",
+            "step_id": "ETCH_MAIN",
+            "tool_id": "ETCH-03",
+            "chamber_id": "CH-B",
+        },
+    }
+    assert (
+        collect_valid_entities(
+            commonality={"lot_id": "CUSTOM_UPLOAD", "suspects": []},
+            evidence_catalog=cross_lot_catalog,
+            routing=[],
+            lot_id="CUSTOM_UPLOAD",
+        )
+        == set()
+    )
+    assert (
+        collect_valid_entities(
+            commonality={"lot_id": "CUSTOM_UPLOAD", "suspects": []},
+            evidence_catalog=cross_lot_catalog,
+            routing=[],
+        )
+        == set()
+    )
+    # Empty-suspects commonality without routing must also refuse cross-lot SQL leakage
+    assert (
+        collect_valid_entities(
+            commonality={"lot_id": "LOT-UNKNOWN", "suspects": [], "duckdb_unavailable": True},
+            evidence_catalog=cross_lot_catalog,
+            routing=[],
+            lot_id="LOT-UNKNOWN",
+        )
+        == set()
+    )
+
+    #    (b) Regular wafer with MES routing: ONLY chambers visited by this wafer are valid targets
+    wafer_only_cmp_routing = [
+        {"step_id": "ETCH_MAIN", "tool_id": "ETCH-02", "chamber_id": "CH-A"},
+        {"step_id": "CMP_POLISH", "tool_id": "CMP-01", "chamber_id": "PLATEN-2"},
+    ]
+    lot_commonality = {
+        "lot_id": "LOT-COMP",
+        "suspects": [
+            {"evidence_id": "STAT-01", "step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"},
+            {"evidence_id": "STAT-02", "step_id": "CMP_POLISH", "tool_id": "CMP-01", "chamber_id": "PLATEN-2"},
+        ],
+    }
+    scoped_regular = collect_valid_entities(
+        commonality=lot_commonality,
+        evidence_catalog=cross_lot_catalog,
+        routing=wafer_only_cmp_routing,
+        lot_id="LOT-COMP",
+    )
+    assert scoped_regular == {
+        ("ETCH_MAIN", "ETCH-02", "CH-A"),
+        ("CMP_POLISH", "CMP-01", "PLATEN-2"),
+    }
+    assert ("ETCH_MAIN", "ETCH-03", "CH-B") not in scoped_regular
+    assert ("ETCH_MAIN", "ETCH-03", "CH-A") not in scoped_regular
+
+    #    (c) Lot-scoped CSV without per-wafer routing allows same-lot suspects/rows and filters other lot_id rows
+    lot_scoped_no_routing = collect_valid_entities(
+        commonality={
+            "lot_id": "LOT-202612-01",
+            "suspects": [{"evidence_id": "STAT-01", "step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}],
+        },
+        evidence_catalog={
+            "SQL-01": cross_lot_catalog["SQL-01"],
+        },
+        routing=[],
+        lot_id="LOT-202612-01",
+    )
+    assert ("ETCH_MAIN", "ETCH-03", "CH-B") in lot_scoped_no_routing
+    assert ("CMP_POLISH", "CMP-01", "PLATEN-2") not in lot_scoped_no_routing
+
+    # 2. E2E standalone CUSTOM_UPLOAD: even after LLM calls run_readonly_sql returning real fab chambers,
+    #    verifier MUST block cross-lot attribution and guide retry to root_cause_hypotheses=[]
+    db_path = tmp_path / "round61_p1_22.db"
+    sdb = YmsSqliteStore(db_path)
+    ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+
+    cfg = SimpleNamespace(
+        deepseek_api_key="test-key",
+        deepseek_base_url="https://example.invalid/v1",
+        deepseek_model="deepseek-chat",
+        vlm_api_key="",
+        vlm_base_url="",
+        vlm_model="glm-4v-flash",
+        vision_vlm_enabled=False,
+        vision_vlm_confidence_threshold=0.78,
+        vision_vlm_margin_threshold=0.18,
+        onnx_model_path=BASE_DIR / "models" / "wafer_classifier.onnx",
+        duckdb_path=BASE_DIR / "data" / "yms_analytics.duckdb",
+        sqlite_path=db_path,
+        registry_path=BASE_DIR / "config" / "agent_registry.json",
+        fdc_base_url="http://127.0.0.1:8001",
+        fdc_admin_api_key="",
+        max_daily_llm_calls=50,
+        max_daily_vlm_calls=50,
+        normal_yield_fast_pass_threshold=96.0,
+        max_agent_steps=3,
+    )
+
+    custom_step = 0
+    custom_retry_prompts: list[str] = []
+
+    class _StepResp:
+        def __init__(self, msg: dict) -> None:
+            self._msg = msg
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "choices": [{"message": self._msg}],
+                "usage": {"prompt_tokens": 30, "completion_tokens": 25, "total_tokens": 55},
+            }
+
+    class _CustomSqlClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url: str, headers=None, json=None):
+            nonlocal custom_step
+            custom_step += 1
+            base_d8 = {
+                "d2_problem": "独立 CSV 晶圆呈现 Edge-Ring 失效",
+                "d3_containment": ["隔离当前上传晶圆待工程复核"],
+                "d4_root_cause": "独立上传缺少 MES 过站路由，仅提供工艺方向建议",
+                "d5_corrective_actions": ["核对实际过站刻蚀机台聚焦环状态"],
+                "d6_verification": ["补充 MES 过站信息后复跑归因"],
+            }
+            if custom_step == 1:
+                return _StepResp(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "tc-cross-sql",
+                                "type": "function",
+                                "function": {
+                                    "name": "run_readonly_sql",
+                                    "arguments": json_dumps_61(
+                                        {
+                                            "sql": "SELECT step_id, tool_id, chamber_id FROM v_lot_routing WHERE tool_id = 'ETCH-03' LIMIT 3",
+                                            "purpose": "参考历史刻蚀腔室",
+                                        }
+                                    ),
+                                },
+                            }
+                        ],
+                    }
+                )
+            if custom_step == 2:
+                # Improperly attributes standalone upload to cross-lot ETCH-03/CH-B from SQL-01
+                return _StepResp(
+                    {
+                        "role": "assistant",
+                        "content": json_dumps_61(
+                            {
+                                "defect_pattern": "Edge-Ring",
+                                "is_composite": False,
+                                "severity": "high",
+                                "executive_summary": "误用跨批次 SQL-01 归因至 ETCH-03 CH-B",
+                                "root_cause_hypotheses": [
+                                    {
+                                        "step_id": "ETCH_MAIN",
+                                        "tool_id": "ETCH-03",
+                                        "chamber_id": "CH-B",
+                                        "confidence": 0.88,
+                                        "rationale": "SQL-01 returned ETCH-03 CH-B from another lot",
+                                        "evidence_ids": ["SQL-01"],
+                                    }
+                                ],
+                                "cited_evidence_ids": ["ONNX-01", "SQL-01"],
+                                "eight_d_draft": base_d8,
+                            }
+                        ),
+                    }
+                )
+            custom_retry_prompts.append(str(json["messages"][-1]["content"]))
+            return _StepResp(
+                {
+                    "role": "assistant",
+                    "content": json_dumps_61(
+                        {
+                            "defect_pattern": "Edge-Ring",
+                            "is_composite": False,
+                            "severity": "high",
+                            "executive_summary": "独立 CSV 上传无 MES 过站，禁止跨批次归因。",
+                            "root_cause_hypotheses": [],
+                            "cited_evidence_ids": ["ONNX-01", "SQL-01"],
+                            "eight_d_draft": base_d8,
+                        }
+                    ),
+                }
+            )
+
+    def json_dumps_61(obj: dict) -> str:
+        return json.dumps(obj, ensure_ascii=False)
+
+    monkeypatch.setattr(graph_mod.httpx, "AsyncClient", _CustomSqlClient)
+    custom_wafer = np.ones((16, 16), dtype=np.uint8)
+    custom_wafer[0, :] = 2
+    custom_wafer[-1, :] = 2
+
+    async def _collect_stream(**kwargs) -> list[dict]:
+        out = []
+        async for ev in graph_mod.stream_yms_analysis(**kwargs):
+            out.append(ev)
+        return out
+
+    custom_evts = asyncio.run(
+        _collect_stream(
+            wafer_map=custom_wafer,
+            wafer_id="CUSTOM-P1-22",
+            lot_id="CUSTOM_UPLOAD",
+            force_deep=True,
+            include_wafer_snapshot=True,
+            settings=cfg,
+            duckdb_store=ddb,
+            sqlite_store=sdb,
+        )
+    )
+    custom_verifies = [e["data"] for e in custom_evts if e["event"] == "verify"]
+    assert len(custom_verifies) == 2
+    assert custom_verifies[0]["passed"] is False
+    assert any("ETCH-03" in err and "root_cause_hypotheses" in err for err in custom_verifies[0]["errors"])
+    assert custom_verifies[1]["passed"] is True
+    assert custom_retry_prompts and "[]" in custom_retry_prompts[0]
+    custom_done = next(e["data"] for e in custom_evts if e["event"] == "done")
+    assert custom_done["report"]["root_cause_hypotheses"] == []
+    # Verified LLM path must NOT emit fallback_knowledge node
+    custom_persisted = sdb.get_analysis(custom_done["analysis_id"])
+    assert custom_persisted is not None
+    assert not any(t.get("node") == "fallback_knowledge" for t in custom_persisted["trace"])
+
+    # 3. E2E regular wafer: inspect_commonality_detail returns unvisited CH-A alongside visited CH-B;
+    #    verifier MUST block attributing to unvisited CH-A and accept visited CH-B on retry
+    rec = ddb.get_wafer_record("LOT-202612-01-W01")
+    assert rec is not None
+    w01_routing = ddb.get_wafer_routing(rec["wafer_id"])
+    w01_visited = {(r["step_id"], r["tool_id"], r["chamber_id"]) for r in w01_routing}
+    assert ("ETCH_MAIN", "ETCH-03", "CH-B") in w01_visited
+    assert ("ETCH_MAIN", "ETCH-03", "CH-A") not in w01_visited
+
+    reg_step = 0
+    reg_retry_prompts: list[str] = []
+
+    class _UnvisitedChamberClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url: str, headers=None, json=None):
+            nonlocal reg_step
+            reg_step += 1
+            base_d8 = {
+                "d2_problem": "LOT-202612-01-W01 Edge-Ring 异常",
+                "d3_containment": ["暂停 ETCH-03 CH-B 派工"],
+                "d4_root_cause": "ETCH-03 CH-B 聚焦环磨损",
+                "d5_corrective_actions": ["更换 CH-B 聚焦环"],
+                "d6_verification": ["连续 2 批控片良率 >= 96%"],
+            }
+            if reg_step == 1:
+                return _StepResp(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "tc-hist",
+                                "type": "function",
+                                "function": {
+                                    "name": "inspect_commonality_detail",
+                                    "arguments": json_dumps_61({"step_id": "ETCH_MAIN", "tool_id": "ETCH-03"}),
+                                },
+                            }
+                        ],
+                    }
+                )
+            if reg_step == 2:
+                # Wrongly attributes W01 to unvisited ETCH-03/CH-A surfaced by HIST-01
+                return _StepResp(
+                    {
+                        "role": "assistant",
+                        "content": json_dumps_61(
+                            {
+                                "defect_pattern": "Edge-Ring",
+                                "is_composite": False,
+                                "severity": "high",
+                                "executive_summary": "误归因至未过站腔室 ETCH-03 CH-A",
+                                "root_cause_hypotheses": [
+                                    {
+                                        "step_id": "ETCH_MAIN",
+                                        "tool_id": "ETCH-03",
+                                        "chamber_id": "CH-A",
+                                        "confidence": 0.9,
+                                        "rationale": "HIST-01 showed CH-A record",
+                                        "evidence_ids": ["HIST-01"],
+                                    }
+                                ],
+                                "cited_evidence_ids": ["ONNX-01", "HIST-01"],
+                                "eight_d_draft": base_d8,
+                            }
+                        ),
+                    }
+                )
+            reg_retry_prompts.append(str(json["messages"][-1]["content"]))
+            return _StepResp(
+                {
+                    "role": "assistant",
+                    "content": json_dumps_61(
+                        {
+                            "defect_pattern": "Edge-Ring",
+                            "is_composite": False,
+                            "severity": "high",
+                            "executive_summary": "已按实际过站路由修正归因至 ETCH-03 CH-B",
+                            "root_cause_hypotheses": [
+                                {
+                                    "step_id": "ETCH_MAIN",
+                                    "tool_id": "ETCH-03",
+                                    "chamber_id": "CH-B",
+                                    "confidence": 0.95,
+                                    "rationale": "STAT-01 显著且 W01 实访 CH-B",
+                                    "evidence_ids": ["STAT-01", "HIST-01"],
+                                }
+                            ],
+                            "cited_evidence_ids": ["ONNX-01", "STAT-01", "HIST-01"],
+                            "eight_d_draft": base_d8,
+                        }
+                    ),
+                }
+            )
+
+    monkeypatch.setattr(graph_mod.httpx, "AsyncClient", _UnvisitedChamberClient)
+    reg_evts = asyncio.run(
+        _collect_stream(
+            wafer_map=np.asarray(rec["wafer_map"], dtype=np.uint8),
+            wafer_id=rec["wafer_id"],
+            lot_id=rec["lot_id"],
+            force_deep=True,
+            settings=cfg,
+            duckdb_store=ddb,
+            sqlite_store=sdb,
+        )
+    )
+    reg_verifies = [e["data"] for e in reg_evts if e["event"] == "verify"]
+    assert len(reg_verifies) == 2
+    assert reg_verifies[0]["passed"] is False
+    assert any("ETCH-03" in err and "CH-A" in err for err in reg_verifies[0]["errors"])
+    assert reg_verifies[1]["passed"] is True
+    assert reg_retry_prompts
+    entity_section = reg_retry_prompts[0].split("已验证的实体列表", 1)[1]
+    assert "('ETCH_MAIN', 'ETCH-03', 'CH-B')" in entity_section
+    assert "('ETCH_MAIN', 'ETCH-03', 'CH-A')" not in entity_section
+    reg_done = next(e["data"] for e in reg_evts if e["event"] == "done")
+    assert reg_done["report"]["root_cause_hypotheses"][0]["chamber_id"] == "CH-B"
+
+    # 4. Write -> Read-Back -> Follow-up reuse for deterministic fallback KB/CASE trace persistence
+    #    First confirm a verified Edge-Ring case so deterministic fallback cites both KB-01 and CASE-*
+    sdb.save_analysis(
+        analysis_id="YMS-SEED-CASE-61",
+        wafer_id="LOT-202612-01-W03",
+        lot_id="LOT-202612-01",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=78.4,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "Edge-Ring 历史确认案例：ETCH-03 CH-B Focus Ring 边缘损耗",
+            "root_cause_hypotheses": [
+                {
+                    "step_id": "ETCH_MAIN",
+                    "tool_id": "ETCH-03",
+                    "chamber_id": "CH-B",
+                    "confidence": 0.96,
+                    "rationale": "RF hours > 360h",
+                    "evidence_ids": ["STAT-01"],
+                }
+            ],
+            "eight_d_draft": {
+                "d5_corrective_actions": ["立即更换 ETCH-03 CH-B Focus Ring 并执行 2 片控片验证"],
+            },
+            "cited_evidence_ids": ["ONNX-01", "STAT-01"],
+        },
+        trace=[],
+        usage={},
+    )
+    confirm_res = sdb.submit_review("YMS-SEED-CASE-61", decision="confirmed")
+    seeded_case_id = str(confirm_res["case_id"] or "")
+    assert seeded_case_id.startswith("CASE-")
+
+    cfg_offline = SimpleNamespace(**{**cfg.__dict__, "deepseek_api_key": ""})
+    fb_evts = asyncio.run(
+        _collect_stream(
+            wafer_map=np.asarray(rec["wafer_map"], dtype=np.uint8),
+            wafer_id=rec["wafer_id"],
+            lot_id=rec["lot_id"],
+            force_deep=True,
+            settings=cfg_offline,
+            duckdb_store=ddb,
+            sqlite_store=sdb,
+        )
+    )
+    fb_done = next(e["data"] for e in fb_evts if e["event"] == "done")
+    fb_aid = fb_done["analysis_id"]
+    fb_cited = fb_done["report"]["cited_evidence_ids"]
+    assert fb_done["report"]["generation_mode"] == "deterministic_fallback:no_deepseek_api_key"
+    assert "KB-01" in fb_cited
+    assert seeded_case_id in fb_cited
+    assert "KB-01" in fb_done["evidence_catalog"]
+    assert seeded_case_id in fb_done["evidence_catalog"]
+
+    # Read-Back via API confirms fallback_knowledge trace persisted cleanly
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _c=None: sdb)
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+    client = TestClient(app)
+    fb_persisted = client.get(f"/api/yms/analyses/{fb_aid}").json()
+    fb_kb_node = next((t for t in fb_persisted["trace"] if t.get("node") == "fallback_knowledge"), None)
+    assert fb_kb_node is not None
+    fb_trace_docs = fb_kb_node["data"]["documents"]
+    fb_trace_eids = {d["evidence_id"] for d in fb_trace_docs}
+    assert {"KB-01", seeded_case_id} <= fb_trace_eids
+    case_trace_doc = next(d for d in fb_trace_docs if d["evidence_id"] == seeded_case_id)
+    assert case_trace_doc["source"] == "verified_case_memory"
+    assert case_trace_doc["root_tool"] == "ETCH-03" and case_trace_doc["root_chamber"] == "CH-B"
+
+    # Follow-up Q&A reuses persisted fallback_knowledge (both KB-01 and CASE-*)
+    captured_fu_sys: list[str] = []
+
+    class _FollowupClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url: str, headers=None, json=None):
+            captured_fu_sys.append(str(json["messages"][0]["content"]))
+            return _StepResp({"role": "assistant", "content": f"基于 KB-01 与 {seeded_case_id}，建议更换 CH-B 聚焦环。"})
+
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", _FollowupClient)
+    fu_resp = client.post(
+        f"/api/yms/analyses/{fb_aid}/followup",
+        json={"question": "降级报告引用的知识库和历史案例具体依据是什么？"},
+    )
+    assert fu_resp.status_code == 200
+    assert fu_resp.json()["fallback"] is False
+    assert captured_fu_sys
+    fu_ctx_json = captured_fu_sys[0].split("已完成归因上下文：", 1)[1]
+    fu_ctx = json.loads(fu_ctx_json)
+    fu_fb_docs = fu_ctx["evidence_trace"]["fallback_knowledge"]
+    assert {d["evidence_id"] for d in fu_fb_docs} >= {"KB-01", seeded_case_id}
+    assert any(d["evidence_id"] == seeded_case_id and d["root_chamber"] == "CH-B" for d in fu_fb_docs)
+
+    # Boundary: _build_followup_context strips rejected_pitfall from fallback_knowledge & build_deterministic_fallback_report dedups actions
+    dirty_ctx = json.loads(
+        main_mod._build_followup_context(
+            {
+                "analysis_id": "YMS-DIRTY-FB",
+                "wafer_id": "W-1",
+                "lot_id": "L-1",
+                "report": {"defect_pattern": "Edge-Ring"},
+                "trace": [
+                    {
+                        "node": "fallback_knowledge",
+                        "data": {
+                            "documents": [
+                                {"evidence_id": "PITFALL-X", "source": "rejected_pitfall", "title": "bad", "mechanism": "bad"},
+                                {"evidence_id": "KB-01", "source": "yms_process_kb", "title": "ok", "mechanism": "focus ring"},
+                            ]
+                        },
+                    }
+                ],
+            }
+        )
+    )
+    assert [d["evidence_id"] for d in dirty_ctx["evidence_trace"]["fallback_knowledge"]] == ["KB-01"]
+
+    dedup_fb = build_deterministic_fallback_report(
+        wafer_id="W-DEDUP",
+        lot_id="L-1",
+        final_pattern="Edge-Ring",
+        is_composite=False,
+        yield_pct=82.0,
+        commonality={"suspects": []},
+        kb_docs=[
+            {"evidence_id": "KB-01", "source": "yms_process_kb", "mechanism": "M1", "recommended_actions": ["更换聚焦环", "跑控片"]},
+            {"evidence_id": "CASE-1", "source": "verified_case_memory", "mechanism": "M2", "recommended_actions": ["更换聚焦环", "核查 RF"]},
+        ],
+        vlm_result=None,
+        fallback_reason="test",
+    )
+    assert dedup_fb["eight_d_draft"]["d5_corrective_actions"] == ["更换聚焦环", "跑控片", "核查 RF"]
+
+
+

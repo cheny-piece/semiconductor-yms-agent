@@ -51,24 +51,53 @@ def collect_valid_entities(
     commonality: dict[str, Any] | None = None,
     evidence_catalog: dict[str, dict[str, Any]] | None = None,
     routing: list[dict[str, Any]] | None = None,
+    lot_id: str | None = None,
 ) -> set[tuple[str, str, str]]:
-    """Collect grounded (step_id, tool_id, chamber_id) tuples from commonality, routing, and tool outputs."""
+    """Collect grounded (step_id, tool_id, chamber_id) tuples strictly scoped to the current wafer/lot.
+
+    Scoping rules:
+    1. Standalone CUSTOM_UPLOAD (no MES lot/wafer linkage): always returns empty set(),
+       never harvesting cross-lot SQL/tool-history/FDC entities from evidence_catalog.
+    2. Regular wafer with known MES routing: ONLY chambers actually visited by this wafer
+       are valid attribution targets (blocks attributing a wafer to an unvisited chamber
+       from lot-level commonality suspects or cross-chamber SQL/tool-history comparisons).
+    3. Lot-scoped analysis without per-wafer routing (e.g., CSV bound to an existing lot_id):
+       grounds from lot commonality suspects and ignores cross-lot tool rows; if commonality
+       was supplied with no suspects (unknown lot / DuckDB unavailable), returns empty set().
+    """
+    effective_lot_id = str(
+        lot_id if lot_id is not None else ((commonality or {}).get("lot_id") or "")
+    ).strip()
+    if effective_lot_id.upper() == "CUSTOM_UPLOAD":
+        return set()
+
+    visited_entities: set[tuple[str, str, str]] = set()
+    for r in routing or []:
+        if isinstance(r, dict):
+            ent = _extract_entity_tuple(r)
+            if ent:
+                visited_entities.add(ent)
+    if visited_entities:
+        return visited_entities
+
     entities: set[tuple[str, str, str]] = set()
     for s in (commonality or {}).get("suspects") or []:
         if isinstance(s, dict):
             ent = _extract_entity_tuple(s)
             if ent:
                 entities.add(ent)
-    for r in routing or []:
-        if isinstance(r, dict):
-            ent = _extract_entity_tuple(r)
-            if ent:
-                entities.add(ent)
+
+    if commonality is not None and not entities:
+        return set()
+
     for payload in (evidence_catalog or {}).values():
         if not isinstance(payload, dict):
             continue
         # Never treat rejected bad-case wrong attributions or historical KB/case entities as current-wafer grounded tools
         if str(payload.get("source") or "") in _NON_CURRENT_ENTITY_SOURCES:
+            continue
+        payload_lot = str(payload.get("lot_id") or "").strip()
+        if effective_lot_id and payload_lot and payload_lot != effective_lot_id:
             continue
         ent = _extract_entity_tuple(payload)
         if ent:
@@ -77,10 +106,14 @@ def collect_valid_entities(
             items = payload.get(row_key)
             if isinstance(items, list):
                 for row in items:
-                    if isinstance(row, dict):
-                        row_ent = _extract_entity_tuple(row)
-                        if row_ent:
-                            entities.add(row_ent)
+                    if not isinstance(row, dict):
+                        continue
+                    row_lot = str(row.get("lot_id") or "").strip()
+                    if effective_lot_id and row_lot and row_lot != effective_lot_id:
+                        continue
+                    row_ent = _extract_entity_tuple(row)
+                    if row_ent:
+                        entities.add(row_ent)
     return entities
 
 
@@ -147,11 +180,11 @@ def verify_report(
             if ent not in valid_entities:
                 if valid_entities:
                     errors.append(
-                        f"Ungrounded entity in root_cause_hypotheses[{idx}]: {ent} not found in commonality/routing/tool evidence."
+                        f"Ungrounded entity in root_cause_hypotheses[{idx}]: {ent} not found in current wafer visited routing / grounded lot entities."
                     )
                 else:
                     errors.append(
-                        f"Ungrounded entity in root_cause_hypotheses[{idx}]: {ent} cannot be attributed because no grounded tool/chamber entities exist in commonality/routing/tool evidence (set root_cause_hypotheses to [] for standalone uploads)."
+                        f"Ungrounded entity in root_cause_hypotheses[{idx}]: {ent} cannot be attributed because no grounded tool/chamber entities exist for this wafer/lot (set root_cause_hypotheses to [] for standalone uploads)."
                     )
 
     if errors:
@@ -251,11 +284,16 @@ def build_deterministic_fallback_report(
         doc for doc in kb_docs if isinstance(doc, dict) and doc.get("source") != "rejected_pitfall"
     ]
     for doc in positive_kb_docs[:2]:
-        eid = doc["evidence_id"]
-        if eid not in cited:
+        eid = str(doc.get("evidence_id") or "").strip()
+        if eid and eid not in cited:
             cited.append(eid)
-        mech_parts.append(doc["mechanism"])
-        actions.extend(doc.get("recommended_actions") or [])
+        mech = str(doc.get("mechanism") or "").strip()
+        if mech:
+            mech_parts.append(mech)
+        for act in doc.get("recommended_actions") or []:
+            act_clean = str(act).strip()
+            if act_clean and act_clean not in actions:
+                actions.append(act_clean)
 
     if not actions:
         actions = [
