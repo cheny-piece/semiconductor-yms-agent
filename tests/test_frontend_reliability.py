@@ -2742,6 +2742,201 @@ def test_round66_p2_17_sparse_csv_parity_aria_tabpanels_contrast_and_chart_a11y(
     assert any(item["analysis_id"] == aid for item in obs_back["recent_trend"])
 
 
+def _run_http_error_extract(payload, status: int = 500) -> str:
+    node = _find_node()
+    if not node:
+        pytest.skip("Node.js runtime not found")
+    util_url = (FRONTEND_SRC / "utils" / "httpError.js").resolve().as_uri()
+    script = (
+        f"import {{ extractErrorMessage }} from '{util_url}';"
+        "const payload = JSON.parse(process.argv[1]);"
+        "const status = Number(process.argv[2]);"
+        "console.log(JSON.stringify(extractErrorMessage(payload, status)));"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script, json.dumps(payload), str(status)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def _run_trace_routing_extract(trace) -> list:
+    node = _find_node()
+    if not node:
+        pytest.skip("Node.js runtime not found")
+    util_url = (FRONTEND_SRC / "utils" / "traceReplay.js").resolve().as_uri()
+    script = (
+        f"import {{ extractWaferRoutingFromTrace }} from '{util_url}';"
+        "const trace = JSON.parse(process.argv[1]);"
+        "console.log(JSON.stringify(extractWaferRoutingFromTrace(trace)));"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script, json.dumps(trace)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def test_round69_perspective_a_http_error_422_html_workbench_replay_and_fdc_hitl_closed_loop(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from dataclasses import replace
+    from app.config import get_settings
+
+    # 1. Happy path + boundary + negative: httpError.js parses FastAPI 422 arrays & shields raw HTML
+    pydantic_422 = json.dumps(
+        {
+            "detail": [
+                {"loc": ["body", "question"], "msg": "String should have at most 1000 characters", "type": "string_too_long"},
+                {"loc": ["body", "history", 0, "role"], "msg": "Input should be 'user' or 'assistant'", "type": "literal_error"},
+                {"loc": ["body", "question"], "msg": "String should have at most 1000 characters", "type": "string_too_long"},
+                {"loc": ["query", "limit"], "msg": "Input should be <= 50", "type": "less_than_equal"},
+                {"loc": ["body", "extra"], "msg": "Fourth item should be capped", "type": "extra"},
+            ]
+        }
+    )
+    msg_422 = _run_http_error_extract(pydantic_422, 422)
+    assert "question: String should have at most 1000 characters" in msg_422
+    assert "history.0.role: Input should be 'user' or 'assistant'" in msg_422
+    assert "limit: Input should be <= 50" in msg_422
+    assert "Fourth item should be capped" not in msg_422
+    assert not msg_422.startswith("{")
+
+    assert _run_http_error_extract(
+        "<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head><body><h1>502</h1></body></html>",
+        502,
+    ) == "502 Bad Gateway"
+    assert _run_http_error_extract("<html><body><div>Upstream Timeout</div></body></html>", 504) == "HTTP 504"
+    long_plain = _run_http_error_extract("x" * 300, 500)
+    assert len(long_plain) == 240 and long_plain.endswith("...")
+    assert _run_http_error_extract("", 503) == "HTTP 503"
+    assert _run_http_error_extract(None, 500) == "HTTP 500"
+    assert _run_http_error_extract(["not-an-object"], 422) == "HTTP 422"
+
+    # 2. Boundary & empty state: extractWaferRoutingFromTrace handles missing/legacy/present wafer_routing
+    assert _run_trace_routing_extract(None) == []
+    assert _run_trace_routing_extract([{"node": "ingest_and_classify", "data": {"top1_label": "Edge-Ring"}}]) == []
+
+    sample_routing = _run_trace_routing_extract(
+        [
+            {"node": "ingest_and_classify", "data": {"top1_label": "Edge-Ring", "top1_prob": 0.92}},
+            {
+                "node": "wafer_routing",
+                "data": {
+                    "steps": [
+                        {"step_seq": 1, "step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}
+                    ]
+                },
+            },
+        ]
+    )
+    assert len(sample_routing) == 1
+    assert sample_routing[0]["chamber_id"] == "CH-B"
+
+    # 3. Frontend contracts: App.jsx workbench replay fidelity, visited chamber badge & reload guards
+    app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
+    for token in (
+        "extractWaferRoutingFromTrace",
+        "replayedRouting",
+        "visitedChamberKeys",
+        "本片实访",
+        "reviewFeedback.isRejected",
+        "linked_case_id: rec.linked_case_id || null",
+        "rejection_reason: rec.rejection_reason || null",
+        "该历史分析已确认并关联生效案例",
+        "该历史分析已驳回标注",
+        "buildExternalReviewFeedback",
+        "const handleExternalAnalysisReviewed = (analysisId, decision, meta = {})",
+        "waferDetail?.wafer_id !== selectedWaferId",
+        "waferDetail?.wafer_id !== demo.waferId",
+    ):
+        assert token in app_jsx
+
+    # 4. Frontend contracts: FdcWorkbenchView.jsx HITL mutual exclusion, persistent state, case jump & stale detail reload
+    fdc_view = (FRONTEND_SRC / "components" / "FdcWorkbenchView.jsx").read_text(encoding="utf-8")
+    for token in (
+        "const [reviewDecision, setReviewDecision] = useState(\"\");",
+        "const [promotedCaseId, setPromotedCaseId] = useState(\"\");",
+        "if (reviewBusy || promoteBusy || !aid || reviewDecision === decision) return;",
+        "if (promoteBusy || reviewBusy || !aid || promotedCaseId) return;",
+        'disabled={reviewBusy || promoteBusy || reviewDecision === "confirmed"}',
+        'disabled={reviewBusy || promoteBusy || reviewDecision === "rejected"}',
+        "disabled={promoteBusy || reviewBusy || Boolean(promotedCaseId)}",
+        "前往 FDC 案例库查看",
+        "(!detail || detail.is_local_preview || detail.wafer_id !== wid)",
+        "(!detail || detail.is_local_preview || detail.wafer_id !== p.waferId)",
+    ):
+        assert token in fdc_view
+
+    # 5. Live API negative 422 + Write -> Read-Back closed loop for workbench replay
+    db_path = tmp_path / "round69_persp_a.db"
+    sdb = YmsSqliteStore(db_path)
+    cfg = replace(
+        get_settings(),
+        sqlite_path=db_path,
+        deepseek_api_key="",
+        vlm_api_key="",
+        vision_vlm_enabled=False,
+    )
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    client = TestClient(app)
+
+    # Real FastAPI Pydantic 422 parsed by Node extractErrorMessage -> readable field error, not bare HTTP 422
+    bad_stream = client.post(
+        "/api/yms/analyses/stream",
+        json={"wafer_id": "LOT-202612-01-W01", "force_deep": ["invalid"]},
+    )
+    assert bad_stream.status_code == 422
+    parsed_bad = _run_http_error_extract(bad_stream.text, bad_stream.status_code)
+    assert parsed_bad != "HTTP 422"
+    assert "force_deep" in parsed_bad
+
+    # Write -> Read-Back: stream DuckDB wafer -> read persisted wafer_routing -> confirm -> reject -> replay fields
+    stream_resp = client.post(
+        "/api/yms/analyses/stream",
+        json={"wafer_id": "LOT-202612-01-W01", "force_deep": True},
+    )
+    assert stream_resp.status_code == 200
+    events = _run_sse_helper("chunks", {"chunks": [stream_resp.text], "flush": True})["events"]
+    done_evts = [e["data"] for e in events if e["event"] == "done"]
+    assert len(done_evts) == 1
+    aid = done_evts[0]["analysis_id"]
+
+    rec_pending = client.get(f"/api/yms/analyses/{aid}")
+    assert rec_pending.status_code == 200
+    replayed_routing = _run_trace_routing_extract(rec_pending.json()["trace"])
+    assert len(replayed_routing) > 0
+    assert any(n["node"] == "commonality_engine" for n in rec_pending.json()["trace"])
+
+    # Confirm -> read back linked_case_id for workbench replay
+    conf = client.post(f"/api/yms/analyses/{aid}/review", json={"decision": "confirmed"})
+    assert conf.status_code == 200
+    cid = conf.json()["case_id"]
+    rec_conf = client.get(f"/api/yms/analyses/{aid}").json()
+    assert rec_conf["status"] == "confirmed"
+    assert rec_conf["linked_case_id"] == cid
+
+    # Reject -> read back rejection_reason & cleared linked_case_id for workbench replay
+    rej = client.post(
+        f"/api/yms/analyses/{aid}/review",
+        json={"decision": "rejected", "rejection_reason": "共性归因偏差"},
+    )
+    assert rej.status_code == 200
+    rec_rej = client.get(f"/api/yms/analyses/{aid}").json()
+    assert rec_rej["status"] == "rejected"
+    assert rec_rej["rejection_reason"] == "共性归因偏差"
+    assert rec_rej["linked_case_id"] is None
+
+
+
 
 
 

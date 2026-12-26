@@ -175,6 +175,8 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
   const [followups, setFollowups] = useState([]);
   const [reviewNote, setReviewNote] = useState("已核对波形与因果链，结论准确。");
   const [reviewMsg, setReviewMsg] = useState({ text: "", isError: false });
+  const [reviewDecision, setReviewDecision] = useState("");
+  const [promotedCaseId, setPromotedCaseId] = useState("");
   const [reviewBusy, setReviewBusy] = useState(false);
   const [promoteBusy, setPromoteBusy] = useState(false);
 
@@ -490,6 +492,8 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
       setToolTrace([]);
       setFollowups([]);
       setFollowupInput("");
+      setReviewDecision("");
+      setPromotedCaseId("");
       setReviewMsg({ text: "", isError: false });
     }
     fetch(`/fdc-proxy/api/wafers/${encodeURIComponent(selectedWafer)}`, { signal: controller.signal })
@@ -600,8 +604,16 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
     setAnalysisResult(null);
     setFollowups([]);
     setFollowupInput("");
+    setReviewDecision("");
+    setPromotedCaseId("");
     setReviewMsg({ text: "", isError: false });
     setStageMsg("正在连接 FDC SSE 推理流...");
+    if (
+      selectedWaferRef.current === wid &&
+      (!detail || detail.is_local_preview || detail.wafer_id !== wid)
+    ) {
+      setWaferReloadTick((t) => t + 1);
+    }
 
     try {
       const resp = await fetch("/fdc-proxy/api/analyses/stream", {
@@ -660,6 +672,12 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
 
   const handlePreset = (p) => {
     skipNextWaferResetRef.current = null;
+    if (
+      selectedWaferRef.current === p.waferId &&
+      (!detail || detail.is_local_preview || detail.wafer_id !== p.waferId)
+    ) {
+      setWaferReloadTick((t) => t + 1);
+    }
     setSelectedWafer(p.waferId);
     setQuestion(p.q);
     runSseAnalysis(p.waferId, p.q);
@@ -719,6 +737,8 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
       setAnalysisResult(null);
       setFollowups([]);
       setFollowupInput("");
+      setReviewDecision("");
+      setPromotedCaseId("");
       setReviewMsg({ text: "", isError: false });
       setStageMsg(
         localPreview
@@ -864,7 +884,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
 
   const handleReview = async (decision) => {
     const aid = analysisResult?.id || analysisResult?.analysis_id;
-    if (reviewBusy || !aid) return;
+    if (reviewBusy || promoteBusy || !aid || reviewDecision === decision) return;
     if (reviewAbortRef.current) {
       reviewAbortRef.current.abort();
     }
@@ -881,6 +901,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
       });
       if (reviewAbortRef.current !== controller) return;
       if (resp.ok) {
+        setReviewDecision(decision);
         setReviewMsg({
           text: decision === "confirmed" ? "已提交 EE 确认复核" : "已提交驳回标注",
           isError: false,
@@ -901,7 +922,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
 
   const handlePromoteCase = async () => {
     const aid = analysisResult?.id || analysisResult?.analysis_id;
-    if (promoteBusy || !aid) return;
+    if (promoteBusy || reviewBusy || !aid || promotedCaseId) return;
     if (promoteAbortRef.current) {
       promoteAbortRef.current.abort();
     }
@@ -918,8 +939,10 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
       if (resp.ok) {
         const data = await resp.json().catch(() => ({}));
         if (promoteAbortRef.current !== controller) return;
+        const createdId = String(data.chunk_id || data.title || "OK");
+        setPromotedCaseId(createdId);
         setReviewMsg({
-          text: `📌 已成功沉淀至 FDC Case Memory（${data.chunk_id || data.title || "OK"}）！`,
+          text: `📌 已成功沉淀至 FDC Case Memory（${createdId}）！`,
           isError: false,
         });
         loadKbAndSettings();
@@ -2185,6 +2208,27 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
 
                   {analysisId && (
                     <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                      {(reviewDecision || promotedCaseId) && (
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+                          <span>EE 复核状态：</span>
+                          {reviewDecision && (
+                            <span
+                              className={`px-1.5 py-0.5 rounded font-semibold ${
+                                reviewDecision === "confirmed"
+                                  ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300"
+                                  : "bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-300"
+                              }`}
+                            >
+                              {reviewDecision === "confirmed" ? "已确认" : "已驳回"}
+                            </span>
+                          )}
+                          {promotedCaseId && (
+                            <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 dark:bg-indigo-500/20 dark:text-indigo-300 font-mono font-semibold">
+                              已沉淀 {promotedCaseId}
+                            </span>
+                          )}
+                        </div>
+                      )}
                       <div className="flex flex-wrap items-center gap-2">
                         <input
                           id="fdc-review-note"
@@ -2197,43 +2241,58 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
                         />
                         <button
                           type="button"
-                          disabled={reviewBusy}
+                          disabled={reviewBusy || promoteBusy || reviewDecision === "confirmed"}
                           onClick={() => handleReview("confirmed")}
                           className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center gap-1"
                         >
                           <CheckCircle2 className="w-3.5 h-3.5" />
-                          确认
+                          {reviewDecision === "confirmed" ? "已确认" : "确认"}
                         </button>
                         <button
                           type="button"
-                          disabled={reviewBusy}
+                          disabled={reviewBusy || promoteBusy || reviewDecision === "rejected"}
                           onClick={() => handleReview("rejected")}
                           className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 hover:bg-red-50 dark:hover:bg-red-900/60 disabled:opacity-50 disabled:cursor-not-allowed border border-slate-300 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1"
                         >
                           <XCircle className="w-3.5 h-3.5" />
-                          驳回
+                          {reviewDecision === "rejected" ? "已驳回" : "驳回"}
                         </button>
                         <button
                           type="button"
                           onClick={handlePromoteCase}
-                          disabled={promoteBusy}
+                          disabled={promoteBusy || reviewBusy || Boolean(promotedCaseId)}
                           className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center gap-1"
                         >
                           <Pin className="w-3.5 h-3.5" />
-                          {promoteBusy ? "沉淀中..." : "沉淀案例"}
+                          {promoteBusy ? "沉淀中..." : promotedCaseId ? "已沉淀" : "沉淀案例"}
                         </button>
                       </div>
                       {reviewMsg.text && (
                         <div
                           role={reviewMsg.isError ? "alert" : "status"}
                           aria-live={reviewMsg.isError ? "assertive" : "polite"}
-                          className={`text-xs ${
+                          className={`text-xs flex flex-wrap items-center justify-between gap-2 ${
                             reviewMsg.isError
                               ? "text-red-600 dark:text-red-400"
                               : "text-emerald-600 dark:text-emerald-400"
                           }`}
                         >
-                          {reviewMsg.text}
+                          <span>{reviewMsg.text}</span>
+                          {promotedCaseId && !reviewMsg.isError && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFdcCaseTab("active");
+                                setFdcCaseFilter("");
+                                setExpandedFdcCase(promotedCaseId);
+                                setSubTab("kb_settings");
+                                loadKbAndSettings();
+                              }}
+                              className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-600 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 shrink-0"
+                            >
+                              前往 FDC 案例库查看
+                            </button>
+                          )}
                         </div>
                       )}
                     </div>

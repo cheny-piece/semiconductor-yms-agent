@@ -30,6 +30,21 @@ export function extractReplayFromTrace(trace) {
 }
 
 /**
+ * Extract persisted single-wafer MES routing steps from an analysis trace.
+ */
+export function extractWaferRoutingFromTrace(trace) {
+  if (!Array.isArray(trace)) return [];
+  for (const item of trace) {
+    if (!item || typeof item !== "object" || item.node !== "wafer_routing" || !item.data || typeof item.data !== "object") {
+      continue;
+    }
+    if (Array.isArray(item.data.steps)) return item.data.steps;
+    if (Array.isArray(item.data.routing)) return item.data.routing;
+  }
+  return [];
+}
+
+/**
  * Decode a lightweight wafer_map_snapshot (rows_str or 2D array) into a numeric matrix for WaferMapCanvas.
  */
 export function decodeWaferMapSnapshot(snapshot, maxDim = 256) {

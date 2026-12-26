@@ -33,7 +33,11 @@ import FdcWorkbenchView from "./components/FdcWorkbenchView.jsx";
 import YmsCaseKnowledgeView from "./components/YmsCaseKnowledgeView.jsx";
 import { parseWaferCsvLocal } from "./utils/waferCsv.js";
 import { InlineBoldText } from "./utils/formatText.jsx";
-import { extractReplayFromTrace, extractWaferMapFromTrace } from "./utils/traceReplay.js";
+import {
+  extractReplayFromTrace,
+  extractWaferMapFromTrace,
+  extractWaferRoutingFromTrace,
+} from "./utils/traceReplay.js";
 import { readHttpError } from "./utils/httpError.js";
 import { persistTheme, readStoredTheme } from "./utils/theme.js";
 import { readSseStream } from "./utils/sse.js";
@@ -239,6 +243,7 @@ export default function App() {
   const [classifyData, setClassifyData] = useState(null);
   const [vlmData, setVlmData] = useState(null);
   const [commonalityData, setCommonalityData] = useState(null);
+  const [replayedRouting, setReplayedRouting] = useState([]);
   const [toolCalls, setToolCalls] = useState([]);
   const [verifyEvents, setVerifyEvents] = useState([]);
   const [doneData, setDoneData] = useState(null);
@@ -250,7 +255,7 @@ export default function App() {
 
   const [reviewStatus, setReviewStatus] = useState("");
   const [reviewBusy, setReviewBusy] = useState(false);
-  const [reviewFeedback, setReviewFeedback] = useState({ text: "", caseId: null });
+  const [reviewFeedback, setReviewFeedback] = useState({ text: "", caseId: null, isRejected: false });
   const [rejectReason, setRejectReason] = useState("视觉误判");
   const [showRejectBox, setShowRejectBox] = useState(false);
   const [casesData, setCasesData] = useState({ cases: [], active_count: 0, revoked_count: 0 });
@@ -548,12 +553,13 @@ export default function App() {
     setClassifyData(null);
     setVlmData(null);
     setCommonalityData(null);
+    setReplayedRouting([]);
     setToolCalls([]);
     setVerifyEvents([]);
     setDoneData(null);
     setErrorMsg("");
     setReviewStatus("");
-    setReviewFeedback({ text: "", caseId: null });
+    setReviewFeedback({ text: "", caseId: null, isRejected: false });
     setShowRejectBox(false);
     setYmsFollowups([]);
     setYmsFollowupInput("");
@@ -696,7 +702,11 @@ export default function App() {
 
   const handleAnalyzeSelected = () => {
     if (!selectedWaferId) return;
-    if (waferDetail?.lot_id === "CUSTOM_UPLOAD") {
+    if (
+      waferDetail?.lot_id === "CUSTOM_UPLOAD" ||
+      waferDetail?.wafer_id !== selectedWaferId ||
+      !waferDetail?.wafer_map
+    ) {
       setWaferReloadTick((t) => t + 1);
     }
     runStreamAnalysis({ wafer_id: selectedWaferId, force_deep: forceDeep });
@@ -706,7 +716,12 @@ export default function App() {
     if (running) return;
     setActiveView("yms");
     pendingWaferRef.current = selectedLot !== demo.lotId ? demo.waferId : null;
-    if (selectedWaferId === demo.waferId && waferDetail?.lot_id === "CUSTOM_UPLOAD") {
+    if (
+      selectedWaferId === demo.waferId &&
+      (waferDetail?.lot_id === "CUSTOM_UPLOAD" ||
+        waferDetail?.wafer_id !== demo.waferId ||
+        !waferDetail?.wafer_map)
+    ) {
       setWaferReloadTick((t) => t + 1);
     }
     setSelectedLot(demo.lotId);
@@ -851,9 +866,13 @@ export default function App() {
         setWaferDetail(replayedWaferMap ? { ...baseDetail, wafer_map: replayedWaferMap } : baseDetail);
       }
       const replayed = extractReplayFromTrace(rec.trace);
+      const replayedSteps = extractWaferRoutingFromTrace(rec.trace);
       if (replayed.classifyData) setClassifyData(replayed.classifyData);
       if (replayed.vlmData) setVlmData(replayed.vlmData);
       if (replayed.commonalityData) setCommonalityData(replayed.commonalityData);
+      if (replayedSteps.length > 0) {
+        setReplayedRouting(replayedSteps);
+      }
       if (replayed.toolCalls.length > 0) setToolCalls(replayed.toolCalls);
       setDoneData({
         analysis_id: rec.analysis_id,
@@ -861,10 +880,25 @@ export default function App() {
         lot_id: rec.lot_id,
         vision_route: rec.vision_route,
         status: rec.status,
+        linked_case_id: rec.linked_case_id || null,
+        rejection_reason: rec.rejection_reason || null,
         report: rec.report,
         usage: rec.usage,
       });
       setReviewStatus(rec.status || "pending_review");
+      if (rec.status === "confirmed" && rec.linked_case_id) {
+        setReviewFeedback({
+          text: `该历史分析已确认并关联生效案例 ${rec.linked_case_id}。`,
+          caseId: rec.linked_case_id,
+          isRejected: false,
+        });
+      } else if (rec.status === "rejected") {
+        setReviewFeedback({
+          text: `该历史分析已驳回标注（原因：${rec.rejection_reason || "未填写原因"}）。`,
+          caseId: null,
+          isRejected: true,
+        });
+      }
       setYmsSubTab("diagnose");
       return { ok: true };
     } catch (e) {
@@ -890,7 +924,7 @@ export default function App() {
     reviewAbortRef.current = controller;
     setReviewBusy(true);
     setErrorMsg("");
-    setReviewFeedback({ text: "", caseId: null });
+    setReviewFeedback({ text: "", caseId: null, isRejected: false });
     try {
       const resp = await fetch(`/api/yms/analyses/${encodeURIComponent(aid)}/review`, {
         method: "POST",
@@ -911,7 +945,16 @@ export default function App() {
       const d = await resp.json().catch(() => ({}));
       if (reviewAbortRef.current !== controller) return;
       setReviewStatus(decision);
-      setDoneData((prev) => (prev && prev.analysis_id === aid ? { ...prev, status: decision } : prev));
+      setDoneData((prev) =>
+        prev && prev.analysis_id === aid
+          ? {
+              ...prev,
+              status: decision,
+              linked_case_id: decision === "confirmed" ? d.case_id || prev.linked_case_id || null : null,
+              rejection_reason: decision === "rejected" ? rejectReason : null,
+            }
+          : prev
+      );
       if (decision === "confirmed") {
         setReviewFeedback({
           text: d.case_id
@@ -920,6 +963,7 @@ export default function App() {
               : `已确认并沉淀为新案例 ${d.case_id}，已即时进入 Case Memory 召回库。`
             : "已确认归因结论。",
           caseId: d.case_id || null,
+          isRejected: false,
         });
       } else {
         const revokedHint =
@@ -929,6 +973,7 @@ export default function App() {
         setReviewFeedback({
           text: `已提交驳回标注（${rejectReason}）${revokedHint}。`,
           caseId: null,
+          isRejected: true,
         });
       }
       setWorkbenchReviewSync({
@@ -951,17 +996,43 @@ export default function App() {
     }
   };
 
-  const handleExternalAnalysisReviewed = (analysisId, decision) => {
+  const buildExternalReviewFeedback = (decision, meta = {}) => {
+    if (decision === "confirmed" && meta.caseId) {
+      return {
+        text: `已在审计队列确认复核并关联生效案例 ${meta.caseId}。`,
+        caseId: meta.caseId,
+        isRejected: false,
+      };
+    }
+    if (decision === "rejected") {
+      return {
+        text: `已在审计队列驳回标注（原因：${meta.rejectionReason || "未填写原因"}）。`,
+        caseId: null,
+        isRejected: true,
+      };
+    }
+    return null;
+  };
+
+  const handleExternalAnalysisReviewed = (analysisId, decision, meta = {}) => {
     if (!analysisId || !decision) return;
-    setDoneData((prev) => {
-      if (!prev || prev.analysis_id !== analysisId) return prev;
-      return { ...prev, status: decision };
-    });
     if (doneDataRef.current?.analysis_id === analysisId) {
       setReviewStatus(decision);
-      setReviewFeedback({ text: "", caseId: null });
       setShowRejectBox(false);
+      const nextFb = buildExternalReviewFeedback(decision, meta);
+      if (nextFb) setReviewFeedback(nextFb);
+      else setReviewFeedback({ text: "", caseId: null });
     }
+    setDoneData((prev) =>
+      prev && prev.analysis_id === analysisId
+        ? {
+            ...prev,
+            status: decision,
+            linked_case_id: decision === "confirmed" ? meta.caseId || null : null,
+            rejection_reason: decision === "rejected" ? meta.rejectionReason || null : null,
+          }
+        : prev
+    );
   };
 
   const report = doneData?.report;
@@ -974,6 +1045,17 @@ export default function App() {
     ).map((t) => String(t).trim().toUpperCase())
   );
   const onnxEntries = Object.entries(classifyData?.probabilities || {});
+  const activeRoutingSteps =
+    Array.isArray(waferDetail?.routing) && waferDetail.routing.length > 0
+      ? waferDetail.routing
+      : replayedRouting;
+  const visitedChamberKeys = new Set(
+    activeRoutingSteps
+      .map((r) =>
+        `${String(r?.step_id || "").trim()}|${String(r?.tool_id || "").trim()}|${String(r?.chamber_id || "").trim()}`
+      )
+      .filter((k) => k !== "||")
+  );
 
   const navItems = [
     { id: "yms", label: "YMS 良率归因", icon: Cpu, badge: "在线" },
@@ -1499,6 +1581,8 @@ export default function App() {
                       <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
                         {commonalityData.suspects.map((s) => {
                           const hasFdc = mappedFdcTools.has(String(s.tool_id || "").trim().toUpperCase());
+                          const chamberKey = `${String(s.step_id || "").trim()}|${String(s.tool_id || "").trim()}|${String(s.chamber_id || "").trim()}`;
+                          const waferVisited = visitedChamberKeys.size > 0 && visitedChamberKeys.has(chamberKey);
                           return (
                             <tr
                               key={s.evidence_id}
@@ -1511,6 +1595,14 @@ export default function App() {
                               <td className="py-1.5 font-mono text-[11px]">{s.evidence_id}</td>
                               <td className="font-medium">
                                 {s.tool_id} / <span className="font-bold">{s.chamber_id}</span>
+                                {waferVisited && (
+                                  <span
+                                    title="当前分析晶圆实际经过该嫌疑腔室"
+                                    className="ml-1 inline-block px-1 py-0.2 rounded bg-sky-100 text-sky-800 dark:bg-sky-500/20 dark:text-sky-200 text-[9px] font-normal"
+                                  >
+                                    本片实访
+                                  </span>
+                                )}
                                 {s.composite_adjusted && (
                                   <span
                                     title="复合双腔室去稀释校正"
@@ -1774,7 +1866,11 @@ export default function App() {
                         <div
                           role="status"
                           aria-live="polite"
-                          className="w-full p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-500/30 text-xs text-emerald-800 dark:text-emerald-200 flex flex-wrap items-center justify-between gap-2"
+                          className={`w-full p-2.5 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                            reviewFeedback.isRejected
+                              ? "bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-500/30 text-amber-800 dark:text-amber-200"
+                              : "bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-500/30 text-emerald-800 dark:text-emerald-200"
+                          }`}
                         >
                           <span>{reviewFeedback.text}</span>
                           {reviewFeedback.caseId && (
