@@ -5,6 +5,10 @@ from dataclasses import dataclass
 
 import sqlglot
 from sqlglot import exp
+from sqlglot.dialects.duckdb import DuckDB as DuckDBDialect
+from sqlglot.tokens import TokenType
+
+_DUCKDB_DIALECT = DuckDBDialect()
 
 ALLOWED_VIEWS: frozenset[str] = frozenset(
     {
@@ -70,6 +74,15 @@ FORBIDDEN_FUNCTIONS: frozenset[str] = frozenset(
         "generate_series",
         "generate_subscripts",
         "range",
+        "list_range",
+        "array_range",
+        "list_resize",
+        "array_resize",
+        "lpad",
+        "rpad",
+        "pad",
+        "bar",
+        "bitstring",
         "repeat",
         "string_repeat",
         "csv_scan",
@@ -106,6 +119,11 @@ FORBIDDEN_FUNC_CLASSES: frozenset[str] = frozenset(
         "generateseries",
         "arrayrange",
         "repeat",
+        "pad",
+        "lpad",
+        "rpad",
+        "listresize",
+        "bar",
     }
 )
 
@@ -119,10 +137,146 @@ def _is_forbidden_function_name(fn_name: str) -> bool:
         or fn_name.endswith(FORBIDDEN_FUNCTION_SUFFIXES)
     )
 
+DANGEROUS_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "ATTACH",
+        "DETACH",
+        "COPY",
+        "EXPORT",
+        "IMPORT",
+        "PRAGMA",
+        "INSTALL",
+        "LOAD",
+        "CALL",
+        "EXECUTE",
+        "PREPARE",
+        "VACUUM",
+        "CHECKPOINT",
+        "DROP",
+        "DELETE",
+        "UPDATE",
+        "INSERT",
+        "ALTER",
+        "CREATE",
+        "TRUNCATE",
+        "MERGE",
+    }
+)
+
 DANGEROUS_KEYWORD_RE = re.compile(
-    r"\b(ATTACH|DETACH|COPY|EXPORT|IMPORT|PRAGMA|INSTALL|LOAD|CALL|EXECUTE|PREPARE|VACUUM|CHECKPOINT|DROP|DELETE|UPDATE|INSERT|ALTER|CREATE|TRUNCATE|MERGE)\b",
+    r"\b(" + "|".join(sorted(DANGEROUS_KEYWORDS)) + r")\b",
     re.IGNORECASE,
 )
+
+
+def _check_dangerous_keywords(cleaned: str) -> None:
+    """Scan SQL tokens for dangerous write/DDL/system keywords while ignoring string literals and comments."""
+    try:
+        tokens = _DUCKDB_DIALECT.tokenize(cleaned)
+    except Exception as exc:
+        raise SqlGuardError(f"SQL syntax parse error: {exc}") from exc
+
+    for tok in tokens:
+        if tok.token_type in (TokenType.STRING, TokenType.IDENTIFIER):
+            continue
+        if tok.text.upper() in DANGEROUS_KEYWORDS:
+            raise SqlGuardError("SQL contains forbidden write/DDL/system keywords.")
+
+
+def _unwrap_parens(expr: exp.Expression) -> exp.Expression:
+    cur = expr
+    while isinstance(cur, exp.Paren) and isinstance(cur.this, exp.Expression):
+        cur = cur.this
+    return cur
+
+
+def _collect_direct_columns(expr: exp.Expression) -> list[exp.Column]:
+    """Collect column references in a join predicate without descending into nested SELECT subqueries."""
+    cols: list[exp.Column] = []
+
+    def _walk(node: exp.Expression) -> None:
+        if isinstance(node, (exp.Select, exp.Union, exp.Subquery)):
+            return
+        if isinstance(node, exp.Column):
+            cols.append(node)
+            return
+        for value in node.args.values():
+            if isinstance(value, exp.Expression):
+                _walk(value)
+            elif isinstance(value, (list, tuple)):
+                for item in value:
+                    if isinstance(item, exp.Expression):
+                        _walk(item)
+
+    _walk(expr)
+    return cols
+
+
+def _iter_or_disjuncts(expr: exp.Expression) -> list[exp.Expression]:
+    unwrapped = _unwrap_parens(expr)
+    if isinstance(unwrapped, exp.Or):
+        out: list[exp.Expression] = []
+        if isinstance(unwrapped.this, exp.Expression):
+            out.extend(_iter_or_disjuncts(unwrapped.this))
+        if isinstance(unwrapped.expression, exp.Expression):
+            out.extend(_iter_or_disjuncts(unwrapped.expression))
+        return out
+    return [unwrapped]
+
+
+def _validate_join_on_condition(on_expr: exp.Expression) -> None:
+    """Reject constant, tautological, or single-table JOIN ON predicates that cause Cartesian products."""
+    for branch in _iter_or_disjuncts(on_expr):
+        unwrapped = _unwrap_parens(branch)
+        direct_cols = _collect_direct_columns(unwrapped)
+        if not direct_cols:
+            raise SqlGuardError(
+                "JOIN ON clause cannot be a constant or tautological predicate (Cartesian product guard)."
+            )
+        if (
+            isinstance(unwrapped, exp.EQ)
+            and isinstance(unwrapped.left, exp.Expression)
+            and isinstance(unwrapped.right, exp.Expression)
+            and unwrapped.left == unwrapped.right
+        ):
+            raise SqlGuardError(
+                "JOIN ON clause cannot compare a column to itself (Cartesian product guard)."
+            )
+        tables = {c.table.lower() for c in direct_cols if c.table}
+        has_unqualified = any(not c.table for c in direct_cols)
+        if not has_unqualified and len(tables) < 2:
+            raise SqlGuardError(
+                "JOIN ON clause must relate columns from at least two tables (Cartesian product guard)."
+            )
+
+
+def _validate_no_cartesian_joins(tree: exp.Expression) -> None:
+    """Block CROSS JOIN, NATURAL JOIN, comma joins, and unconditioned/tautological JOINs."""
+    for node in tree.walk():
+        if isinstance(node, exp.From):
+            from_count = (1 if node.this is not None else 0) + len(node.expressions)
+            if from_count > 1:
+                raise SqlGuardError(
+                    "Implicit comma joins (Cartesian product) are forbidden; use explicit JOIN ... ON ... or JOIN ... USING (...)."
+                )
+        elif isinstance(node, exp.Join):
+            kind = (node.kind or "").strip().upper()
+            if "CROSS" in kind:
+                raise SqlGuardError(
+                    "CROSS JOIN (Cartesian product) is forbidden; use explicit JOIN ... ON ... or JOIN ... USING (...)."
+                )
+            if "NATURAL" in kind:
+                raise SqlGuardError(
+                    "NATURAL JOIN is forbidden; use explicit JOIN ... ON ... or JOIN ... USING (...)."
+                )
+            on_expr = node.args.get("on")
+            using_expr = node.args.get("using")
+            if on_expr is None and not using_expr:
+                raise SqlGuardError(
+                    "Implicit or unconditioned JOIN (Cartesian product) is forbidden; provide an explicit ON or USING clause."
+                )
+            if isinstance(on_expr, exp.Expression):
+                _validate_join_on_condition(on_expr)
 
 
 class SqlGuardError(ValueError):
@@ -210,8 +364,7 @@ def validate_and_rewrite_sql(raw_sql: str, max_limit: int = 50) -> ValidatedSql:
     if len(cleaned) > 4000:
         raise SqlGuardError("SQL query exceeds maximum length (4000 chars).")
 
-    if DANGEROUS_KEYWORD_RE.search(cleaned):
-        raise SqlGuardError("SQL contains forbidden write/DDL/system keywords.")
+    _check_dangerous_keywords(cleaned)
 
     try:
         statements = sqlglot.parse(cleaned, read="duckdb")
@@ -240,6 +393,8 @@ def validate_and_rewrite_sql(raw_sql: str, max_limit: int = 50) -> ValidatedSql:
             cls_name = type(node).__name__.lower()
             if _is_forbidden_function_name(fn_name) or cls_name in FORBIDDEN_FUNC_CLASSES:
                 raise SqlGuardError(f"Forbidden SQL function: {fn_name or cls_name}.")
+
+    _validate_no_cartesian_joins(tree)
 
     referenced: list[str] = []
     _validate_table_scopes(tree, frozenset(), referenced)

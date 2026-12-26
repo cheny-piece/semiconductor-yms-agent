@@ -2682,6 +2682,384 @@ def test_round60_p0_07_stream_body_cap_commonality_nan_guard_and_vlm_composite_o
     assert rb["report"]["severity"] == "high"
 
 
+def test_round64_p1_21_duckdb_hard_timeout_amplifiers_cartesian_and_keyword_literals(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """Round 64 (YMS-P1-21): DuckDB hard timeout via Timer+interrupt, sql_guard amplifier/Cartesian blocks, and string/comment keyword false-positive fix."""
+    from dataclasses import replace
+    import threading
+    import time
+    import duckdb
+    from app.config import get_settings
+
+    # 1. Build an isolated DuckDB fixture with realistic rows containing keywords inside data values
+    ddb_path = tmp_path / "r64_p1_21.duckdb"
+    conn = duckdb.connect(str(ddb_path))
+    conn.execute(
+        """
+        CREATE TABLE wafers (
+            wafer_id VARCHAR PRIMARY KEY, lot_id VARCHAR, slot_no INTEGER,
+            product_code VARCHAR, yield_pct DOUBLE, total_dies INTEGER,
+            fail_dies INTEGER, is_abnormal BOOLEAN, true_pattern VARCHAR,
+            is_composite BOOLEAN, created_date VARCHAR,
+            wafer_map_json VARCHAR, feature_vec_json VARCHAR
+        );
+        CREATE TABLE lot_routing (
+            lot_id VARCHAR, wafer_id VARCHAR, step_seq INTEGER, step_id VARCHAR,
+            tool_id VARCHAR, chamber_id VARCHAR, recipe_id VARCHAR, process_time VARCHAR
+        );
+        CREATE TABLE tool_history (
+            stat_date VARCHAR, step_id VARCHAR, tool_id VARCHAR, chamber_id VARCHAR,
+            processed_wafers INTEGER, avg_yield_pct DOUBLE, rf_hours_since_pm DOUBLE,
+            pm_event VARCHAR
+        );
+        CREATE TABLE wat_metrics (
+            wafer_id VARCHAR, lot_id VARCHAR, vt_nmos_mv DOUBLE,
+            contact_res_ohm DOUBLE, gate_ox_bdv_v DOUBLE, edge_cd_nm DOUBLE
+        );
+        CREATE VIEW v_wafer_summary AS
+            SELECT wafer_id, lot_id, slot_no, product_code, yield_pct, total_dies,
+                   fail_dies, is_abnormal, true_pattern, is_composite, created_date
+            FROM wafers;
+        CREATE VIEW v_lot_routing AS
+            SELECT lot_id, wafer_id, step_seq, step_id, tool_id, chamber_id, recipe_id, process_time
+            FROM lot_routing;
+        CREATE VIEW v_tool_history AS
+            SELECT stat_date, step_id, tool_id, chamber_id, processed_wafers,
+                   avg_yield_pct, rf_hours_since_pm, pm_event
+            FROM tool_history;
+        CREATE VIEW v_wat_metrics AS
+            SELECT wafer_id, lot_id, vt_nmos_mv, contact_res_ohm, gate_ox_bdv_v, edge_cd_nm
+            FROM wat_metrics;
+        """
+    )
+    conn.execute(
+        "INSERT INTO wafers VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("W1", "LOT-R64", 1, "MERGE-01", 78.5, 100, 21, True, "Edge-Ring", False, "2026-12-26", "[[1,2],[1,1]]", "[1.0, 0.0]"),
+    )
+    conn.execute(
+        "INSERT INTO wafers VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("W2", "LOT-R64", 2, "MERGE-01", 98.2, 100, 2, False, "none", False, "2026-12-26", "[[1,1],[1,1]]", "[0.0, 1.0]"),
+    )
+    conn.execute(
+        "INSERT INTO lot_routing VALUES ('LOT-R64', 'W1', 10, 'ETCH_MAIN', 'ETCH-03', 'CH-B', 'RCP-1', '2026-12-26T01:00:00')"
+    )
+    conn.execute(
+        "INSERT INTO lot_routing VALUES ('LOT-R64', 'W2', 10, 'ETCH_MAIN', 'ETCH-03', 'CH-A', 'RCP-1', '2026-12-26T01:10:00')"
+    )
+    conn.execute(
+        "INSERT INTO tool_history VALUES ('2026-12-26', 'ETCH_MAIN', 'ETCH-03', 'CH-B', 42, 79.1, 310.0, 'PM Drop & Chamber Load Update')"
+    )
+    conn.execute(
+        "INSERT INTO wat_metrics VALUES ('W1', 'LOT-R64', 415.0, 18.4, 9.2, 24.5)"
+    )
+    conn.close()
+
+    ddb = YmsDuckDBStore(ddb_path)
+
+    # 2. Happy path: keywords inside string literals, comments, and quoted aliases MUST pass & run cleanly
+    res_literal = ddb.execute_readonly_sql(
+        """
+        /* analyze yield drop after chamber load & pm update */
+        SELECT
+            h.tool_id,
+            h.pm_event AS "yield drop"
+        FROM v_tool_history h
+        -- check update / delete / merge strings safely
+        WHERE h.pm_event LIKE '%Drop%'
+          AND h.pm_event LIKE '%Load%'
+          AND h.pm_event LIKE '%Update%'
+        """
+    )
+    assert res_literal["row_count"] == 1
+    assert res_literal["rows"][0]["tool_id"] == "ETCH-03"
+    assert "Drop" in res_literal["rows"][0]["yield drop"]
+
+    # Dollar-quoted string containing keyword + valid product_code='MERGE-01'
+    res_dollar = ddb.execute_readonly_sql(
+        "SELECT wafer_id FROM v_wafer_summary WHERE product_code = $$MERGE-01$$ AND true_pattern != 'DELETE'"
+    )
+    assert res_dollar["row_count"] == 2
+
+    # Valid explicit JOIN ... ON, LEFT JOIN ... ON with AND/OR filter, and JOIN ... USING
+    res_join_on = ddb.execute_readonly_sql(
+        """
+        SELECT w.wafer_id, r.chamber_id, m.contact_res_ohm
+        FROM v_wafer_summary w
+        JOIN v_lot_routing r ON w.wafer_id = r.wafer_id AND (r.step_id = 'ETCH_MAIN' OR r.step_id = 'CVD_OXIDE')
+        LEFT JOIN v_wat_metrics m ON w.wafer_id = m.wafer_id
+        ORDER BY w.wafer_id
+        """
+    )
+    assert [r["wafer_id"] for r in res_join_on["rows"]] == ["W1", "W2"]
+    assert res_join_on["rows"][0]["contact_res_ohm"] == 18.4
+
+    res_join_using = ddb.execute_readonly_sql(
+        "SELECT wafer_id, chamber_id FROM v_wafer_summary JOIN v_lot_routing USING (wafer_id) ORDER BY wafer_id"
+    )
+    assert [r["chamber_id"] for r in res_join_using["rows"]] == ["CH-B", "CH-A"]
+
+    # 3. Negative / adversarial: amplification functions, Cartesian joins, and keyword smuggling outside literals/comments
+    blocked_amplifiers = [
+        "SELECT list_resize([1], 10000000) FROM v_wafer_summary",
+        "SELECT array_resize([1], 10000000) FROM v_wafer_summary",
+        "SELECT lpad('a', 10000000, 'x') FROM v_wafer_summary",
+        "SELECT LPAD(wafer_id, 10000000, '0') FROM v_wafer_summary",
+        "SELECT rpad('a', 10000000, 'x') FROM v_wafer_summary",
+        "SELECT RPAD(wafer_id, 10000000, '0') FROM v_wafer_summary",
+        "SELECT bar(100, 0, 100, 10000000) FROM v_wafer_summary",
+        "SELECT bitstring('1', 10000000) FROM v_wafer_summary",
+        "SELECT main.lpad('a', 1000000, 'x') FROM v_wafer_summary",
+        "WITH c AS (SELECT lpad(wafer_id, 999999, 'x') AS s FROM v_wafer_summary) SELECT * FROM c",
+    ]
+    for sql in blocked_amplifiers:
+        with pytest.raises(SqlGuardError, match="Forbidden"):
+            validate_and_rewrite_sql(sql)
+
+    blocked_cartesians = [
+        "SELECT * FROM v_wafer_summary a, v_lot_routing b",
+        "SELECT * FROM v_wafer_summary a, v_wafer_summary b WHERE a.wafer_id = b.wafer_id",
+        "SELECT * FROM v_wafer_summary a CROSS JOIN v_lot_routing b",
+        "SELECT * FROM v_wafer_summary a NATURAL JOIN v_tool_history b",
+        "SELECT * FROM v_wafer_summary a NATURAL LEFT JOIN v_lot_routing b",
+        "SELECT * FROM v_wafer_summary a JOIN v_lot_routing b ON 1 = 1",
+        "SELECT * FROM v_wafer_summary a JOIN v_lot_routing b ON TRUE",
+        "SELECT * FROM v_wafer_summary a JOIN v_lot_routing b ON a.wafer_id = b.wafer_id OR 1 = 1",
+        "SELECT * FROM v_wafer_summary a JOIN v_lot_routing b ON a.wafer_id = b.wafer_id OR TRUE",
+        "SELECT * FROM v_wafer_summary a JOIN v_lot_routing b ON a.wafer_id = a.wafer_id",
+        "SELECT * FROM v_wafer_summary a JOIN v_lot_routing b ON a.yield_pct < 90",
+        "SELECT * FROM v_wafer_summary a JOIN v_lot_routing b ON a.wafer_id = b.wafer_id OR a.is_abnormal",
+        "WITH x AS (SELECT a.wafer_id FROM v_wafer_summary a CROSS JOIN v_wafer_summary b) SELECT * FROM x",
+        "SELECT wafer_id FROM v_wafer_summary WHERE lot_id IN (SELECT a.lot_id FROM v_wafer_summary a, v_lot_routing b)",
+    ]
+    for sql in blocked_cartesians:
+        with pytest.raises(SqlGuardError):
+            validate_and_rewrite_sql(sql)
+
+    blocked_smuggling = [
+        "SELECT 'safe' FROM v_wafer_summary; DROP TABLE wafers",
+        "SELECT 'it''s fine' FROM v_wafer_summary; DELETE FROM v_wafer_summary",
+        "SELECT * FROM v_wafer_summary /* drop */ ; PRAGMA database_list",
+        "SELECT * FROM v_wafer_summary -- safe comment\n; COPY v_wafer_summary TO 'x.csv'",
+        "SELECT 'unterminated string FROM v_wafer_summary",
+    ]
+    for sql in blocked_smuggling:
+        with pytest.raises(SqlGuardError):
+            validate_and_rewrite_sql(sql)
+
+    # 4. Boundary & hard-timeout tests on execute_readonly_sql (threading.Timer + conn.interrupt)
+    for bad_timeout in (True, False, 0, -0.5, float("nan"), float("inf"), "not-a-number"):
+        with pytest.raises(SqlGuardError, match="timeout_sec"):
+            ddb.execute_readonly_sql("SELECT wafer_id FROM v_wafer_summary", timeout_sec=bad_timeout)  # type: ignore[arg-type]
+
+    interrupt_events: list[str] = []
+
+    class _SlowInterruptibleConn:
+        def __init__(self) -> None:
+            self._interrupted = threading.Event()
+            self.closed = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            self.closed = True
+            return False
+
+        def interrupt(self) -> None:
+            interrupt_events.append("interrupted")
+            self._interrupted.set()
+
+        def execute(self, _sql: str):
+            # Block until threading.Timer triggers conn.interrupt()
+            triggered = self._interrupted.wait(timeout=3.0)
+            if triggered:
+                raise duckdb.InterruptException("INTERRUPT Error: Interrupted!")
+            raise AssertionError("Timer failed to interrupt slow DuckDB execution")
+
+    created_conns: list[_SlowInterruptibleConn] = []
+
+    def _make_slow_conn() -> _SlowInterruptibleConn:
+        c = _SlowInterruptibleConn()
+        created_conns.append(c)
+        return c
+
+    slow_ddb = YmsDuckDBStore(ddb_path)
+    monkeypatch.setattr(slow_ddb, "_connect", _make_slow_conn)
+
+    t0 = time.perf_counter()
+    with pytest.raises(TimeoutError, match="timed out"):
+        slow_ddb.execute_readonly_sql("SELECT wafer_id FROM v_wafer_summary", timeout_sec=0.05)
+    elapsed = time.perf_counter() - t0
+    assert interrupt_events == ["interrupted"]
+    assert created_conns[-1].closed is True
+    assert elapsed < 1.5
+
+    # YmsToolExecutor maps TimeoutError to structured error_type='sql_timeout' without crashing ReAct loop
+    sdb = YmsSqliteStore(tmp_path / "r64_p1_21_app.db")
+    executor_slow = YmsToolExecutor(
+        duckdb_store=slow_ddb,
+        sqlite_store=sdb,
+        current_wafer_id="W1",
+        current_feature_vec=[1.0, 0.0],
+    )
+    orig_exec = slow_ddb.execute_readonly_sql
+    monkeypatch.setattr(
+        slow_ddb,
+        "execute_readonly_sql",
+        lambda raw_sql, max_limit=50, **_kw: orig_exec(raw_sql, max_limit=max_limit, timeout_sec=0.05),
+    )
+    timeout_res = executor_slow.execute(
+        "run_readonly_sql",
+        {"sql": "SELECT wafer_id FROM v_wafer_summary", "purpose": "验证硬超时兜底"},
+    )
+    assert timeout_res["ok"] is False
+    assert timeout_res["error_type"] == "sql_timeout"
+    assert "timed out" in timeout_res["error"]
+
+    # 5. End-to-end ReAct stream + Write -> Read-Back contract:
+    #    blocked Cartesian + valid keyword-in-literal SQL -> SQL-01 registered -> persisted & read back via API
+    real_ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    rec = real_ddb.get_wafer_record("LOT-202612-01-W01")
+    assert rec is not None
+
+    cfg = replace(
+        get_settings(),
+        deepseek_api_key="test-key",
+        deepseek_base_url="https://example.invalid/v1",
+        deepseek_model="deepseek-chat",
+        vlm_api_key="",
+        vision_vlm_enabled=False,
+        sqlite_path=tmp_path / "r64_p1_21_app.db",
+        max_daily_llm_calls=10,
+        max_agent_steps=3,
+    )
+
+    turn = 0
+
+    async def _fake_chat(messages, settings, with_tools=True, json_mode=False):
+        nonlocal turn
+        turn += 1
+        if turn == 1:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "tc-cartesian",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "run_readonly_sql",
+                                        "arguments": json.dumps(
+                                            {
+                                                "sql": "SELECT * FROM v_wafer_summary a CROSS JOIN v_lot_routing b",
+                                                "purpose": "错误笛卡尔积应被拦截",
+                                            },
+                                            ensure_ascii=False,
+                                        ),
+                                    },
+                                },
+                                {
+                                    "id": "tc-valid-literal",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "run_readonly_sql",
+                                        "arguments": json.dumps(
+                                            {
+                                                "sql": (
+                                                    "/* check yield drop after chamber load */\n"
+                                                    "SELECT w.wafer_id, r.chamber_id, w.yield_pct\n"
+                                                    "FROM v_wafer_summary w\n"
+                                                    "JOIN v_lot_routing r ON w.wafer_id = r.wafer_id\n"
+                                                    "WHERE w.lot_id = 'LOT-202612-01' AND r.step_id != 'DROP_STEP'\n"
+                                                    "LIMIT 5"
+                                                ),
+                                                "purpose": "显式 JOIN 与注释/字符串关键词兼容验证",
+                                            },
+                                            ensure_ascii=False,
+                                        ),
+                                    },
+                                },
+                            ],
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 30, "completion_tokens": 20, "total_tokens": 50},
+            }
+        report = {
+            "defect_pattern": "Edge-Ring",
+            "is_composite": False,
+            "severity": "high",
+            "executive_summary": "ETCH-03 CH-B 边缘环共性异常，显式 JOIN SQL-01 与统计 STAT-01 双重印证。",
+            "root_cause_hypotheses": [
+                {
+                    "step_id": "ETCH_MAIN",
+                    "tool_id": "ETCH-03",
+                    "chamber_id": "CH-B",
+                    "confidence": 0.94,
+                    "rationale": "STAT-01 与 SQL-01 验证 CH-B 良率偏低。",
+                    "evidence_ids": ["STAT-01", "SQL-01"],
+                }
+            ],
+            "cited_evidence_ids": ["ONNX-01", "STAT-01", "SQL-01"],
+            "eight_d_draft": {
+                "d2_problem": "LOT-202612-01 Edge-Ring 异常",
+                "d3_containment": ["隔离 ETCH-03 CH-B"],
+                "d4_root_cause": "聚焦环磨损引发边缘刻蚀不均",
+                "d5_corrective_actions": ["更换 CH-B 聚焦环"],
+                "d6_verification": ["控片复测边缘良率"],
+            },
+        }
+        return {
+            "choices": [{"message": {"role": "assistant", "content": json.dumps(report, ensure_ascii=False)}}],
+            "usage": {"prompt_tokens": 40, "completion_tokens": 30, "total_tokens": 70},
+        }
+
+    monkeypatch.setattr(graph_mod, "_call_deepseek_chat", _fake_chat)
+
+    async def _run_r64_stream():
+        out = []
+        async for evt in graph_mod.stream_yms_analysis(
+            wafer_map=np.asarray(rec["wafer_map"], dtype=np.uint8),
+            wafer_id=rec["wafer_id"],
+            lot_id=rec["lot_id"],
+            force_deep=True,
+            settings=cfg,
+            duckdb_store=real_ddb,
+            sqlite_store=sdb,
+        ):
+            out.append(evt)
+        return out
+
+    evts = asyncio.run(_run_r64_stream())
+    tool_evts = [e["data"] for e in evts if e["event"] == "tool_call"]
+    assert len(tool_evts) == 2
+    assert tool_evts[0]["result"]["ok"] is False
+    assert tool_evts[0]["result"]["error_type"] == "sql_guard_blocked"
+    assert tool_evts[1]["result"]["ok"] is True
+    assert tool_evts[1]["result"]["evidence_id"] == "SQL-01"
+    assert tool_evts[1]["result"]["row_count"] >= 1
+
+    done_evt = next(e["data"] for e in evts if e["event"] == "done")
+    aid = done_evt["analysis_id"]
+
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    client = TestClient(app)
+    rb_resp = client.get(f"/api/yms/analyses/{aid}")
+    assert rb_resp.status_code == 200
+    rb_body = rb_resp.json()
+    assert rb_body["report"]["defect_pattern"] == "Edge-Ring"
+    assert rb_body["report"]["executive_summary"]
+    assert "SQL-01" in rb_body["report"]["cited_evidence_ids"]
+    assert rb_body["report"]["eight_d_draft"]["d5_corrective_actions"] == ["更换 CH-B 聚焦环"]
+
+
+
 
 
 

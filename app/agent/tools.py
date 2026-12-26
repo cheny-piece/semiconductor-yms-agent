@@ -193,6 +193,8 @@ class YmsToolExecutor:
                 return out
             except SqlGuardError as exc:
                 return {"ok": False, "error_type": "sql_guard_blocked", "error": str(exc)}
+            except TimeoutError as exc:
+                return {"ok": False, "error_type": "sql_timeout", "error": str(exc)}
             except Exception as exc:
                 return {"ok": False, "error_type": "sql_execution_error", "error": str(exc)}
 

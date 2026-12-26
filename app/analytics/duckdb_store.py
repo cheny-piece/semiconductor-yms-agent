@@ -30,6 +30,8 @@ class YmsDuckDBStore:
     _READY_CACHE: OrderedDict[tuple[str, int, int, int, int, int], bool] = OrderedDict()
     _MAX_FEATURE_CACHE_ENTRIES = 8
     _MAX_METADATA_CACHE_ENTRIES = 32
+    _DEFAULT_READONLY_SQL_TIMEOUT_SEC = 5.0
+    _MAX_READONLY_SQL_TIMEOUT_SEC = 30.0
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -88,14 +90,59 @@ class YmsDuckDBStore:
                 self._READY_CACHE.popitem(last=False)
         return True
 
-    def execute_readonly_sql(self, raw_sql: str, max_limit: int = 50) -> dict[str, Any]:
+    def execute_readonly_sql(
+        self,
+        raw_sql: str,
+        max_limit: int = 50,
+        timeout_sec: float = _DEFAULT_READONLY_SQL_TIMEOUT_SEC,
+    ) -> dict[str, Any]:
+        if isinstance(timeout_sec, bool):
+            raise SqlGuardError("Invalid timeout_sec value.")
+        try:
+            parsed_timeout = float(timeout_sec)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise SqlGuardError("Invalid timeout_sec value.") from exc
+        if not math.isfinite(parsed_timeout) or parsed_timeout <= 0:
+            raise SqlGuardError("Invalid timeout_sec value.")
+        safe_timeout = min(parsed_timeout, self._MAX_READONLY_SQL_TIMEOUT_SEC)
+
         validated = validate_and_rewrite_sql(raw_sql, max_limit=max_limit)
         safe_max_limit = validated.enforced_limit
         t0 = time.perf_counter()
+
+        timed_out = threading.Event()
+        conn_lock = threading.Lock()
+        conn_active = True
+
         with self._connect() as conn:
-            cur = conn.execute(validated.sql)
-            cols = [desc[0] for desc in cur.description] if cur.description else []
-            raw_rows = cur.fetchall()
+            def _interrupt() -> None:
+                with conn_lock:
+                    if not conn_active:
+                        return
+                    timed_out.set()
+                    try:
+                        conn.interrupt()
+                    except Exception:
+                        pass
+
+            timer = threading.Timer(safe_timeout, _interrupt)
+            timer.daemon = True
+            timer.start()
+            try:
+                cur = conn.execute(validated.sql)
+                cols = [desc[0] for desc in cur.description] if cur.description else []
+                raw_rows = cur.fetchall()
+            except Exception as exc:
+                if timed_out.is_set():
+                    raise TimeoutError(
+                        f"DuckDB read-only SQL timed out after {safe_timeout:.2f}s."
+                    ) from exc
+                raise
+            finally:
+                timer.cancel()
+                with conn_lock:
+                    conn_active = False
+
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
         rows: list[dict[str, Any]] = []
