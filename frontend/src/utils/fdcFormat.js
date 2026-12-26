@@ -128,3 +128,27 @@ export function formatDiagnosisFallbackSummary(diag) {
   }
   return fallback;
 }
+
+export function hasStructuredDiagnosisContent(diag) {
+  if (!diag || typeof diag !== "object" || Array.isArray(diag)) {
+    return false;
+  }
+  return (
+    (Array.isArray(diag.observations) && diag.observations.length > 0) ||
+    (Array.isArray(diag.possible_causes) && diag.possible_causes.length > 0) ||
+    (Array.isArray(diag.recommended_checks) && diag.recommended_checks.length > 0)
+  );
+}
+
+export function resolveRecommendedActions(diag) {
+  if (!diag || typeof diag !== "object" || Array.isArray(diag)) {
+    return [];
+  }
+  if (Array.isArray(diag.recommended_actions) && diag.recommended_actions.length > 0) {
+    return diag.recommended_actions;
+  }
+  if (Array.isArray(diag.actions) && diag.actions.length > 0) {
+    return diag.actions;
+  }
+  return [];
+}

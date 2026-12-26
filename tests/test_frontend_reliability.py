@@ -2464,7 +2464,7 @@ def test_round63_p1_25_wafer_canvas_perf_keep_alive_esc_mobile_drawer_and_fdc_st
         "asideToggleBtnRef",
         "closeMobileDrawer",
         "fixed inset-y-0 left-0 z-30",
-        "md:static md:inset-auto md:z-auto md:shadow-none",
+        "md:sticky md:inset-auto md:top-0 md:h-screen md:self-start md:z-auto md:shadow-none",
         "fixed inset-0 z-20 bg-slate-950/40 backdrop-blur-[1px] md:hidden",
         'role={mobileDrawerOpen ? "dialog" : undefined}',
         'aria-hidden={isMobileViewport && !sidebarOpen ? "true" : undefined}',
@@ -2685,14 +2685,16 @@ def test_round66_p2_17_sparse_csv_parity_aria_tabpanels_contrast_and_chart_a11y(
     for token in (
         "activeLatencyId",
         "activeTokenId",
+        "pinnedLatencyId",
+        "hoveredLatencyId",
         'role="list"',
         'role="listitem"',
         "aria-label={detailLabel}",
-        "aria-pressed={isFocused}",
-        "onFocus={() => setActiveLatencyId(item.analysis_id)}",
-        "onFocus={() => setActiveTokenId(item.analysis_id)}",
-        "使用 Tab 聚焦或悬停柱条查看单次分析延迟与路由详情",
-        "使用 Tab 聚焦或悬停柱条查看单次 Token 与估算成本",
+        "aria-pressed={isPinned}",
+        "onFocus={() => setHoveredLatencyId(item.analysis_id)}",
+        "onFocus={() => setHoveredTokenId(item.analysis_id)}",
+        "查看单次分析延迟与路由详情",
+        "查看单次 Token 与估算成本",
     ):
         assert token in registry_view
     assert "text-slate-400 dark:text-slate-500" not in registry_view
@@ -2934,6 +2936,239 @@ def test_round69_perspective_a_http_error_422_html_workbench_replay_and_fdc_hitl
     assert rec_rej["status"] == "rejected"
     assert rec_rej["rejection_reason"] == "共性归因偏差"
     assert rec_rej["linked_case_id"] is None
+
+
+def _run_trend_chart_helper(fn_name: str, args: list) -> object:
+    node = _find_node()
+    if not node:
+        pytest.skip("Node.js runtime not found")
+    util_url = (FRONTEND_SRC / "utils" / "trendChartState.js").resolve().as_uri()
+    script = (
+        f"import * as mod from '{util_url}';"
+        "const fnName = process.argv[1];"
+        "const args = JSON.parse(process.argv[2]);"
+        "console.log(JSON.stringify(mod[fnName](...args)));"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script, fn_name, json.dumps(args)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def test_round71_p1_26_sticky_sidebar_trend_bar_pin_hit_target_and_fdc_empty_array_guards(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    # 1. Happy path: Node verification of hover/focus + click-to-pin state transitions (no hover+click cancellation)
+    trend_items = [
+        {"analysis_id": "ANA-001", "latency_ms": 12, "total_tokens": 0},
+        {"analysis_id": "ANA-002", "latency_ms": 480, "total_tokens": 920},
+    ]
+    hovered = "ANA-001"
+    pinned = None
+    # Clicking a currently hovered bar pins it instead of canceling itself
+    pinned = _run_trend_chart_helper("togglePinnedBarId", [pinned, "ANA-001"])
+    assert pinned == "ANA-001"
+    assert _run_trend_chart_helper("isBarPinned", [pinned, "ANA-001", trend_items]) is True
+    assert _run_trend_chart_helper("resolveActiveBarId", [hovered, pinned, trend_items]) == "ANA-001"
+
+    # Mouse leaves / blurs -> pinned selection remains active
+    hovered = _run_trend_chart_helper("clearHoveredBarId", [hovered, "ANA-001"])
+    assert hovered is None
+    assert _run_trend_chart_helper("resolveActiveBarId", [hovered, pinned, trend_items]) == "ANA-001"
+
+    # Hovering another bar previews it temporarily; leaving restores the pinned bar
+    hovered = "ANA-002"
+    assert _run_trend_chart_helper("resolveActiveBarId", [hovered, pinned, trend_items]) == "ANA-002"
+    hovered = _run_trend_chart_helper("clearHoveredBarId", [hovered, "ANA-002"])
+    assert hovered is None
+    assert _run_trend_chart_helper("resolveActiveBarId", [hovered, pinned, trend_items]) == "ANA-001"
+
+    # Clicking the already pinned bar again unpins cleanly
+    pinned = _run_trend_chart_helper("togglePinnedBarId", [pinned, "ANA-001"])
+    assert pinned is None
+    assert _run_trend_chart_helper("isBarPinned", [pinned, "ANA-001", trend_items]) is False
+    assert _run_trend_chart_helper("resolveActiveBarId", [hovered, pinned, trend_items]) is None
+
+    # 2. Boundary & negative: empty/stale trend lists & invalid IDs
+    assert _run_trend_chart_helper("resolveActiveBarId", ["STALE", "ANA-001", trend_items]) == "ANA-001"
+    assert _run_trend_chart_helper("resolveActiveBarId", [None, "STALE", trend_items]) is None
+    assert _run_trend_chart_helper("resolveActiveBarId", ["ANA-001", "ANA-001", []]) is None
+    assert _run_trend_chart_helper("resolveActiveBarId", ["ANA-001", "ANA-001", None]) is None
+    assert _run_trend_chart_helper("isBarPinned", ["STALE", "STALE", trend_items]) is False
+    assert _run_trend_chart_helper("isBarPinned", [None, None, trend_items]) is False
+    assert _run_trend_chart_helper("togglePinnedBarId", ["ANA-001", ""]) is None
+    assert _run_trend_chart_helper("clearHoveredBarId", ["ANA-002", "ANA-001"]) == "ANA-002"
+
+    # 3. Happy, boundary & negative: FDC empty-array truthy diagnosis & action box guards
+    assert (
+        _run_fdc_format_helper(
+            "hasStructuredDiagnosisContent",
+            [{"observations": ["压力尖峰 +6.1σ"], "possible_causes": [], "recommended_checks": []}],
+        )
+        is True
+    )
+    assert (
+        _run_fdc_format_helper(
+            "hasStructuredDiagnosisContent",
+            [{"observations": [], "possible_causes": [{"text": "节流阀滞后"}], "recommended_checks": []}],
+        )
+        is True
+    )
+    assert (
+        _run_fdc_format_helper(
+            "hasStructuredDiagnosisContent",
+            [{"observations": [], "possible_causes": [], "recommended_checks": ["核查背压"]}],
+        )
+        is True
+    )
+    # Empty arrays MUST NOT trick the UI into rendering a blank structured container
+    empty_structured = {
+        "observations": [],
+        "possible_causes": [],
+        "recommended_checks": [],
+        "summary": "当前晶圆波形处于正常基线范围内",
+    }
+    assert _run_fdc_format_helper("hasStructuredDiagnosisContent", [empty_structured]) is False
+    assert (
+        _run_fdc_format_helper("formatDiagnosisFallbackSummary", [empty_structured])
+        == "当前晶圆波形处于正常基线范围内"
+    )
+    # Malformed non-array truthy fields or non-object payloads must safely return False
+    for bad_diag in (
+        {"observations": "none", "possible_causes": {}, "recommended_checks": 1},
+        {},
+        None,
+        "summary text",
+        [],
+    ):
+        assert _run_fdc_format_helper("hasStructuredDiagnosisContent", [bad_diag]) is False
+
+    # Recommended actions: empty recommended_actions falls through to non-empty actions; both empty -> []
+    assert _run_fdc_format_helper(
+        "resolveRecommendedActions",
+        [{"recommended_actions": ["清洗腔室"], "actions": ["备用动作"]}],
+    ) == ["清洗腔室"]
+    assert _run_fdc_format_helper(
+        "resolveRecommendedActions",
+        [{"recommended_actions": [], "actions": ["检查 Vat Valve 阀位"]}],
+    ) == ["检查 Vat Valve 阀位"]
+    for empty_actions in (
+        {"recommended_actions": [], "actions": []},
+        {"recommended_actions": "not-an-array", "actions": None},
+        {},
+        None,
+        [],
+    ):
+        assert _run_fdc_format_helper("resolveRecommendedActions", [empty_actions]) == []
+
+    # 4. Frontend layout, touch-target, hover/pin & empty-array guard contracts
+    app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
+    registry_view = (FRONTEND_SRC / "components" / "AgentRegistryView.jsx").read_text(encoding="utf-8")
+    fdc_view = (FRONTEND_SRC / "components" / "FdcWorkbenchView.jsx").read_text(encoding="utf-8")
+
+    # Desktop sidebar pinned to viewport height (keeps theme toggle inside initial fold)
+    assert "md:static md:inset-auto" not in app_jsx
+    for token in (
+        "md:sticky md:inset-auto md:top-0 md:h-screen md:self-start md:z-auto md:shadow-none",
+        'className="flex-1 min-h-0 overflow-y-auto p-2 space-y-1"',
+        'className="shrink-0 p-2 border-t border-slate-200 dark:border-slate-800 space-y-1"',
+        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500",
+    ):
+        assert token in app_jsx
+
+    # AgentRegistryView: full-height >=44px button target + inner visual bar + separated hover/pin state
+    for token in (
+        'from "../utils/trendChartState.js"',
+        "const [pinnedLatencyId, setPinnedLatencyId] = useState(null);",
+        "const [hoveredLatencyId, setHoveredLatencyId] = useState(null);",
+        "const [pinnedTokenId, setPinnedTokenId] = useState(null);",
+        "const [hoveredTokenId, setHoveredTokenId] = useState(null);",
+        "resolveActiveBarId(hoveredLatencyId, pinnedLatencyId, recentTrend)",
+        "resolveActiveBarId(hoveredTokenId, pinnedTokenId, recentTrend)",
+        "togglePinnedBarId(prev, item.analysis_id)",
+        "clearHoveredBarId(prev, item.analysis_id)",
+        "w-full h-full min-h-[44px] flex flex-col items-center justify-end",
+        'aria-hidden="true"',
+        "min-h-[4px] rounded-t",
+        "[已锁定] ",
+    ):
+        assert token in registry_view
+    # Button itself must NOT be sized to style={{ height: `${pct}%` }} (the old 3.2px tiny target bug)
+    assert 'onClick={() => setActiveLatencyId' not in registry_view
+    assert 'onClick={() => setActiveTokenId' not in registry_view
+
+    # FdcWorkbenchView: structured diagnosis & recommended actions guarded against truthy empty arrays
+    for token in (
+        "hasStructuredDiagnosisContent",
+        "resolveRecommendedActions",
+        "const hasStructuredDiag = hasStructuredDiagnosisContent(diag);",
+        "const recommendedActions = resolveRecommendedActions(diag);",
+        "{hasStructuredDiag ? (",
+        "{recommendedActions.length > 0 && (",
+    ):
+        assert token in fdc_view
+    assert "diag && (diag.observations || diag.possible_causes || diag.recommended_checks)" not in fdc_view
+    assert "Array.isArray(diag?.recommended_actions || diag?.actions)" not in fdc_view
+
+    # 5. Write -> Read-Back closed loop: persist fast-pass (0-token) & deep analyses -> /api/hub/observability -> Node trendChartState
+    db_path = tmp_path / "round71_p1_26.db"
+    sdb = YmsSqliteStore(db_path)
+    sdb.save_analysis(
+        analysis_id="YMS-R71-FAST",
+        wafer_id="LOT-202612-06-W01",
+        lot_id="LOT-202612-06",
+        vision_route="onnx_fast_pass",
+        final_pattern="none",
+        yield_pct=98.2,
+        status="fast_pass",
+        report={
+            "defect_pattern": "none",
+            "executive_summary": "0-Token 快路径放行",
+            "root_cause_hypotheses": [],
+            "eight_d_draft": {"d3_containment": [], "d5_corrective_actions": []},
+        },
+        trace=[],
+        usage={"llm_calls": 0, "vlm_calls": 0, "total_tokens": 0, "total_latency_ms": 2},
+    )
+    sdb.save_analysis(
+        analysis_id="YMS-R71-DEEP",
+        wafer_id="LOT-202612-01-W01",
+        lot_id="LOT-202612-01",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=77.4,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "ETCH-03 CH-B 边缘环共性异常",
+            "root_cause_hypotheses": [
+                {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}
+            ],
+            "eight_d_draft": {"d5_corrective_actions": ["更换聚焦环"]},
+        },
+        trace=[],
+        usage={"llm_calls": 2, "vlm_calls": 0, "total_tokens": 640, "total_latency_ms": 520},
+    )
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    client = TestClient(app)
+
+    obs_resp = client.get("/api/hub/observability")
+    assert obs_resp.status_code == 200
+    recent_trend = obs_resp.json()["recent_trend"]
+    ids_in_trend = [item["analysis_id"] for item in recent_trend]
+    assert "YMS-R71-FAST" in ids_in_trend
+    assert "YMS-R71-DEEP" in ids_in_trend
+    # Verify real 0-token bar can be pinned and resolved via Node helper without self-canceling
+    pinned_fast = _run_trend_chart_helper("togglePinnedBarId", [None, "YMS-R71-FAST"])
+    assert pinned_fast == "YMS-R71-FAST"
+    assert _run_trend_chart_helper("isBarPinned", [pinned_fast, "YMS-R71-FAST", recent_trend]) is True
+    assert _run_trend_chart_helper("resolveActiveBarId", [None, pinned_fast, recent_trend]) == "YMS-R71-FAST"
+
 
 
 

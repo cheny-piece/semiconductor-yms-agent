@@ -16,6 +16,12 @@ import {
 import { resolveAgentAction } from "../utils/agentRegistry.js";
 import { clampPercent } from "../utils/fdcFormat.js";
 import { readHttpError } from "../utils/httpError.js";
+import {
+  clearHoveredBarId,
+  isBarPinned,
+  resolveActiveBarId,
+  togglePinnedBarId,
+} from "../utils/trendChartState.js";
 
 const STATUS_STYLE = {
   online: "bg-emerald-100 text-emerald-800 border-emerald-300 dark:bg-emerald-500/20 dark:text-emerald-300 dark:border-emerald-500/40",
@@ -60,8 +66,10 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
   const [obs, setObs] = useState(null);
   const [obsLoading, setObsLoading] = useState(false);
   const [obsError, setObsError] = useState("");
-  const [activeLatencyId, setActiveLatencyId] = useState(null);
-  const [activeTokenId, setActiveTokenId] = useState(null);
+  const [pinnedLatencyId, setPinnedLatencyId] = useState(null);
+  const [hoveredLatencyId, setHoveredLatencyId] = useState(null);
+  const [pinnedTokenId, setPinnedTokenId] = useState(null);
+  const [hoveredTokenId, setHoveredTokenId] = useState(null);
   const obsAbortRef = useRef(null);
   const benchAbortRef = useRef(null);
   const benchLoadedRef = useRef(false);
@@ -155,8 +163,12 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
   const perf = obs?.performance;
   const recentTrend = obs?.recent_trend || [];
   const dailyHistory = obs?.daily_history || [];
+  const activeLatencyId = resolveActiveBarId(hoveredLatencyId, pinnedLatencyId, recentTrend);
+  const activeTokenId = resolveActiveBarId(hoveredTokenId, pinnedTokenId, recentTrend);
   const activeLatencyItem = recentTrend.find((item) => item.analysis_id === activeLatencyId) || null;
   const activeTokenItem = recentTrend.find((item) => item.analysis_id === activeTokenId) || null;
+  const activeLatencyIsPinned = isBarPinned(pinnedLatencyId, activeLatencyId, recentTrend);
+  const activeTokenIsPinned = isBarPinned(pinnedTokenId, activeTokenId, recentTrend);
   const maxLatencyMs = Math.max(100, ...recentTrend.map((t) => Number(t.latency_ms) || 0));
   const maxTokens = Math.max(100, ...recentTrend.map((t) => Number(t.total_tokens) || 0));
   const llmUtilPct = clampPercent(quota?.llm_utilization_pct, 0);
@@ -463,7 +475,7 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
                 <div
                   role="list"
                   aria-label={`最近 ${recentTrend.length} 次分析延迟趋势柱状图，最大耗时 ${maxLatencyMs} 毫秒`}
-                  className="h-24 flex items-end gap-1.5 pt-2"
+                  className="h-24 flex items-stretch gap-1.5 pt-1"
                 >
                   {recentTrend.map((item) => {
                     const latencyMs = Number(item.latency_ms) || 0;
@@ -471,26 +483,42 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
                     const pct = Math.max(6, Math.round((latencyMs / maxLatencyMs) * 100));
                     const barCls = ROUTE_BAR_COLOR[item.vision_route] || ROUTE_BAR_COLOR.unknown;
                     const routeName = ROUTE_LABEL_ZH[item.vision_route] || item.vision_route;
+                    const isPinned = isBarPinned(pinnedLatencyId, item.analysis_id, recentTrend);
                     const isFocused = activeLatencyId === item.analysis_id;
                     const detailLabel = `${item.wafer_id || item.analysis_id} · ${routeName} · ${latencyMs} ms · ${tokens} tok`;
                     return (
-                      <div key={item.analysis_id} role="listitem" className="flex-1 min-w-0 flex flex-col items-center justify-end h-full group">
+                      <div key={item.analysis_id} role="listitem" className="flex-1 min-w-0 h-full">
                         <button
                           type="button"
                           title={detailLabel}
                           aria-label={detailLabel}
-                          aria-pressed={isFocused}
-                          onFocus={() => setActiveLatencyId(item.analysis_id)}
-                          onBlur={() => setActiveLatencyId((prev) => (prev === item.analysis_id ? null : prev))}
-                          onMouseEnter={() => setActiveLatencyId(item.analysis_id)}
-                          onMouseLeave={() => setActiveLatencyId((prev) => (prev === item.analysis_id ? null : prev))}
-                          onClick={() => setActiveLatencyId((prev) => (prev === item.analysis_id ? null : item.analysis_id))}
-                          className={`w-full max-w-[26px] rounded-t ${barCls} ${isFocused ? "opacity-100 ring-2 ring-indigo-500 ring-offset-1 ring-offset-slate-50 dark:ring-offset-slate-950" : "opacity-85 group-hover:opacity-100"} transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500`}
-                          style={{ height: `${pct}%` }}
-                        />
-                        <span className="text-[9px] font-mono text-slate-600 dark:text-slate-400 mt-1 truncate max-w-full">
-                          {formatShortId(item.analysis_id)}
-                        </span>
+                          aria-pressed={isPinned}
+                          onFocus={() => setHoveredLatencyId(item.analysis_id)}
+                          onBlur={() => setHoveredLatencyId((prev) => clearHoveredBarId(prev, item.analysis_id))}
+                          onMouseEnter={() => setHoveredLatencyId(item.analysis_id)}
+                          onMouseLeave={() => setHoveredLatencyId((prev) => clearHoveredBarId(prev, item.analysis_id))}
+                          onClick={() => setPinnedLatencyId((prev) => togglePinnedBarId(prev, item.analysis_id))}
+                          className={`w-full h-full min-h-[44px] flex flex-col items-center justify-end rounded px-0.5 pt-1 group cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                            isPinned
+                              ? "bg-indigo-500/10 dark:bg-indigo-400/15"
+                              : "hover:bg-slate-200/60 dark:hover:bg-slate-800/60"
+                          }`}
+                        >
+                          <span className="w-full flex-1 min-h-0 flex items-end justify-center">
+                            <span
+                              aria-hidden="true"
+                              className={`w-full max-w-[26px] min-h-[4px] rounded-t ${barCls} ${
+                                isFocused
+                                  ? "opacity-100 ring-2 ring-indigo-500 ring-offset-1 ring-offset-slate-50 dark:ring-offset-slate-950"
+                                  : "opacity-85 group-hover:opacity-100"
+                              } transition-opacity`}
+                              style={{ height: `${pct}%` }}
+                            />
+                          </span>
+                          <span className="text-[9px] font-mono text-slate-600 dark:text-slate-400 mt-1 truncate max-w-full">
+                            {formatShortId(item.analysis_id)}
+                          </span>
+                        </button>
                       </div>
                     );
                   })}
@@ -501,8 +529,8 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
                   className="mt-2 pt-1.5 border-t border-slate-200/80 dark:border-slate-800 text-[10px] font-mono text-slate-600 dark:text-slate-300 truncate"
                 >
                   {activeLatencyItem
-                    ? `${activeLatencyItem.wafer_id || activeLatencyItem.analysis_id} · ${ROUTE_LABEL_ZH[activeLatencyItem.vision_route] || activeLatencyItem.vision_route} · ${Number(activeLatencyItem.latency_ms) || 0} ms · ${Number(activeLatencyItem.total_tokens) || 0} tok`
-                    : "使用 Tab 聚焦或悬停柱条查看单次分析延迟与路由详情"}
+                    ? `${activeLatencyIsPinned ? "[已锁定] " : ""}${activeLatencyItem.wafer_id || activeLatencyItem.analysis_id} · ${ROUTE_LABEL_ZH[activeLatencyItem.vision_route] || activeLatencyItem.vision_route} · ${Number(activeLatencyItem.latency_ms) || 0} ms · ${Number(activeLatencyItem.total_tokens) || 0} tok`
+                    : "使用 Tab 聚焦、悬停或点击锁定柱条查看单次分析延迟与路由详情"}
                 </div>
               </div>
 
@@ -519,32 +547,48 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
                   <div
                     role="list"
                     aria-label={`最近 ${recentTrend.length} 次 Token 消耗趋势柱状图，最高 ${maxTokens} tokens`}
-                    className="h-20 flex items-end gap-1.5 pt-1"
+                    className="h-20 flex items-stretch gap-1.5 pt-1"
                   >
                     {recentTrend.map((item) => {
                       const tok = Number(item.total_tokens) || 0;
                       const cost = Number(item.estimated_cost_cny || 0).toFixed(4);
                       const pct = tok === 0 ? 4 : Math.max(8, Math.round((tok / maxTokens) * 100));
+                      const isPinned = isBarPinned(pinnedTokenId, item.analysis_id, recentTrend);
                       const isFocused = activeTokenId === item.analysis_id;
                       const detailLabel = `${item.wafer_id || item.analysis_id} · ${tok} tokens · ¥${cost}`;
                       return (
-                        <div key={`tok-${item.analysis_id}`} role="listitem" className="flex-1 min-w-0 flex flex-col items-center justify-end h-full group">
+                        <div key={`tok-${item.analysis_id}`} role="listitem" className="flex-1 min-w-0 h-full">
                           <button
                             type="button"
                             title={detailLabel}
                             aria-label={detailLabel}
-                            aria-pressed={isFocused}
-                            onFocus={() => setActiveTokenId(item.analysis_id)}
-                            onBlur={() => setActiveTokenId((prev) => (prev === item.analysis_id ? null : prev))}
-                            onMouseEnter={() => setActiveTokenId(item.analysis_id)}
-                            onMouseLeave={() => setActiveTokenId((prev) => (prev === item.analysis_id ? null : prev))}
-                            onClick={() => setActiveTokenId((prev) => (prev === item.analysis_id ? null : item.analysis_id))}
-                            className={`w-full max-w-[26px] rounded-t ${tok === 0 ? "bg-emerald-500/70 dark:bg-emerald-500/50" : "bg-indigo-500 dark:bg-indigo-400"} ${isFocused ? "opacity-100 ring-2 ring-indigo-500 ring-offset-1 ring-offset-slate-50 dark:ring-offset-slate-950" : "opacity-85 group-hover:opacity-100"} transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500`}
-                            style={{ height: `${pct}%` }}
-                          />
-                          <span className="text-[9px] font-mono text-slate-600 dark:text-slate-400 mt-1 truncate max-w-full">
-                            {tok > 999 ? `${(tok / 1000).toFixed(1)}k` : tok}
-                          </span>
+                            aria-pressed={isPinned}
+                            onFocus={() => setHoveredTokenId(item.analysis_id)}
+                            onBlur={() => setHoveredTokenId((prev) => clearHoveredBarId(prev, item.analysis_id))}
+                            onMouseEnter={() => setHoveredTokenId(item.analysis_id)}
+                            onMouseLeave={() => setHoveredTokenId((prev) => clearHoveredBarId(prev, item.analysis_id))}
+                            onClick={() => setPinnedTokenId((prev) => togglePinnedBarId(prev, item.analysis_id))}
+                            className={`w-full h-full min-h-[44px] flex flex-col items-center justify-end rounded px-0.5 pt-1 group cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                              isPinned
+                                ? "bg-indigo-500/10 dark:bg-indigo-400/15"
+                                : "hover:bg-slate-200/60 dark:hover:bg-slate-800/60"
+                            }`}
+                          >
+                            <span className="w-full flex-1 min-h-0 flex items-end justify-center">
+                              <span
+                                aria-hidden="true"
+                                className={`w-full max-w-[26px] min-h-[4px] rounded-t ${tok === 0 ? "bg-emerald-500/70 dark:bg-emerald-500/50" : "bg-indigo-500 dark:bg-indigo-400"} ${
+                                  isFocused
+                                    ? "opacity-100 ring-2 ring-indigo-500 ring-offset-1 ring-offset-slate-50 dark:ring-offset-slate-950"
+                                    : "opacity-85 group-hover:opacity-100"
+                                } transition-opacity`}
+                                style={{ height: `${pct}%` }}
+                              />
+                            </span>
+                            <span className="text-[9px] font-mono text-slate-600 dark:text-slate-400 mt-1 truncate max-w-full">
+                              {tok > 999 ? `${(tok / 1000).toFixed(1)}k` : tok}
+                            </span>
+                          </button>
                         </div>
                       );
                     })}
@@ -555,8 +599,8 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
                     className="mt-2 pt-1.5 border-t border-slate-200/80 dark:border-slate-800 text-[10px] font-mono text-slate-600 dark:text-slate-300 truncate"
                   >
                     {activeTokenItem
-                      ? `${activeTokenItem.wafer_id || activeTokenItem.analysis_id} · ${Number(activeTokenItem.total_tokens) || 0} tokens · ¥${Number(activeTokenItem.estimated_cost_cny || 0).toFixed(4)}`
-                      : "使用 Tab 聚焦或悬停柱条查看单次 Token 与估算成本"}
+                      ? `${activeTokenIsPinned ? "[已锁定] " : ""}${activeTokenItem.wafer_id || activeTokenItem.analysis_id} · ${Number(activeTokenItem.total_tokens) || 0} tokens · ¥${Number(activeTokenItem.estimated_cost_cny || 0).toFixed(4)}`
+                      : "使用 Tab 聚焦、悬停或点击锁定柱条查看单次 Token 与估算成本"}
                   </div>
                 </div>
                 {dailyHistory.length > 0 && (

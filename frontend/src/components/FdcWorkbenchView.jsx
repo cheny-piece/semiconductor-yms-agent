@@ -42,6 +42,8 @@ import {
   resolveFdcPresetMode,
   formatDiagnosisItem,
   formatDiagnosisFallbackSummary,
+  hasStructuredDiagnosisContent,
+  resolveRecommendedActions,
 } from "../utils/fdcFormat.js";
 
 const MODE_ZH = {
@@ -1044,6 +1046,8 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
   const plotEntries = Object.entries(detail?.plot_series || {});
   const analysisId = analysisResult?.id || analysisResult?.analysis_id;
   const diag = analysisResult?.diagnosis || analysisResult?.report || analysisResult;
+  const hasStructuredDiag = hasStructuredDiagnosisContent(diag);
+  const recommendedActions = resolveRecommendedActions(diag);
   const activePresetMode = resolveFdcPresetMode(fdcSettings);
   const svidPct = clampPercent(mod.machine_pct, 0);
   const rfmPct = clampPercent(mod.rfm_pct, 0);
@@ -2094,7 +2098,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
                     )}
                   </div>
 
-                  {diag && (diag.observations || diag.possible_causes || diag.recommended_checks) ? (
+                  {hasStructuredDiag ? (
                     <div className="space-y-3 text-xs">
                       {Array.isArray(diag.observations) && diag.observations.length > 0 && (
                         <div className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg p-3">
@@ -2153,11 +2157,11 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
                     </div>
                   )}
 
-                  {Array.isArray(diag?.recommended_actions || diag?.actions) && (
+                  {recommendedActions.length > 0 && (
                     <div className="text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg p-3">
                       <div className="font-semibold text-slate-800 dark:text-slate-200 mb-1">建议排查与维修步骤</div>
                       <ul className="list-disc list-inside space-y-1 text-slate-700 dark:text-slate-300">
-                        {(diag.recommended_actions || diag.actions).map((a, i) => (
+                        {recommendedActions.map((a, i) => (
                           <li key={i}>{formatDiagnosisItem(a)}</li>
                         ))}
                       </ul>

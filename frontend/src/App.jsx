@@ -1077,13 +1077,13 @@ export default function App() {
         aria-modal={mobileDrawerOpen ? "true" : undefined}
         aria-label={mobileDrawerOpen ? "主导航抽屉" : undefined}
         aria-hidden={isMobileViewport && !sidebarOpen ? "true" : undefined}
-        className={`fixed inset-y-0 left-0 z-30 w-56 shadow-2xl md:static md:inset-auto md:z-auto md:shadow-none ${
+        className={`fixed inset-y-0 left-0 z-30 w-56 shadow-2xl md:sticky md:inset-auto md:top-0 md:h-screen md:self-start md:z-auto md:shadow-none ${
           sidebarOpen
             ? "translate-x-0 visible pointer-events-auto md:w-52"
             : "-translate-x-full invisible pointer-events-none md:translate-x-0 md:visible md:pointer-events-auto md:w-16"
         } shrink-0 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col transition-all duration-200`}
       >
-        <div className="h-14 px-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+        <div className="h-14 shrink-0 px-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
           {sidebarOpen && (
             <div className="flex items-center gap-2 overflow-hidden">
               <div className="w-7 h-7 rounded-lg bg-indigo-600 text-white flex items-center justify-center font-bold text-xs shrink-0">
@@ -1106,7 +1106,7 @@ export default function App() {
           </button>
         </div>
 
-        <nav id="fab-primary-nav" aria-label="主导航" className="flex-1 p-2 space-y-1">
+        <nav id="fab-primary-nav" aria-label="主导航" className="flex-1 min-h-0 overflow-y-auto p-2 space-y-1">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeView === item.id;
@@ -1144,11 +1144,11 @@ export default function App() {
           })}
         </nav>
 
-        <div className="p-2 border-t border-slate-200 dark:border-slate-800 space-y-1">
+        <div className="shrink-0 p-2 border-t border-slate-200 dark:border-slate-800 space-y-1">
           <button
             type="button"
             onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-            className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+            className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
             title="切换亮色/暗色主题"
             aria-label={isDark ? "切换亮色主题" : "切换暗色主题"}
             aria-pressed={isDark}
