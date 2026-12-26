@@ -123,6 +123,8 @@ export default function YmsCaseKnowledgeView({
   const pendingScrollAnalysisRef = useRef(null);
   const lastConsumedFocusKeyRef = useRef(null);
   const actionBusyRef = useRef(false);
+  const auditBusyRef = useRef(false);
+  const openingAnalysisRef = useRef(false);
 
   useEffect(() => {
     return () => {
@@ -302,11 +304,7 @@ export default function YmsCaseKnowledgeView({
   };
 
   const toggleReplayPanel = () => {
-    const nextOpen = !replayOpen;
-    setReplayOpen(nextOpen);
-    if (nextOpen && !replayLoading) {
-      loadBadCaseReplay();
-    }
+    setReplayOpen((prev) => !prev);
   };
 
   const loadYmsSettings = async () => {
@@ -355,6 +353,15 @@ export default function YmsCaseKnowledgeView({
       settingsAbortRef.current?.abort();
     };
   }, [active]);
+
+  useEffect(() => {
+    if (active && replayOpen) {
+      loadBadCaseReplay();
+    }
+    return () => {
+      replayAbortRef.current?.abort();
+    };
+  }, [active, replayOpen]);
 
   useEffect(() => {
     if (!externalReviewSync?.analysisId || !externalReviewSync?.decision) return;
@@ -456,6 +463,8 @@ export default function YmsCaseKnowledgeView({
 
   const handleInlineReview = async (analysisId, decision) => {
     if (auditBusyId) return;
+    if (auditBusyRef.current) return;
+    auditBusyRef.current = true;
     setAuditBusyId(analysisId);
     setAuditActionMsg({ text: "", isError: false });
     try {
@@ -522,12 +531,15 @@ export default function YmsCaseKnowledgeView({
     } catch (e) {
       setAuditActionMsg({ text: `复核请求异常：${e.message}`, isError: true });
     } finally {
+      auditBusyRef.current = false;
       setAuditBusyId(null);
     }
   };
 
   const handleOpenInWorkbench = async (analysisId) => {
     if (!onOpenAnalysisInWorkbench || !analysisId || openingAnalysisId) return;
+    if (openingAnalysisRef.current) return;
+    openingAnalysisRef.current = true;
     setOpeningAnalysisId(analysisId);
     setAuditActionMsg((prev) => (prev.isError ? { text: "", isError: false } : prev));
     try {
@@ -544,6 +556,7 @@ export default function YmsCaseKnowledgeView({
         isError: true,
       });
     } finally {
+      openingAnalysisRef.current = false;
       setOpeningAnalysisId(null);
     }
   };

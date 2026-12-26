@@ -43,6 +43,7 @@ import { persistTheme, readStoredTheme } from "./utils/theme.js";
 import { readSseStream } from "./utils/sse.js";
 import { resolveNextTabIndex } from "./utils/tablistNav.js";
 import { FOCUSABLE_SELECTOR, getNextFocusTrapIndex } from "./utils/focusTrap.js";
+import { extractSimilarWaferMatches, formatToolCallSummary } from "./utils/toolCallSummary.js";
 
 const ROUTE_BADGE = {
   onnx_fast_pass: {
@@ -114,30 +115,12 @@ function ToolCallCard({ tc }) {
   const [expanded, setExpanded] = useState(false);
   const res = tc.result || {};
   const isSql = tc.tool === "run_readonly_sql";
+  const isSimilar = tc.tool === "find_similar_wafers";
   const rows = isSql && Array.isArray(res.rows) ? res.rows : [];
   const cols = rows.length ? Object.keys(rows[0]) : [];
+  const similarMatches = isSimilar ? extractSimilarWaferMatches(res) : [];
 
-  const summaryText = () => {
-    if (res.ok === false) return `安全护栏拦截 / 报错：${res.error}`;
-    if (isSql) return `返回 ${res.row_count ?? rows.length} 行（${res.elapsed_ms ?? 0} ms）`;
-    if (tc.tool === "query_fdc_equipment_health") {
-      if (!res.connected) return res.message || res.error || "未接入 FDC 探针";
-      if (res.status === "no_active_alarms") return res.message || "FDC 在线，当前腔室无活跃告警";
-      return `命中 FDC 晶圆 ${res.fdc_wafer_id} · 健康度 ${res.health_index} · Top ${res.top_variable}`;
-    }
-    if (tc.tool === "inspect_commonality_detail") {
-      return `拉取 ${res.step_id}/${res.tool_id} 近期 ${(res.recent_records || []).length} 条 PM 与良率记录`;
-    }
-    if (tc.tool === "find_similar_wafers") {
-      const matched = Array.isArray(res.similar_wafers) ? res.similar_wafers.length : 0;
-      return `检索到 ${matched} 片历史相似晶圆`;
-    }
-    if (tc.tool === "search_yms_knowledge") {
-      const titles = (res.documents || []).map((d) => `${d.evidence_id}:${d.defect_type}`).join("、");
-      return `命中 ${(res.documents || []).length} 条工艺机理/案例（${titles || "无"}）`;
-    }
-    return `执行成功`;
-  };
+  const summaryText = () => formatToolCallSummary(tc);
 
   return (
     <div className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg p-3 text-xs">
@@ -193,6 +176,33 @@ function ToolCallCard({ tc }) {
                       {cols.map((c) => (
                         <td key={c} className="py-1 pr-2 text-slate-700 dark:text-slate-300">{String(r[c] ?? "")}</td>
                       ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : isSimilar && similarMatches.length > 0 ? (
+            <div className="overflow-x-auto max-h-40">
+              <table className="w-full text-[11px] text-left font-mono">
+                <thead className="text-slate-600 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                  <tr>
+                    <th className="py-1 pr-2">晶圆</th>
+                    <th className="py-1 pr-2">模式</th>
+                    <th className="py-1 pr-2 text-right">良率</th>
+                    <th className="py-1 text-right">相似度</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/60">
+                  {similarMatches.slice(0, 8).map((m, mi) => (
+                    <tr key={m.wafer_id || mi}>
+                      <td className="py-1 pr-2 text-slate-800 dark:text-slate-200">{m.wafer_id || "-"}</td>
+                      <td className="py-1 pr-2 text-slate-700 dark:text-slate-300">{m.pattern || m.true_pattern || "-"}</td>
+                      <td className="py-1 pr-2 text-right text-slate-700 dark:text-slate-300">
+                        {m.yield_pct != null ? `${m.yield_pct}%` : "--"}
+                      </td>
+                      <td className="py-1 text-right text-indigo-700 dark:text-indigo-300">
+                        {m.similarity != null ? Number(m.similarity).toFixed(3) : "--"}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -275,10 +285,13 @@ export default function App() {
   const rejectSelectRef = useRef(null);
   const abortRef = useRef(null);
   const replayAbortRef = useRef(null);
+  const waferDetailAbortRef = useRef(null);
   const followupAbortRef = useRef(null);
   const reviewAbortRef = useRef(null);
   const hubAbortRef = useRef(null);
   const casesAbortRef = useRef(null);
+  const ymsFollowupBusyRef = useRef(false);
+  const reviewBusyRef = useRef(false);
   const doneDataRef = useRef(null);
   doneDataRef.current = doneData;
   const focusCaseSeqRef = useRef(0);
@@ -287,6 +300,7 @@ export default function App() {
     return () => {
       abortRef.current?.abort();
       replayAbortRef.current?.abort();
+      waferDetailAbortRef.current?.abort();
       followupAbortRef.current?.abort();
       reviewAbortRef.current?.abort();
       hubAbortRef.current?.abort();
@@ -541,7 +555,11 @@ export default function App() {
 
   useEffect(() => {
     if (!selectedWaferId) return;
+    if (waferDetailAbortRef.current) {
+      waferDetailAbortRef.current.abort();
+    }
     const controller = new AbortController();
+    waferDetailAbortRef.current = controller;
     setWaferDetail((prev) => (prev?.wafer_id === selectedWaferId ? prev : null));
     fetch(`/api/yms/wafers/${encodeURIComponent(selectedWaferId)}`, { signal: controller.signal })
       .then(async (r) => {
@@ -549,18 +567,28 @@ export default function App() {
         return r.json();
       })
       .then((d) => {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && waferDetailAbortRef.current === controller) {
           setCatalogError("");
           setWaferDetail(d);
         }
       })
       .catch((e) => {
-        if (e.name !== "AbortError" && !controller.signal.aborted) {
+        if (e.name !== "AbortError" && !controller.signal.aborted && waferDetailAbortRef.current === controller) {
           setWaferDetail(null);
           setCatalogError(`晶圆 ${selectedWaferId} 详情加载失败：${e.message}`);
         }
+      })
+      .finally(() => {
+        if (waferDetailAbortRef.current === controller) {
+          waferDetailAbortRef.current = null;
+        }
       });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      if (waferDetailAbortRef.current === controller) {
+        waferDetailAbortRef.current = null;
+      }
+    };
   }, [selectedWaferId, waferReloadTick, catalogReloadTick]);
 
   const resetAnalysis = () => {
@@ -573,6 +601,8 @@ export default function App() {
       reviewAbortRef.current.abort();
       reviewAbortRef.current = null;
     }
+    ymsFollowupBusyRef.current = false;
+    reviewBusyRef.current = false;
     setYmsFollowupBusy(false);
     setReviewBusy(false);
     setStageMsg("");
@@ -742,6 +772,7 @@ export default function App() {
     if (running) return;
     setActiveView("yms");
     pendingWaferRef.current = selectedLot !== demo.lotId ? demo.waferId : null;
+    if (!wafers.length) pendingWaferRef.current = demo.waferId;
     if (
       selectedWaferId === demo.waferId &&
       (waferDetail?.lot_id === "CUSTOM_UPLOAD" ||
@@ -781,6 +812,10 @@ export default function App() {
         }
       };
       if (parsed) {
+        if (waferDetailAbortRef.current) {
+          waferDetailAbortRef.current.abort();
+          waferDetailAbortRef.current = null;
+        }
         setWaferDetail({
           wafer_id: uploadedWaferId,
           lot_id: "CUSTOM_UPLOAD",
@@ -807,6 +842,8 @@ export default function App() {
     const q = ymsFollowupInput.trim();
     const aid = doneData?.analysis_id;
     if (ymsFollowupBusy || !aid || !q) return;
+    if (ymsFollowupBusyRef.current) return;
+    ymsFollowupBusyRef.current = true;
     if (followupAbortRef.current) {
       followupAbortRef.current.abort();
     }
@@ -838,6 +875,7 @@ export default function App() {
     } finally {
       if (followupAbortRef.current === controller) {
         followupAbortRef.current = null;
+        ymsFollowupBusyRef.current = false;
         setYmsFollowupBusy(false);
       }
     }
@@ -881,6 +919,10 @@ export default function App() {
           setWaferReloadTick((t) => t + 1);
         }
       } else {
+        if (waferDetailAbortRef.current) {
+          waferDetailAbortRef.current.abort();
+          waferDetailAbortRef.current = null;
+        }
         const replayedWaferMap = extractWaferMapFromTrace(rec.trace, rec.report);
         const baseDetail = {
           wafer_id: rec.wafer_id || "CUSTOM-WAFER",
@@ -943,6 +985,8 @@ export default function App() {
   const handleReview = async (decision) => {
     const aid = doneData?.analysis_id;
     if (reviewBusy || !aid) return;
+    if (reviewBusyRef.current) return;
+    reviewBusyRef.current = true;
     if (reviewAbortRef.current) {
       reviewAbortRef.current.abort();
     }
@@ -1017,6 +1061,7 @@ export default function App() {
     } finally {
       if (reviewAbortRef.current === controller) {
         reviewAbortRef.current = null;
+        reviewBusyRef.current = false;
         setReviewBusy(false);
       }
     }

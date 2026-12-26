@@ -265,8 +265,10 @@ def test_tool_executor_blocks_non_etching_fdc_calls_and_contracts(tmp_path, monk
     assert "ETCH-03" in desc and "l29" in desc
 
     app_jsx = (Path(BASE_DIR) / "frontend" / "src" / "App.jsx").read_text(encoding="utf-8")
+    tool_summary_js = (Path(BASE_DIR) / "frontend" / "src" / "utils" / "toolCallSummary.js").read_text(encoding="utf-8")
     drawer_jsx = (Path(BASE_DIR) / "frontend" / "src" / "components" / "FdcDrawer.jsx").read_text(encoding="utf-8")
-    assert "no_active_alarms" in app_jsx
+    assert "formatToolCallSummary" in app_jsx
+    assert "no_active_alarms" in tool_summary_js
     assert "no_active_alarms" in drawer_jsx
 
     # Diagnostics API contract on non-etching step returns 200 connected=False without HTTP upstream

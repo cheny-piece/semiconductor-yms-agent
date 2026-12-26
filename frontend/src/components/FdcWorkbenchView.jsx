@@ -229,7 +229,10 @@ export default function FdcWorkbenchView({
   const pendingUploadRollbackRef = useRef(null);
   const selectedWaferRef = useRef(selectedWafer);
   selectedWaferRef.current = selectedWafer;
+  const targetWaferIdRef = useRef(targetWaferId);
+  targetWaferIdRef.current = targetWaferId;
   const skipNextWaferResetRef = useRef(null);
+  const detailAbortRef = useRef(null);
   const channelAbortRef = useRef(null);
   const uploadDetailAbortRef = useRef(null);
   const kbSettingsAbortRef = useRef(null);
@@ -242,6 +245,9 @@ export default function FdcWorkbenchView({
   const fdcRevokeInputRef = useRef(null);
   const fdcTabRefs = useRef([]);
   const fdcCaseBusyRef = useRef(false);
+  const followupBusyRef = useRef(false);
+  const reviewPromoteBusyRef = useRef(false);
+  const settingsBusyRef = useRef(false);
 
   const abortAnalysisActions = () => {
     if (followupAbortRef.current) {
@@ -256,6 +262,8 @@ export default function FdcWorkbenchView({
       promoteAbortRef.current.abort();
       promoteAbortRef.current = null;
     }
+    followupBusyRef.current = false;
+    reviewPromoteBusyRef.current = false;
     setFollowupBusy(false);
     setReviewBusy(false);
     setPromoteBusy(false);
@@ -264,6 +272,7 @@ export default function FdcWorkbenchView({
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
+      detailAbortRef.current?.abort();
       channelAbortRef.current?.abort();
       uploadDetailAbortRef.current?.abort();
       kbSettingsAbortRef.current?.abort();
@@ -330,9 +339,10 @@ export default function FdcWorkbenchView({
       })
       .then((list) => {
         if (alarmsAbortRef.current !== controller) return;
-        setAlarms(list || []);
-        if (list?.length && !selectedWafer && !targetWaferId) {
-          setSelectedWafer(list[0].wafer_id);
+        const safeList = Array.isArray(list) ? list : [];
+        setAlarms(safeList);
+        if (safeList.length > 0 && !selectedWaferRef.current && !targetWaferIdRef.current) {
+          setSelectedWafer((prev) => prev || safeList[0].wafer_id);
         }
       })
       .catch((e) => {
@@ -519,7 +529,11 @@ export default function FdcWorkbenchView({
       setStreaming(false);
       setStageMsg("");
     }
+    if (detailAbortRef.current) {
+      detailAbortRef.current.abort();
+    }
     const controller = new AbortController();
+    detailAbortRef.current = controller;
     setDetailLoading(true);
     setDetail((prev) => (prev?.wafer_id === selectedWafer ? prev : null));
     setExtraChannel(null);
@@ -544,23 +558,29 @@ export default function FdcWorkbenchView({
         return r.json();
       })
       .then((d) => {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && detailAbortRef.current === controller) {
           setScopedErr("detail", "");
           setDetail(d);
         }
       })
       .catch((e) => {
-        if (e.name !== "AbortError" && !controller.signal.aborted) {
+        if (e.name !== "AbortError" && !controller.signal.aborted && detailAbortRef.current === controller) {
           setDetail(null);
           setScopedErr("detail", `加载晶圆失败: ${e.message}`);
         }
       })
       .finally(() => {
-        if (!controller.signal.aborted) {
+        if (detailAbortRef.current === controller) {
+          detailAbortRef.current = null;
           setDetailLoading(false);
         }
       });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      if (detailAbortRef.current === controller) {
+        detailAbortRef.current = null;
+      }
+    };
   }, [selectedWafer, waferReloadTick]);
 
   const inspectChannel = async (varName) => {
@@ -751,7 +771,16 @@ export default function FdcWorkbenchView({
         pendingUploadRollbackRef.current = null;
       };
 
-      // 1. Instant isolated local CSV preview (<5ms) without mixing previous wafer metrics
+      // 1. Abort any in-flight prior wafer detail/channel fetches, then show isolated local CSV preview (<5ms)
+      if (detailAbortRef.current) {
+        detailAbortRef.current.abort();
+        detailAbortRef.current = null;
+        setDetailLoading(false);
+      }
+      if (channelAbortRef.current) {
+        channelAbortRef.current.abort();
+        channelAbortRef.current = null;
+      }
       const localPreview = buildLocalFdcCsvPreview(text, file.name);
       if (localPreview) {
         setExtraChannel(null);
@@ -888,6 +917,8 @@ export default function FdcWorkbenchView({
     const aid = analysisResult?.id || analysisResult?.analysis_id;
     const q = followupInput.trim();
     if (followupBusy || !aid || !q) return;
+    if (followupBusyRef.current) return;
+    followupBusyRef.current = true;
     if (followupAbortRef.current) {
       followupAbortRef.current.abort();
     }
@@ -919,6 +950,7 @@ export default function FdcWorkbenchView({
     } finally {
       if (followupAbortRef.current === controller) {
         followupAbortRef.current = null;
+        followupBusyRef.current = false;
         setFollowupBusy(false);
       }
     }
@@ -927,6 +959,8 @@ export default function FdcWorkbenchView({
   const handleReview = async (decision) => {
     const aid = analysisResult?.id || analysisResult?.analysis_id;
     if (reviewBusy || promoteBusy || !aid || reviewDecision === decision) return;
+    if (reviewPromoteBusyRef.current) return;
+    reviewPromoteBusyRef.current = true;
     if (reviewAbortRef.current) {
       reviewAbortRef.current.abort();
     }
@@ -957,6 +991,7 @@ export default function FdcWorkbenchView({
     } finally {
       if (reviewAbortRef.current === controller) {
         reviewAbortRef.current = null;
+        reviewPromoteBusyRef.current = false;
         setReviewBusy(false);
       }
     }
@@ -965,6 +1000,8 @@ export default function FdcWorkbenchView({
   const handlePromoteCase = async () => {
     const aid = analysisResult?.id || analysisResult?.analysis_id;
     if (promoteBusy || reviewBusy || !aid || promotedCaseId) return;
+    if (reviewPromoteBusyRef.current) return;
+    reviewPromoteBusyRef.current = true;
     if (promoteAbortRef.current) {
       promoteAbortRef.current.abort();
     }
@@ -997,6 +1034,7 @@ export default function FdcWorkbenchView({
     } finally {
       if (promoteAbortRef.current === controller) {
         promoteAbortRef.current = null;
+        reviewPromoteBusyRef.current = false;
         setPromoteBusy(false);
       }
     }
@@ -1038,6 +1076,8 @@ export default function FdcWorkbenchView({
 
   const applyThresholdPreset = async (mode) => {
     if (settingsBusy) return;
+    if (settingsBusyRef.current) return;
+    settingsBusyRef.current = true;
     setSettingsBusy(true);
     setSettingsMsg({ text: "", isError: false });
     const body =
@@ -1062,6 +1102,7 @@ export default function FdcWorkbenchView({
     } catch (e) {
       setSettingsMsg({ text: `阈值保存异常：${e.message}`, isError: true });
     } finally {
+      settingsBusyRef.current = false;
       setSettingsBusy(false);
     }
   };

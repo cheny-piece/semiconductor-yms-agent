@@ -3693,6 +3693,263 @@ def test_round76_p2_18_fdc_dual_tabpanel_unique_main_mobile_focus_trap_and_contr
     assert any(c["case_id"] == cid and c.get("status") == "revoked" for c in cases_revoked["cases"])
 
 
+def _run_tool_call_summary_helper(fn_name: str, args: list) -> object:
+    node = _find_node()
+    if not node:
+        pytest.skip("Node.js runtime not found")
+    util_url = (FRONTEND_SRC / "utils" / "toolCallSummary.js").resolve().as_uri()
+    script = (
+        f"import * as mod from '{util_url}';"
+        "const fnName = process.argv[1];"
+        "const args = JSON.parse(process.argv[2]);"
+        "console.log(JSON.stringify(mod[fnName](...args)));"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script, fn_name, json.dumps(args)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def test_round79_perspective_a_tool_summary_contract_async_races_and_sync_locks(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from app.agent.tools import YmsToolExecutor
+    from app.analytics.duckdb_store import YmsDuckDBStore
+
+    # 1. Happy path + live backend->frontend field contract: YmsToolExecutor.find_similar_wafers returns `matches`
+    ddb = YmsDuckDBStore(PROJECT_ROOT / "data" / "yms_analytics.duckdb")
+    db_path = tmp_path / "round79_perspective_a.db"
+    sdb = YmsSqliteStore(db_path)
+    wafer_rec = ddb.get_wafer_record("LOT-202612-01-W01")
+    assert wafer_rec and wafer_rec.get("feature_vec")
+
+    executor = YmsToolExecutor(ddb, sdb, "LOT-202612-01-W01", wafer_rec["feature_vec"])
+    sim_res = executor.execute("find_similar_wafers", {"top_k": 5})
+    assert sim_res["ok"] is True
+    assert len(sim_res["matches"]) == 5
+
+    extracted = _run_tool_call_summary_helper("extractSimilarWaferMatches", [sim_res])
+    assert len(extracted) == 5
+    assert extracted[0]["wafer_id"] == sim_res["matches"][0]["wafer_id"]
+    sim_summary = _run_tool_call_summary_helper(
+        "formatToolCallSummary",
+        [{"tool": "find_similar_wafers", "result": sim_res}],
+    )
+    assert "检索到 5 片历史相似晶圆" in sim_summary
+    assert sim_res["matches"][0]["wafer_id"] in sim_summary
+    assert "0 片" not in sim_summary
+
+    # Verify other 4 tools happy-path summaries
+    sql_summary = _run_tool_call_summary_helper(
+        "formatToolCallSummary",
+        [{"tool": "run_readonly_sql", "result": {"ok": True, "row_count": 3, "elapsed_ms": 12.5, "rows": []}}],
+    )
+    assert sql_summary == "返回 3 行（12.5 ms）"
+    fdc_summary = _run_tool_call_summary_helper(
+        "formatToolCallSummary",
+        [
+            {
+                "tool": "query_fdc_equipment_health",
+                "result": {
+                    "ok": True,
+                    "connected": True,
+                    "fdc_wafer_id": "l3120",
+                    "health_index": 34.2,
+                    "top_variable": "Pressure",
+                },
+            }
+        ],
+    )
+    assert fdc_summary == "命中 FDC 晶圆 l3120 · 健康度 34.2 · Top Pressure"
+    hist_summary = _run_tool_call_summary_helper(
+        "formatToolCallSummary",
+        [
+            {
+                "tool": "inspect_commonality_detail",
+                "result": {"ok": True, "step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "recent_records": [{}, {}]},
+            }
+        ],
+    )
+    assert hist_summary == "拉取 ETCH_MAIN/ETCH-03 近期 2 条 PM 与良率记录"
+
+    # 2. Boundary & empty states (legacy key, empty list, missing fields without "undefined", PITFALL empty defect_type)
+    assert (
+        _run_tool_call_summary_helper(
+            "formatToolCallSummary",
+            [{"tool": "find_similar_wafers", "result": {"ok": True, "matches": []}}],
+        )
+        == "检索到 0 片历史相似晶圆"
+    )
+    legacy_sim = _run_tool_call_summary_helper(
+        "formatToolCallSummary",
+        [
+            {
+                "tool": "find_similar_wafers",
+                "result": {
+                    "ok": True,
+                    "similar_wafers": [None, "bad", {"wafer_id": "W-LEGACY", "true_pattern": "Scratch"}],
+                },
+            }
+        ],
+    )
+    assert legacy_sim == "检索到 1 片历史相似晶圆（Top: W-LEGACY / Scratch）"
+
+    sparse_fdc = _run_tool_call_summary_helper(
+        "formatToolCallSummary",
+        [{"tool": "query_fdc_equipment_health", "result": {"ok": True, "connected": True}}],
+    )
+    assert "undefined" not in sparse_fdc and "null" not in sparse_fdc
+    assert (
+        _run_tool_call_summary_helper(
+            "formatToolCallSummary",
+            [{"tool": "query_fdc_equipment_health", "result": {"ok": True, "connected": True, "status": "no_active_alarms"}}],
+        )
+        == "FDC 在线，当前腔室无活跃告警"
+    )
+    kb_summary = _run_tool_call_summary_helper(
+        "formatToolCallSummary",
+        [
+            {
+                "tool": "search_yms_knowledge",
+                "result": {
+                    "ok": True,
+                    "documents": [
+                        {"evidence_id": "KB-01", "defect_type": "Edge-Ring"},
+                        {"evidence_id": "PITFALL-A1", "defect_type": "", "title": "驳回避坑提示"},
+                    ],
+                },
+            }
+        ],
+    )
+    assert kb_summary == "命中 2 条工艺机理/案例（KB-01:Edge-Ring、PITFALL-A1:驳回避坑提示）"
+
+    # 3. Negative / malformed payloads never throw or emit "undefined"
+    for bad_tc in (None, {}, {"tool": "find_similar_wafers", "result": None}, {"tool": "unknown_tool", "result": {"ok": False}}):
+        out = _run_tool_call_summary_helper("formatToolCallSummary", [bad_tc])
+        assert isinstance(out, str) and out and "undefined" not in out
+    assert _run_tool_call_summary_helper("extractSimilarWaferMatches", [None]) == []
+    assert _run_tool_call_summary_helper("extractSimilarWaferMatches", [{"matches": "not-a-list"}]) == []
+
+    # 4. Frontend contracts across App.jsx, FdcWorkbenchView.jsx, and YmsCaseKnowledgeView.jsx
+    app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
+    fdc_view = (FRONTEND_SRC / "components" / "FdcWorkbenchView.jsx").read_text(encoding="utf-8")
+    kb_view = (FRONTEND_SRC / "components" / "YmsCaseKnowledgeView.jsx").read_text(encoding="utf-8")
+
+    for token in (
+        'from "./utils/toolCallSummary.js"',
+        "extractSimilarWaferMatches",
+        "formatToolCallSummary(tc)",
+        "isSimilar && similarMatches.length > 0",
+        "waferDetailAbortRef",
+        "waferDetailAbortRef.current?.abort()",
+        "if (!wafers.length) pendingWaferRef.current = demo.waferId;",
+        "reviewBusyRef",
+        "ymsFollowupBusyRef",
+        "if (reviewBusyRef.current) return;",
+        "if (ymsFollowupBusyRef.current) return;",
+    ):
+        assert token in app_jsx
+    assert "res.similar_wafers" not in app_jsx
+
+    for token in (
+        "const targetWaferIdRef = useRef(targetWaferId);",
+        "const detailAbortRef = useRef(null);",
+        "!selectedWaferRef.current && !targetWaferIdRef.current",
+        "setSelectedWafer((prev) => prev || safeList[0].wafer_id);",
+        "detailAbortRef.current?.abort()",
+        "followupBusyRef",
+        "reviewPromoteBusyRef",
+        "settingsBusyRef",
+    ):
+        assert token in fdc_view
+    # Stale closure in loadAlarms must be gone
+    assert "!selectedWafer && !targetWaferId" not in fdc_view
+
+    for token in (
+        "const auditBusyRef = useRef(false);",
+        "const openingAnalysisRef = useRef(false);",
+        "if (auditBusyRef.current) return;",
+        "if (openingAnalysisRef.current) return;",
+        "if (active && replayOpen)",
+    ):
+        assert token in kb_view
+
+    # 5. Write -> Read-Back closed loop: persist trace with find_similar_wafers -> reject -> read-back trace & bad-cases/replay
+    sdb.save_analysis(
+        analysis_id="YMS-R79-001",
+        wafer_id="LOT-202612-01-W01",
+        lot_id="LOT-202612-01",
+        vision_route="onnx_only",
+        final_pattern="Scratch",
+        yield_pct=79.5,
+        status="pending_review",
+        report={
+            "defect_pattern": "Scratch",
+            "executive_summary": "Round 79 相似晶圆回看与 Bad Case 自动刷新写后读闭环",
+            "root_cause_hypotheses": [
+                {"step_id": "CMP_POLISH", "tool_id": "CMP-01", "chamber_id": "PLATEN-2"}
+            ],
+            "eight_d_draft": {"d5_corrective_actions": ["复检边缘环缺陷"]},
+            "cited_evidence_ids": ["ONNX-01", "SIM-01"],
+        },
+        trace=[
+            {
+                "node": "tool_call",
+                "data": {
+                    "step": 1,
+                    "tool": "find_similar_wafers",
+                    "arguments": {"top_k": 5},
+                    "result": sim_res,
+                    "elapsed_ms": 4.2,
+                },
+            }
+        ],
+        usage={"llm_calls": 1, "vlm_calls": 0, "total_tokens": 120, "total_latency_ms": 140},
+    )
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    client = TestClient(app)
+
+    rej = client.post(
+        "/api/yms/analyses/YMS-R79-001/review",
+        json={"decision": "rejected", "rejection_reason": "视觉误判"},
+    )
+    assert rej.status_code == 200
+
+    rec = client.get("/api/yms/analyses/YMS-R79-001").json()
+    node = _find_node()
+    if node:
+        replay_url = (FRONTEND_SRC / "utils" / "traceReplay.js").resolve().as_uri()
+        proc = subprocess.run(
+            [
+                node,
+                "--input-type=module",
+                "-e",
+                f"import {{ extractReplayFromTrace }} from '{replay_url}';"
+                "const t = JSON.parse(process.argv[1]);"
+                "console.log(JSON.stringify(extractReplayFromTrace(t)));",
+                json.dumps(rec["trace"]),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        replayed_tc = json.loads(proc.stdout.strip())["toolCalls"]
+        assert len(replayed_tc) == 1
+        replayed_summary = _run_tool_call_summary_helper("formatToolCallSummary", [replayed_tc[0]])
+        assert "检索到 5 片历史相似晶圆" in replayed_summary
+
+    replay_data = client.get("/api/yms/analyses/bad-cases/replay?limit=20").json()
+    assert replay_data["total_bad_cases"] >= 1
+    assert any(it["analysis_id"] == "YMS-R79-001" for it in replay_data["items"])
+
+
+
 
 
 
