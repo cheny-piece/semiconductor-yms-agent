@@ -2386,6 +2386,188 @@ def test_round62_p1_24_frontend_state_races_sse_cleanup_and_csv_empty_cell_guard
     assert any(c["case_id"] == cid and (c.get("status") or "active") == "active" for c in cases_payload["cases"])
 
 
+def test_round63_p1_25_wafer_canvas_perf_keep_alive_esc_mobile_drawer_and_fdc_stale_metrics(
+    tmp_path, monkeypatch
+) -> None:
+    # 1. Happy path + Boundary + Negative: isSameDie & zoomed pointToDieCoord in Node
+    assert _run_wafer_inspect_helper(
+        "isSameDie",
+        [{"x": 3, "y": 4, "status": 2}, {"x": 3, "y": 4, "status": 2}],
+    ) is True
+    assert _run_wafer_inspect_helper("isSameDie", [None, None]) is True
+    assert _run_wafer_inspect_helper("isSameDie", [None, {"x": 0, "y": 0, "status": 1}]) is False
+    assert _run_wafer_inspect_helper(
+        "isSameDie",
+        [{"x": 3, "y": 4, "status": 2}, {"x": 3, "y": 4, "status": 1}],
+    ) is False
+    assert _run_wafer_inspect_helper(
+        "isSameDie",
+        [{"x": 3, "y": 4, "status": 2}, {"x": 2, "y": 4, "status": 2}],
+    ) is False
+    # 2x zoomed canvas (576x576) top-left & bottom-right corners stay reachable without clipping
+    assert _run_wafer_inspect_helper("pointToDieCoord", [0, 0, 576, 576, 32, 32]) == {"x": 0, "y": 0}
+    assert _run_wafer_inspect_helper("pointToDieCoord", [575.9, 575.9, 576, 576, 32, 32]) == {"x": 31, "y": 31}
+    assert _run_wafer_inspect_helper("pointToDieCoord", [-1, 10, 576, 576, 32, 32]) is None
+
+    # 2. WaferMapCanvas.jsx contracts: safe scroll centering, dual-layer canvas, O(1) hover without realloc
+    wafer_canvas = (FRONTEND_SRC / "components" / "WaferMapCanvas.jsx").read_text(encoding="utf-8")
+    assert "justify-center items-center overflow-auto" not in wafer_canvas
+    for token in (
+        "flex overflow-auto max-h-[340px]",
+        "relative m-auto shrink-0",
+        "overlayCanvasRef",
+        "pointer-events-none absolute inset-0 rounded",
+        "if (canvas.width !== targetW || canvas.height !== targetH)",
+        "if (overlay.width !== targetW || overlay.height !== targetH)",
+        "ctx.clearRect(0, 0, size, size);",
+        "isSameDie(prev, next) ? prev : next",
+    ):
+        assert token in wafer_canvas
+    # Base redraw effect must NOT re-run on hoverInfo/activeDie/selectedDie changes
+    base_idx = wafer_canvas.index("// Base wafer map layer")
+    overlay_idx = wafer_canvas.index("// Lightweight highlight overlay layer")
+    base_block = wafer_canvas[base_idx:overlay_idx]
+    assert "activeDie" not in base_block
+    assert "hoverInfo" not in base_block
+    assert "selectedDie" not in base_block
+
+    # 3. Keep-Alive hidden-view Esc & focus isolation across App.jsx, YmsCaseKnowledgeView.jsx, FdcWorkbenchView.jsx
+    app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
+    kb_view = (FRONTEND_SRC / "components" / "YmsCaseKnowledgeView.jsx").read_text(encoding="utf-8")
+    fdc_view = (FRONTEND_SRC / "components" / "FdcWorkbenchView.jsx").read_text(encoding="utf-8")
+
+    for token in (
+        'const ymsDiagnoseActive = activeView === "yms" && ymsSubTab === "diagnose";',
+        "if (!showRejectBox || !ymsDiagnoseActive || fdcDrawerTarget) return undefined;",
+        "if (!showRejectBox || !ymsDiagnoseActive || fdcDrawerTarget || mobileDrawerOpen) return undefined;",
+    ):
+        assert token in app_jsx
+
+    for token in (
+        "if (!active || !revokeTarget) return undefined;",
+        "if (!active || !rejectTargetId) return undefined;",
+        "if (!active || (!revokeTarget && !rejectTargetId)) return undefined;",
+    ):
+        assert token in kb_view
+
+    for token in (
+        'const fdcRevokeVisible = Boolean(active && subTab === "kb_settings" && fdcRevokeTarget);',
+        "if (!fdcRevokeVisible) return undefined;",
+    ):
+        assert token in fdc_view
+
+    # 4. Mobile fixed overlay drawer & stale wafer detail guard in App.jsx
+    for token in (
+        "isMobileViewport",
+        "mobileDrawerOpen",
+        "mobileMenuBtnRef",
+        "asideToggleBtnRef",
+        "closeMobileDrawer",
+        "fixed inset-y-0 left-0 z-30",
+        "md:static md:inset-auto md:z-auto md:shadow-none",
+        "fixed inset-0 z-20 bg-slate-950/40 backdrop-blur-[1px] md:hidden",
+        'role={mobileDrawerOpen ? "dialog" : undefined}',
+        'aria-hidden={isMobileViewport && !sidebarOpen ? "true" : undefined}',
+        'aria-label={sidebarOpen ? "收起导航抽屉" : "打开导航抽屉"}',
+        "setWaferDetail((prev) => (prev?.wafer_id === selectedWaferId ? prev : null));",
+        "setWaferDetail(null);",
+    ):
+        assert token in app_jsx
+
+    # 5. FdcWorkbenchView.jsx stale-wafer-metric clearing on switch & failure + retry button
+    for token in (
+        "const [detailLoading, setDetailLoading] = useState(false);",
+        "setDetailLoading(true);",
+        "setDetail((prev) => (prev?.wafer_id === selectedWafer ? prev : null));",
+        "pendingUploadRollbackRef.current = null;",
+        "setDetail(null);",
+        "setDetailLoading(false);",
+        "!detail && selectedWafer",
+        "重试加载",
+    ):
+        assert token in fdc_view
+
+    # 6. Backend negative wafer switch + Write -> Read-Back closed loop
+    db_path = tmp_path / "round63_p1_25.db"
+    sdb = YmsSqliteStore(db_path)
+    sdb.save_analysis(
+        analysis_id="YMS-R63-001",
+        wafer_id="LOT-202612-01-W01",
+        lot_id="LOT-202612-01",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=78.9,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "ETCH-03 CH-B 边缘环异常（Round 63 写后读闭环）",
+            "root_cause_hypotheses": [
+                {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}
+            ],
+            "eight_d_draft": {"d5_corrective_actions": ["更换聚焦环并复测"]},
+            "cited_evidence_ids": ["ONNX-01", "STAT-01"],
+        },
+        trace=[],
+        usage={"llm_calls": 1, "vlm_calls": 0, "total_tokens": 140, "total_latency_ms": 120},
+    )
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+
+    class _FakeNotFoundResp:
+        status_code = 404
+        headers = {"content-type": "application/json"}
+        content = json.dumps({"detail": "FDC wafer MISSING-WAFER not found"}).encode("utf-8")
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def request(self, method: str, url: str, headers=None, content=None):
+            return _FakeNotFoundResp()
+
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr(
+        main_mod,
+        "get_settings",
+        lambda: SimpleNamespace(
+            fdc_base_url="http://fdc.invalid:8001",
+            fdc_admin_api_key="",
+            sqlite_path=db_path,
+            duckdb_path=PROJECT_ROOT / "data" / "yms_analytics.duckdb",
+        ),
+    )
+
+    client = TestClient(app)
+
+    # Negative: missing YMS & FDC wafer endpoints return structured 404 detail (triggers frontend stale-detail clear)
+    yms_404 = client.get("/api/yms/wafers/DOES-NOT-EXIST-W99")
+    assert yms_404.status_code == 404
+    assert "detail" in yms_404.json()
+
+    fdc_404 = client.get("/fdc-proxy/api/wafers/MISSING-WAFER")
+    assert fdc_404.status_code == 404
+    assert "MISSING-WAFER" in fdc_404.json().get("detail", "")
+
+    # Write -> Read-Back: confirm analysis and read back persisted analysis + active case
+    rev = client.post("/api/yms/analyses/YMS-R63-001/review", json={"decision": "confirmed"})
+    assert rev.status_code == 200
+    cid = rev.json().get("case_id")
+    assert cid
+
+    rec_back = client.get("/api/yms/analyses/YMS-R63-001")
+    assert rec_back.status_code == 200
+    assert rec_back.json()["status"] == "confirmed"
+
+    cases_back = client.get("/api/yms/cases?status=active")
+    assert cases_back.status_code == 200
+    assert any(c["case_id"] == cid and c["analysis_id"] == "YMS-R63-001" for c in cases_back.json()["cases"])
+
+
 
 
 

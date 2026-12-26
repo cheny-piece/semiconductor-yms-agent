@@ -42,6 +42,12 @@ export function pointToDieCoord(offsetX, offsetY, width, height, rows, cols) {
   return { x: c, y: r };
 }
 
+export function isSameDie(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.x === b.x && a.y === b.y && a.status === b.status;
+}
+
 export function moveDieCursor(current, key, rows, cols) {
   if (rows <= 0 || cols <= 0) return null;
   const base =

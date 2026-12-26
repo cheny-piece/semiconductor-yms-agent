@@ -162,6 +162,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
   const [question, setQuestion] = useState(QUESTION_PRESETS[0].text);
 
   const [loading, setLoading] = useState(false);
+  const [detailLoading, setDetailLoading] = useState(false);
   const [streaming, setStreaming] = useState(false);
   const [stageMsg, setStageMsg] = useState("");
   const [toolTrace, setToolTrace] = useState([]);
@@ -262,16 +263,18 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
     }
   };
 
+  const fdcRevokeVisible = Boolean(active && subTab === "kb_settings" && fdcRevokeTarget);
+
   useEffect(() => {
-    if (!fdcRevokeTarget) return undefined;
+    if (!fdcRevokeVisible) return undefined;
     const t = window.setTimeout(() => {
       fdcRevokeInputRef.current?.focus({ preventScroll: true });
     }, 0);
     return () => window.clearTimeout(t);
-  }, [fdcRevokeTarget]);
+  }, [fdcRevokeVisible, fdcRevokeTarget]);
 
   useEffect(() => {
-    if (!fdcRevokeTarget) return undefined;
+    if (!fdcRevokeVisible) return undefined;
     const onKeyDown = (e) => {
       if (e.key !== "Escape" || e.isComposing) return;
       e.preventDefault();
@@ -279,7 +282,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [fdcRevokeTarget]);
+  }, [fdcRevokeVisible, fdcRevokeTarget]);
 
   const loadAlarms = () => {
     if (alarmsAbortRef.current) {
@@ -471,10 +474,13 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
       abortRef.current.abort();
       abortRef.current = null;
       streamingWaferRef.current = null;
+      pendingUploadRollbackRef.current = null;
       setStreaming(false);
       setStageMsg("");
     }
     const controller = new AbortController();
+    setDetailLoading(true);
+    setDetail((prev) => (prev?.wafer_id === selectedWafer ? prev : null));
     setExtraChannel(null);
     setSelectedChannelVar("");
     if (!isSameStreamingWafer) {
@@ -498,7 +504,15 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
         }
       })
       .catch((e) => {
-        if (e.name !== "AbortError") setErr(`加载晶圆失败: ${e.message}`);
+        if (e.name !== "AbortError" && !controller.signal.aborted) {
+          setDetail(null);
+          setErr(`加载晶圆失败: ${e.message}`);
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setDetailLoading(false);
+        }
       });
     return () => controller.abort();
   }, [selectedWafer, waferReloadTick]);
@@ -1602,10 +1616,22 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
             <div
               role="alert"
               aria-live="assertive"
-              className="mx-3 sm:mx-5 mt-4 p-3 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-300 dark:border-red-500/40 text-xs text-red-700 dark:text-red-200 flex items-center gap-2"
+              className="mx-3 sm:mx-5 mt-4 p-3 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-300 dark:border-red-500/40 text-xs text-red-700 dark:text-red-200 flex flex-wrap items-center justify-between gap-2"
             >
-              <AlertTriangle className="w-4 h-4 shrink-0" />
-              {err}
+              <span className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                {err}
+              </span>
+              {!detail && selectedWafer && (
+                <button
+                  type="button"
+                  disabled={detailLoading}
+                  onClick={() => setWaferReloadTick((t) => t + 1)}
+                  className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-red-300 dark:border-red-500/40 text-red-700 dark:text-red-200 text-[11px] font-medium hover:bg-red-100 dark:hover:bg-red-900/40 shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {detailLoading ? "加载中..." : "重试加载"}
+                </button>
+              )}
             </div>
           )}
 
@@ -1857,7 +1883,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
                   </div>
                 ) : (
                   <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-dashed border-slate-300 dark:border-slate-800 text-center text-xs text-slate-500 dark:text-slate-400">
-                    {loading ? "正在加载 FDC 传感器通道波形..." : "暂无可渲染的 SVID 传感器波形，请选择告警晶圆或上传 CSV。"}
+                    {loading || detailLoading ? "正在加载 FDC 传感器通道波形..." : "暂无可渲染的 SVID 传感器波形，请选择告警晶圆或上传 CSV。"}
                   </div>
                 )}
               </div>

@@ -210,6 +210,9 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth >= 768 : true
   );
+  const [isMobileViewport, setIsMobileViewport] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth < 768 : false
+  );
   const [fdcDrawerTarget, setFdcDrawerTarget] = useState(null);
   const [fdcTargetWaferId, setFdcTargetWaferId] = useState("");
   const [fdcJumpSeq, setFdcJumpSeq] = useState(0);
@@ -255,6 +258,8 @@ export default function App() {
   const [ymsSubTab, setYmsSubTab] = useState("diagnose");
 
   const fileInputRef = useRef(null);
+  const mobileMenuBtnRef = useRef(null);
+  const asideToggleBtnRef = useRef(null);
   const pendingWaferRef = useRef(null);
   const pendingCsvRollbackRef = useRef(null);
   const rejectTriggerRef = useRef(null);
@@ -289,10 +294,26 @@ export default function App() {
     persistTheme(theme);
   }, [theme, isDark]);
 
+  const ymsDiagnoseActive = activeView === "yms" && ymsSubTab === "diagnose";
+  const mobileDrawerOpen = isMobileViewport && sidebarOpen;
+
+  const closeMobileDrawer = (restoreFocus = false) => {
+    setSidebarOpen(false);
+    if (restoreFocus) {
+      window.setTimeout(() => {
+        const btn = mobileMenuBtnRef.current;
+        if (btn && btn.isConnected && btn.getClientRects().length > 0) {
+          btn.focus({ preventScroll: true });
+        }
+      }, 0);
+    }
+  };
+
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return undefined;
     const mq = window.matchMedia("(max-width: 767px)");
     const syncSidebar = (matches) => {
+      setIsMobileViewport(matches);
       if (matches) setSidebarOpen(false);
     };
     syncSidebar(mq.matches);
@@ -306,10 +327,32 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!showRejectBox) return undefined;
+    if (!mobileDrawerOpen || fdcDrawerTarget) return undefined;
+    const focusTimer = window.setTimeout(() => {
+      asideToggleBtnRef.current?.focus({ preventScroll: true });
+    }, 0);
+    const onKeyDown = (e) => {
+      if (e.key !== "Escape" || e.isComposing) return;
+      e.preventDefault();
+      closeMobileDrawer(true);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [mobileDrawerOpen, fdcDrawerTarget]);
+
+  useEffect(() => {
+    if (!showRejectBox || !ymsDiagnoseActive || fdcDrawerTarget) return undefined;
     const focusTimer = window.setTimeout(() => {
       rejectSelectRef.current?.focus({ preventScroll: true });
     }, 0);
+    return () => window.clearTimeout(focusTimer);
+  }, [showRejectBox, ymsDiagnoseActive]);
+
+  useEffect(() => {
+    if (!showRejectBox || !ymsDiagnoseActive || fdcDrawerTarget || mobileDrawerOpen) return undefined;
     const onKeyDown = (e) => {
       if (e.key !== "Escape" || e.isComposing) return;
       e.preventDefault();
@@ -322,11 +365,8 @@ export default function App() {
       }, 0);
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.clearTimeout(focusTimer);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [showRejectBox]);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showRejectBox, ymsDiagnoseActive, fdcDrawerTarget, mobileDrawerOpen]);
 
   const closeWorkbenchRejectBox = (restoreFocus = false) => {
     setShowRejectBox(false);
@@ -469,6 +509,7 @@ export default function App() {
   useEffect(() => {
     if (!selectedWaferId) return;
     const controller = new AbortController();
+    setWaferDetail((prev) => (prev?.wafer_id === selectedWaferId ? prev : null));
     fetch(`/api/yms/wafers/${encodeURIComponent(selectedWaferId)}`, { signal: controller.signal })
       .then(async (r) => {
         if (!r.ok) throw new Error(await readHttpError(r));
@@ -481,7 +522,8 @@ export default function App() {
         }
       })
       .catch((e) => {
-        if (e.name !== "AbortError") {
+        if (e.name !== "AbortError" && !controller.signal.aborted) {
+          setWaferDetail(null);
           setCatalogError(`晶圆 ${selectedWaferId} 详情加载失败：${e.message}`);
         }
       });
@@ -939,9 +981,22 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 flex transition-colors">
+      {mobileDrawerOpen && (
+        <div
+          aria-hidden="true"
+          onClick={() => closeMobileDrawer(true)}
+          className="fixed inset-0 z-20 bg-slate-950/40 backdrop-blur-[1px] md:hidden"
+        />
+      )}
       <aside
-        className={`${
-          sidebarOpen ? "w-52" : "w-16"
+        role={mobileDrawerOpen ? "dialog" : undefined}
+        aria-modal={mobileDrawerOpen ? "true" : undefined}
+        aria-label={mobileDrawerOpen ? "主导航抽屉" : undefined}
+        aria-hidden={isMobileViewport && !sidebarOpen ? "true" : undefined}
+        className={`fixed inset-y-0 left-0 z-30 w-56 shadow-2xl md:static md:inset-auto md:z-auto md:shadow-none ${
+          sidebarOpen
+            ? "translate-x-0 visible pointer-events-auto md:w-52"
+            : "-translate-x-full invisible pointer-events-none md:translate-x-0 md:visible md:pointer-events-auto md:w-16"
         } shrink-0 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col transition-all duration-200`}
       >
         <div className="h-14 px-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
@@ -954,8 +1009,9 @@ export default function App() {
             </div>
           )}
           <button
+            ref={asideToggleBtnRef}
             type="button"
-            onClick={() => setSidebarOpen((o) => !o)}
+            onClick={() => (mobileDrawerOpen ? closeMobileDrawer(true) : setSidebarOpen((o) => !o))}
             className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 mx-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
             title={sidebarOpen ? "收起侧栏" : "展开侧栏"}
             aria-label={sidebarOpen ? "收起侧栏" : "展开侧栏"}
@@ -1021,7 +1077,18 @@ export default function App() {
 
       <div className="flex-1 min-w-0 flex flex-col">
         <header className="min-h-[3.5rem] py-2 border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-900/80 backdrop-blur px-4 sm:px-5 flex flex-wrap items-center justify-between gap-2 sticky top-0 z-10">
-          <div className="min-w-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              ref={mobileMenuBtnRef}
+              type="button"
+              onClick={() => setSidebarOpen((o) => !o)}
+              aria-label={sidebarOpen ? "收起导航抽屉" : "打开导航抽屉"}
+              aria-expanded={sidebarOpen}
+              aria-controls="fab-primary-nav"
+              className="md:hidden p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+            >
+              <PanelLeftOpen className="w-4 h-4" />
+            </button>
             <h1 className="text-sm font-bold tracking-tight text-slate-900 dark:text-slate-100 truncate">
               {activeView === "yms"
                 ? "晶圆良率归因 Agent 工作台 (YMS)"

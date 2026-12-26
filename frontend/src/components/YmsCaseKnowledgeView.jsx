@@ -151,23 +151,23 @@ export default function YmsCaseKnowledgeView({
   };
 
   useEffect(() => {
-    if (!revokeTarget) return undefined;
+    if (!active || !revokeTarget) return undefined;
     const t = window.setTimeout(() => {
       revokeInputRef.current?.focus({ preventScroll: true });
     }, 0);
     return () => window.clearTimeout(t);
-  }, [revokeTarget]);
+  }, [active, revokeTarget]);
 
   useEffect(() => {
-    if (!rejectTargetId) return undefined;
+    if (!active || !rejectTargetId) return undefined;
     const t = window.setTimeout(() => {
       rejectSelectRef.current?.focus({ preventScroll: true });
     }, 0);
     return () => window.clearTimeout(t);
-  }, [rejectTargetId]);
+  }, [active, rejectTargetId]);
 
   useEffect(() => {
-    if (!revokeTarget && !rejectTargetId) return undefined;
+    if (!active || (!revokeTarget && !rejectTargetId)) return undefined;
     const onKeyDown = (e) => {
       if (e.key !== "Escape" || e.isComposing) return;
       e.preventDefault();
@@ -176,7 +176,7 @@ export default function YmsCaseKnowledgeView({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [revokeTarget, rejectTargetId]);
+  }, [active, revokeTarget, rejectTargetId]);
 
   const loadKb = async (q = "") => {
     if (kbAbortRef.current) {
