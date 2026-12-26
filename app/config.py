@@ -67,7 +67,7 @@ def _as_csv_tuple(value: str | None, default: tuple[str, ...]) -> tuple[str, ...
 
 
 def _resolve_path(raw: str | None, default_rel: str) -> Path:
-    val = (raw or default_rel).strip()
+    val = (raw or "").strip() or default_rel
     p = Path(val)
     return p if p.is_absolute() else (BASE_DIR / p)
 

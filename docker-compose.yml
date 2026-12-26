@@ -5,7 +5,8 @@ services:
     ports:
       - "8002:8002"
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       - APP_HOST=0.0.0.0
       - APP_PORT=8002

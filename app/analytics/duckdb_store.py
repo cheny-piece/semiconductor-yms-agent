@@ -28,8 +28,18 @@ class YmsDuckDBStore:
         tuple[tuple[str, int, int, int, int, int], str], list[dict[str, Any]]
     ] = OrderedDict()
     _READY_CACHE: OrderedDict[tuple[str, int, int, int, int, int], bool] = OrderedDict()
+    _WAFER_RECORD_CACHE: OrderedDict[
+        tuple[tuple[str, int, int, int, int, int], str], dict[str, Any]
+    ] = OrderedDict()
+    _WAFER_ROUTING_CACHE: OrderedDict[
+        tuple[tuple[str, int, int, int, int, int], str], list[dict[str, Any]]
+    ] = OrderedDict()
+    _LOT_COMMONALITY_CACHE: OrderedDict[
+        tuple[tuple[str, int, int, int, int, int], str, int], dict[str, Any]
+    ] = OrderedDict()
     _MAX_FEATURE_CACHE_ENTRIES = 8
     _MAX_METADATA_CACHE_ENTRIES = 32
+    _MAX_WAFER_CACHE_ENTRIES = 64
     _DEFAULT_READONLY_SQL_TIMEOUT_SEC = 5.0
     _MAX_READONLY_SQL_TIMEOUT_SEC = 30.0
 
@@ -44,12 +54,15 @@ class YmsDuckDBStore:
 
     @classmethod
     def clear_caches(cls) -> None:
-        """Clear all in-process DuckDB read-only metadata, readiness, and feature caches."""
+        """Clear all in-process DuckDB read-only metadata, readiness, wafer, commonality, and feature caches."""
         with cls._FEATURE_CACHE_LOCK:
             cls._FEATURE_MATRIX_CACHE.clear()
             cls._LOTS_CACHE.clear()
             cls._LOT_WAFERS_CACHE.clear()
             cls._READY_CACHE.clear()
+            cls._WAFER_RECORD_CACHE.clear()
+            cls._WAFER_ROUTING_CACHE.clear()
+            cls._LOT_COMMONALITY_CACHE.clear()
 
     @classmethod
     def from_settings(cls, settings: Settings | None = None) -> YmsDuckDBStore:
@@ -256,7 +269,102 @@ class YmsDuckDBStore:
             rec["feature_vec"] = []
         return rec
 
+    @staticmethod
+    def _clone_wafer_record(rec: dict[str, Any]) -> dict[str, Any]:
+        cloned = dict(rec)
+        raw_map = rec.get("wafer_map")
+        if isinstance(raw_map, list):
+            cloned["wafer_map"] = [list(row) if isinstance(row, list) else row for row in raw_map]
+        raw_vec = rec.get("feature_vec")
+        if isinstance(raw_vec, list):
+            cloned["feature_vec"] = list(raw_vec)
+        return cloned
+
+    @staticmethod
+    def _clone_commonality_result(res: dict[str, Any]) -> dict[str, Any]:
+        cloned = dict(res)
+        suspects = res.get("suspects")
+        if isinstance(suspects, list):
+            cloned["suspects"] = [dict(item) if isinstance(item, dict) else item for item in suspects]
+        return cloned
+
+    def _get_cached_wafer_record(
+        self, sig: tuple[str, int, int, int, int, int], wafer_id: str
+    ) -> dict[str, Any] | None:
+        cache_key = (sig, str(wafer_id))
+        with self._FEATURE_CACHE_LOCK:
+            cached = self._WAFER_RECORD_CACHE.get(cache_key)
+            if cached is None:
+                return None
+            self._WAFER_RECORD_CACHE.move_to_end(cache_key)
+            return self._clone_wafer_record(cached)
+
+    def _put_cached_wafer_record(
+        self, sig: tuple[str, int, int, int, int, int], wafer_id: str, rec: dict[str, Any]
+    ) -> None:
+        cache_key = (sig, str(wafer_id))
+        stored = self._clone_wafer_record(rec)
+        stored.pop("routing", None)
+        with self._FEATURE_CACHE_LOCK:
+            self._WAFER_RECORD_CACHE[cache_key] = stored
+            self._WAFER_RECORD_CACHE.move_to_end(cache_key)
+            while len(self._WAFER_RECORD_CACHE) > self._MAX_WAFER_CACHE_ENTRIES:
+                self._WAFER_RECORD_CACHE.popitem(last=False)
+
+    def _get_cached_wafer_routing(
+        self, sig: tuple[str, int, int, int, int, int], wafer_id: str
+    ) -> list[dict[str, Any]] | None:
+        cache_key = (sig, str(wafer_id))
+        with self._FEATURE_CACHE_LOCK:
+            cached = self._WAFER_ROUTING_CACHE.get(cache_key)
+            if cached is None:
+                return None
+            self._WAFER_ROUTING_CACHE.move_to_end(cache_key)
+            return [dict(r) for r in cached]
+
+    def _put_cached_wafer_routing(
+        self, sig: tuple[str, int, int, int, int, int], wafer_id: str, routing: list[dict[str, Any]]
+    ) -> None:
+        if not routing:
+            return
+        cache_key = (sig, str(wafer_id))
+        stored = [dict(r) for r in routing]
+        with self._FEATURE_CACHE_LOCK:
+            self._WAFER_ROUTING_CACHE[cache_key] = stored
+            self._WAFER_ROUTING_CACHE.move_to_end(cache_key)
+            while len(self._WAFER_ROUTING_CACHE) > self._MAX_WAFER_CACHE_ENTRIES:
+                self._WAFER_ROUTING_CACHE.popitem(last=False)
+
+    def _get_cached_lot_commonality(
+        self, sig: tuple[str, int, int, int, int, int], lot_id: str, top_k: int
+    ) -> dict[str, Any] | None:
+        cache_key = (sig, str(lot_id), int(top_k))
+        with self._FEATURE_CACHE_LOCK:
+            cached = self._LOT_COMMONALITY_CACHE.get(cache_key)
+            if cached is None:
+                return None
+            self._LOT_COMMONALITY_CACHE.move_to_end(cache_key)
+            return self._clone_commonality_result(cached)
+
+    def _put_cached_lot_commonality(
+        self, sig: tuple[str, int, int, int, int, int], lot_id: str, top_k: int, result: dict[str, Any]
+    ) -> None:
+        if int(result.get("total_wafers") or 0) <= 0:
+            return
+        cache_key = (sig, str(lot_id), int(top_k))
+        stored = self._clone_commonality_result(result)
+        with self._FEATURE_CACHE_LOCK:
+            self._LOT_COMMONALITY_CACHE[cache_key] = stored
+            self._LOT_COMMONALITY_CACHE.move_to_end(cache_key)
+            while len(self._LOT_COMMONALITY_CACHE) > self._MAX_METADATA_CACHE_ENTRIES:
+                self._LOT_COMMONALITY_CACHE.popitem(last=False)
+
     def get_wafer_record(self, wafer_id: str) -> dict[str, Any] | None:
+        sig = self._db_file_signature()
+        cached = self._get_cached_wafer_record(sig, wafer_id)
+        if cached is not None:
+            return cached
+
         sql = """
         SELECT
             wafer_id, lot_id, slot_no, product_code, yield_pct,
@@ -269,10 +377,19 @@ class YmsDuckDBStore:
             row = conn.execute(sql, [wafer_id]).fetchone()
             if row is None:
                 return None
-            return self._parse_wafer_row(row)
+            rec = self._parse_wafer_row(row)
+        self._put_cached_wafer_record(sig, wafer_id, rec)
+        return self._clone_wafer_record(rec)
 
     def get_wafer_detail_with_routing(self, wafer_id: str) -> dict[str, Any] | None:
-        """Fetch wafer record and MES routing in a single read-only DuckDB connection."""
+        """Fetch wafer record and MES routing with mtime-keyed bounded caching (single cold connection)."""
+        sig = self._db_file_signature()
+        cached_rec = self._get_cached_wafer_record(sig, wafer_id)
+        cached_routing = self._get_cached_wafer_routing(sig, wafer_id)
+        if cached_rec is not None and cached_routing is not None:
+            cached_rec["routing"] = cached_routing
+            return cached_rec
+
         wafer_sql = """
         SELECT
             wafer_id, lot_id, slot_no, product_code, yield_pct,
@@ -288,14 +405,28 @@ class YmsDuckDBStore:
         ORDER BY step_seq
         """
         with self._connect() as conn:
-            row = conn.execute(wafer_sql, [wafer_id]).fetchone()
-            if row is None:
-                return None
-            rec = self._parse_wafer_row(row)
-            cur = conn.execute(routing_sql, [wafer_id])
-            cols = [d[0] for d in cur.description]
-            rec["routing"] = [dict(zip(cols, r)) for r in cur.fetchall()]
-            return rec
+            if cached_rec is None:
+                row = conn.execute(wafer_sql, [wafer_id]).fetchone()
+                if row is None:
+                    return None
+                rec = self._parse_wafer_row(row)
+            else:
+                rec = cached_rec
+            if cached_routing is None:
+                cur = conn.execute(routing_sql, [wafer_id])
+                cols = [d[0] for d in cur.description]
+                routing = [dict(zip(cols, r)) for r in cur.fetchall()]
+            else:
+                routing = cached_routing
+
+        if cached_rec is None:
+            self._put_cached_wafer_record(sig, wafer_id, rec)
+        if cached_routing is None and routing:
+            self._put_cached_wafer_routing(sig, wafer_id, routing)
+
+        out = self._clone_wafer_record(rec)
+        out["routing"] = [dict(r) for r in routing]
+        return out
 
     def get_wafer_records_batch(self, wafer_ids: list[str]) -> dict[str, dict[str, Any]]:
         """Batch-fetch multiple wafer records in a single read-only DuckDB connection."""
@@ -322,6 +453,11 @@ class YmsDuckDBStore:
         return out
 
     def get_wafer_routing(self, wafer_id: str) -> list[dict[str, Any]]:
+        sig = self._db_file_signature()
+        cached = self._get_cached_wafer_routing(sig, wafer_id)
+        if cached is not None:
+            return cached
+
         sql = """
         SELECT step_seq, step_id, tool_id, chamber_id, recipe_id, process_time
         FROM v_lot_routing
@@ -331,7 +467,10 @@ class YmsDuckDBStore:
         with self._connect() as conn:
             cur = conn.execute(sql, [wafer_id])
             cols = [d[0] for d in cur.description]
-            return [dict(zip(cols, r)) for r in cur.fetchall()]
+            rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+        if rows:
+            self._put_cached_wafer_routing(sig, wafer_id, rows)
+        return [dict(r) for r in rows]
 
     def _db_file_signature(self) -> tuple[str, int, int, int, int, int]:
         if not self.db_path.exists():

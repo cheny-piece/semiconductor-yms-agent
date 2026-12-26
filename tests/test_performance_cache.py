@@ -492,8 +492,10 @@ def test_single_conn_wafer_detail_batch_replay_n_plus_1_and_sqlite_indexes(tmp_p
     from app.vision.onnx_infer import WaferOnnxClassifier
 
     # 1. Single-connection wafer detail + routing & batch wafer fetch
+    YmsDuckDBStore.clear_caches()
     real_ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
     orig_connect = real_ddb._connect
+    YmsDuckDBStore.clear_caches()
     ddb_connects = 0
 
     def _counting_ddb_connect():
@@ -563,6 +565,7 @@ def test_single_conn_wafer_detail_batch_replay_n_plus_1_and_sqlite_indexes(tmp_p
         )
         sdb.submit_review(aid, decision="rejected", rejection_reason="视觉误判")
 
+    YmsDuckDBStore.clear_caches()
     ddb_connects = 0
     orig_list_verified = sdb.list_verified_cases
     orig_list_rejected = sdb.list_rejected_bad_cases
@@ -867,6 +870,7 @@ def test_round55_low_mem_onnx_duckdb_metadata_cache_single_conn_commonality_and_
         return real_orig_connect()
 
     monkeypatch.setattr(real_ddb, "_connect", _counting_real_connect)
+    YmsDuckDBStore.clear_caches()
     merged_comm, merged_routing = run_lot_commonality_with_wafer_routing(
         real_ddb, lot_id="LOT-202612-01", wafer_id="LOT-202612-01-W01", top_k=6
     )
@@ -874,11 +878,12 @@ def test_round55_low_mem_onnx_duckdb_metadata_cache_single_conn_commonality_and_
     assert merged_comm == expected_comm
     assert merged_routing == expected_routing
 
-    # Verify stream_yms_analysis uses single DuckDB connection for commonality + routing
+    # Verify stream_yms_analysis uses single DuckDB connection for cold commonality + routing
     sdb = YmsSqliteStore(tmp_path / "single_session.db")
     cfg = replace(get_settings(), sqlite_path=sdb.db_path, deepseek_api_key="", vision_vlm_enabled=False)
     rec = real_ddb.get_wafer_record("LOT-202612-01-W01")
     assert rec is not None
+    YmsDuckDBStore.clear_caches()
     real_connects = 0
 
     async def _collect_events():
@@ -897,7 +902,7 @@ def test_round55_low_mem_onnx_duckdb_metadata_cache_single_conn_commonality_and_
     events = asyncio.run(_collect_events())
     done_ev = next(e["data"] for e in events if e["event"] == "done")
     assert done_ev["analysis_id"]
-    assert real_connects == 1  # commonality + wafer_routing fetched together in 1 DuckDB connection
+    assert real_connects == 1  # cold commonality + wafer_routing fetched together in 1 DuckDB connection
 
     # 4. SQLite _connect_autocommit PRAGMA parity + single-session /api/yms/analyses & /api/yms/cases + Write->Read-back
     auto_conn = sdb._connect_autocommit()
@@ -943,3 +948,285 @@ def test_round55_low_mem_onnx_duckdb_metadata_cache_single_conn_commonality_and_
     cases_body = cases_resp.json()
     assert cases_body["active_count"] == 1
     assert cases_body["cases"][0]["case_id"] == created_case_id
+
+
+def _create_wafers_and_routing_duckdb(
+    db_path: Path,
+    wafers: list[tuple[str, str, int, float, bool, str]],
+    routing: list[tuple[str, str, int, str, str, str]],
+) -> None:
+    conn = duckdb.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE wafers (
+            wafer_id VARCHAR PRIMARY KEY,
+            lot_id VARCHAR,
+            slot_no INTEGER,
+            product_code VARCHAR,
+            yield_pct DOUBLE,
+            total_dies INTEGER,
+            fail_dies INTEGER,
+            is_abnormal BOOLEAN,
+            true_pattern VARCHAR,
+            is_composite BOOLEAN,
+            created_date VARCHAR,
+            wafer_map_json VARCHAR,
+            feature_vec_json VARCHAR
+        );
+        CREATE TABLE lot_routing (
+            lot_id VARCHAR,
+            wafer_id VARCHAR,
+            step_seq INTEGER,
+            step_id VARCHAR,
+            tool_id VARCHAR,
+            chamber_id VARCHAR,
+            recipe_id VARCHAR,
+            process_time VARCHAR
+        );
+        CREATE VIEW v_wafer_summary AS
+        SELECT wafer_id, lot_id, slot_no, product_code, yield_pct, total_dies, fail_dies,
+               is_abnormal, true_pattern, is_composite, created_date FROM wafers;
+        CREATE VIEW v_lot_routing AS SELECT * FROM lot_routing;
+        """
+    )
+    if wafers:
+        conn.executemany(
+            "INSERT INTO wafers VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                (
+                    wid,
+                    lid,
+                    slot,
+                    "N7_LOGIC_A",
+                    yld,
+                    600,
+                    int(600 * (1 - yld / 100.0)),
+                    abn,
+                    pat,
+                    False,
+                    "2026-12-26",
+                    json.dumps([[1, 2], [2, 1]]),
+                    json.dumps([0.5, 0.25, 0.1]),
+                )
+                for wid, lid, slot, yld, abn, pat in wafers
+            ],
+        )
+    if routing:
+        conn.executemany(
+            "INSERT INTO lot_routing VALUES (?,?,?,?,?,?,?,?)",
+            [
+                (lid, wid, seq, step, tool, ch, "RCP_TEST", "2026-12-26 10:00:00")
+                for lid, wid, seq, step, tool, ch in routing
+            ],
+        )
+    conn.close()
+
+
+def test_round65_p2_16_duckdb_wafer_commonality_caches_and_concurrency(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from app.analytics.commonality import (
+        run_lot_commonality_analysis,
+        run_lot_commonality_with_wafer_routing,
+    )
+
+    YmsDuckDBStore.clear_caches()
+    db_path = tmp_path / "p2_16_wafer_comm_cache.duckdb"
+    wafers = [
+        (f"LOT-C-W{i:02d}", "LOT-C", i, 78.0 if i <= 4 else 98.0, i <= 4, "Edge-Ring" if i <= 4 else "none")
+        for i in range(1, 11)
+    ]
+    routing = [
+        ("LOT-C", f"LOT-C-W{i:02d}", 20, "ETCH_MAIN", "ETCH-03", "CH-B" if i <= 4 else "CH-A")
+        for i in range(1, 11)
+    ]
+    _create_wafers_and_routing_duckdb(db_path, wafers, routing)
+
+    store = YmsDuckDBStore(db_path)
+    orig_connect = store._connect
+    connect_calls = 0
+
+    def _counting_connect():
+        nonlocal connect_calls
+        connect_calls += 1
+        return orig_connect()
+
+    monkeypatch.setattr(store, "_connect", _counting_connect)
+
+    # 1. Happy path + cross-method cache reuse (detail -> record -> routing -> commonality)
+    detail_1 = store.get_wafer_detail_with_routing("LOT-C-W01")
+    assert detail_1 is not None and connect_calls == 1
+    assert detail_1["wafer_id"] == "LOT-C-W01"
+    assert len(detail_1["routing"]) == 1
+
+    # Repeated detail, get_wafer_record, and get_wafer_routing all hit warm cache with 0 DuckDB connects
+    detail_2 = store.get_wafer_detail_with_routing("LOT-C-W01")
+    rec_warm = store.get_wafer_record("LOT-C-W01")
+    routing_warm = store.get_wafer_routing("LOT-C-W01")
+    assert connect_calls == 1
+    assert detail_2 == detail_1
+    assert rec_warm is not None and rec_warm["wafer_id"] == "LOT-C-W01" and "routing" not in rec_warm
+    assert routing_warm == detail_1["routing"]
+
+    # Mutation isolation: mutating nested wafer_map / feature_vec / routing never pollutes cache
+    detail_1["wafer_map"][0][0] = 99
+    detail_1["feature_vec"].append(9.9)
+    detail_1["routing"][0]["tool_id"] = "MUTATED-TOOL"
+    detail_clean = store.get_wafer_detail_with_routing("LOT-C-W01")
+    assert detail_clean is not None
+    assert detail_clean["wafer_map"][0][0] == 1
+    assert detail_clean["feature_vec"] == [0.5, 0.25, 0.1]
+    assert detail_clean["routing"][0]["tool_id"] == "ETCH-03"
+    assert connect_calls == 1
+
+    # Commonality cold read (1 connect) -> warm hit (0 connects) -> combined helper hits BOTH caches (0 connects)
+    comm_1 = run_lot_commonality_analysis(store, lot_id="LOT-C", top_k=6)
+    assert connect_calls == 2
+    assert comm_1["total_wafers"] == 10 and comm_1["suspects"][0]["chamber_id"] == "CH-B"
+    comm_2 = run_lot_commonality_analysis(store, lot_id="LOT-C", top_k=6)
+    assert connect_calls == 2 and comm_2 == comm_1
+
+    comm_combo, routing_combo = run_lot_commonality_with_wafer_routing(
+        store, lot_id="LOT-C", wafer_id="LOT-C-W01", top_k=6
+    )
+    assert connect_calls == 2
+    assert comm_combo == comm_1
+    assert routing_combo == detail_clean["routing"]
+
+    # Mutation isolation on commonality suspects
+    comm_1["suspects"][0]["tool_id"] = "MUTATED-COMM"
+    comm_3 = run_lot_commonality_analysis(store, lot_id="LOT-C", top_k=6)
+    assert comm_3["suspects"][0]["tool_id"] == "ETCH-03"
+    assert connect_calls == 2
+
+    # Partial cache hit: second wafer in same lot reuses cached commonality and only fetches its routing in 1 connect
+    comm_w2, routing_w2 = run_lot_commonality_with_wafer_routing(
+        store, lot_id="LOT-C", wafer_id="LOT-C-W05", top_k=6
+    )
+    assert connect_calls == 3
+    assert comm_w2 == comm_3
+    assert routing_w2[0]["chamber_id"] == "CH-A"
+    # Second call for W05 now hits both caches (0 extra connects)
+    comm_w2_again, routing_w2_again = run_lot_commonality_with_wafer_routing(
+        store, lot_id="LOT-C", wafer_id="LOT-C-W05", top_k=6
+    )
+    assert connect_calls == 3
+    assert comm_w2_again == comm_3 and routing_w2_again == routing_w2
+
+    # 2. Boundary: unknown wafer/lot must not pollute or evict caches
+    rec_keys_before = set(YmsDuckDBStore._WAFER_RECORD_CACHE.keys())
+    rt_keys_before = set(YmsDuckDBStore._WAFER_ROUTING_CACHE.keys())
+    comm_keys_before = set(YmsDuckDBStore._LOT_COMMONALITY_CACHE.keys())
+    assert store.get_wafer_record("NO-SUCH-WAFER") is None
+    assert store.get_wafer_detail_with_routing("NO-SUCH-WAFER") is None
+    assert store.get_wafer_routing("NO-SUCH-WAFER") == []
+    empty_comm = run_lot_commonality_analysis(store, lot_id="NO-SUCH-LOT", top_k=0)
+    assert empty_comm["total_wafers"] == 0 and empty_comm["suspects"] == []
+    assert set(YmsDuckDBStore._WAFER_RECORD_CACHE.keys()) == rec_keys_before
+    assert set(YmsDuckDBStore._WAFER_ROUTING_CACHE.keys()) == rt_keys_before
+    assert set(YmsDuckDBStore._LOT_COMMONALITY_CACHE.keys()) == comm_keys_before
+
+    # 3. Automatic mtime/size cache invalidation when DuckDB changes on disk
+    conn = duckdb.connect(str(db_path))
+    conn.execute("UPDATE wafers SET yield_pct = 71.25 WHERE wafer_id = 'LOT-C-W01'")
+    conn.execute(
+        "INSERT INTO wafers VALUES ('LOT-C-W11', 'LOT-C', 11, 'N7_LOGIC_A', 98.5, 600, 9, FALSE, 'none', FALSE, '2026-12-26', '[[1,1]]', '[0.5, 0.25, 0.1]')"
+    )
+    conn.execute(
+        "INSERT INTO lot_routing VALUES ('LOT-C', 'LOT-C-W11', 20, 'ETCH_MAIN', 'ETCH-03', 'CH-A', 'RCP_TEST', '2026-12-26 10:11:00')"
+    )
+    conn.close()
+
+    refreshed_rec = store.get_wafer_record("LOT-C-W01")
+    assert refreshed_rec is not None and refreshed_rec["yield_pct"] == 71.25
+    refreshed_comm = run_lot_commonality_analysis(store, lot_id="LOT-C", top_k=6)
+    assert refreshed_comm["total_wafers"] == 11
+
+    # 4. Negative: missing DuckDB raises FileNotFoundError and maps to HTTP 503 on API
+    missing_store = YmsDuckDBStore(tmp_path / "missing_p2_16.duckdb")
+    with pytest.raises(FileNotFoundError):
+        missing_store.get_wafer_record("LOT-C-W01")
+    with pytest.raises(FileNotFoundError):
+        missing_store.get_wafer_detail_with_routing("LOT-C-W01")
+    with pytest.raises(FileNotFoundError):
+        run_lot_commonality_analysis(missing_store, lot_id="LOT-C", top_k=6)
+
+    # 5. Bounded LRU eviction & thread-safe concurrent access
+    YmsDuckDBStore.clear_caches()
+    evict_db = tmp_path / "evict_wafer_comm.duckdb"
+    many_wafers = [
+        (f"LOT-E{i // 2:02d}-W{i:03d}", f"LOT-E{i // 2:02d}", i, 95.0, False, "none")
+        for i in range(YmsDuckDBStore._MAX_WAFER_CACHE_ENTRIES + 8)
+    ]
+    many_routing = [
+        (f"LOT-E{i // 2:02d}", f"LOT-E{i // 2:02d}-W{i:03d}", 20, "ETCH_MAIN", "ETCH-03", "CH-A")
+        for i in range(YmsDuckDBStore._MAX_WAFER_CACHE_ENTRIES + 8)
+    ]
+    _create_wafers_and_routing_duckdb(evict_db, many_wafers, many_routing)
+    evict_store = YmsDuckDBStore(evict_db)
+    for wid, lid, *_ in many_wafers:
+        assert evict_store.get_wafer_detail_with_routing(wid) is not None
+        assert run_lot_commonality_analysis(evict_store, lot_id=lid, top_k=6)["total_wafers"] > 0
+    assert len(YmsDuckDBStore._WAFER_RECORD_CACHE) <= YmsDuckDBStore._MAX_WAFER_CACHE_ENTRIES
+    assert len(YmsDuckDBStore._WAFER_ROUTING_CACHE) <= YmsDuckDBStore._MAX_WAFER_CACHE_ENTRIES
+    assert len(YmsDuckDBStore._LOT_COMMONALITY_CACHE) <= YmsDuckDBStore._MAX_METADATA_CACHE_ENTRIES
+
+    YmsDuckDBStore.clear_caches()
+    real_store = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        conc_results = list(
+            pool.map(
+                lambda _i: (
+                    real_store.get_wafer_detail_with_routing("LOT-202612-01-W01"),
+                    run_lot_commonality_with_wafer_routing(
+                        real_store, lot_id="LOT-202612-01", wafer_id="LOT-202612-01-W01", top_k=6
+                    ),
+                ),
+                range(12),
+            )
+        )
+    assert all(item == conc_results[0] for item in conc_results)
+    assert conc_results[0][0] is not None and conc_results[0][1][0]["total_wafers"] > 0
+
+    # 6. End-to-end API contract & Write -> Read-Back closure reusing warm wafer/commonality caches
+    sdb = YmsSqliteStore(tmp_path / "p2_16_e2e.db")
+    cfg = replace(get_settings(), sqlite_path=sdb.db_path, deepseek_api_key="", vision_vlm_enabled=False)
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _c=None: sdb)
+    monkeypatch.setattr(main_mod.YmsDuckDBStore, "from_settings", lambda _c=None: real_store)
+
+    real_orig_connect = real_store._connect
+    api_ddb_connects = 0
+
+    def _count_api_connect():
+        nonlocal api_ddb_connects
+        api_ddb_connects += 1
+        return real_orig_connect()
+
+    monkeypatch.setattr(real_store, "_connect", _count_api_connect)
+    client = TestClient(app)
+
+    w_resp = client.get("/api/yms/wafers/LOT-202612-01-W01")
+    assert w_resp.status_code == 200
+    w_body = w_resp.json()
+    assert w_body["wafer_id"] == "LOT-202612-01-W01" and len(w_body["routing"]) > 0
+    assert api_ddb_connects == 0  # served directly from warm cache populated above
+
+    with client.stream("POST", "/api/yms/analyses/stream", json={"wafer_id": "LOT-202612-01-W01"}) as sse_resp:
+        assert sse_resp.status_code == 200
+        raw_sse = "".join(sse_resp.iter_text())
+    done_line = [
+        line[len("data: ") :]
+        for line in raw_sse.splitlines()
+        if line.startswith("data: ") and '"analysis_id"' in line and '"report"' in line
+    ][-1]
+    done_payload = json.loads(done_line)
+    aid = done_payload["analysis_id"]
+    assert aid and api_ddb_connects == 0  # stream analysis reused warm record + commonality + routing caches
+
+    confirm = client.post(f"/api/yms/analyses/{aid}/review", json={"decision": "confirmed"})
+    assert confirm.status_code == 200
+    cid = confirm.json()["case_id"]
+    assert cid
+    readback = client.get("/api/yms/cases?status=all").json()
+    assert any(c["case_id"] == cid for c in readback["cases"])

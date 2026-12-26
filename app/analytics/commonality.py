@@ -334,12 +334,26 @@ def _compute_lot_commonality(
     }
 
 
+def _try_db_signature(store: YmsDuckDBStore) -> tuple[str, int, int, int, int, int] | None:
+    sig_fn = getattr(store, "_db_file_signature", None)
+    if not callable(sig_fn):
+        return None
+    return sig_fn()
+
+
 def run_lot_commonality_analysis(
     store: YmsDuckDBStore,
     lot_id: str,
     top_k: int = 6,
 ) -> dict[str, Any]:
-    """Run Fisher's exact test with BH-FDR correction and composite dual-chamber unmasking."""
+    """Run Fisher's exact test with BH-FDR correction, composite unmasking, and mtime-keyed caching."""
+    safe_top_k = max(1, int(top_k))
+    sig = _try_db_signature(store)
+    if sig is not None and hasattr(store, "_get_cached_lot_commonality"):
+        cached = store._get_cached_lot_commonality(sig, lot_id, safe_top_k)
+        if cached is not None:
+            return cached
+
     with store._connect() as conn:
         wafer_rows = conn.execute(
             """
@@ -361,7 +375,10 @@ def run_lot_commonality_analysis(
             if wafer_rows
             else []
         )
-    return _compute_lot_commonality(lot_id, wafer_rows, routing_rows, top_k=top_k)
+    result = _compute_lot_commonality(lot_id, wafer_rows, routing_rows, top_k=safe_top_k)
+    if sig is not None and hasattr(store, "_put_cached_lot_commonality"):
+        store._put_cached_lot_commonality(sig, lot_id, safe_top_k, result)
+    return result
 
 
 def run_lot_commonality_with_wafer_routing(
@@ -370,38 +387,63 @@ def run_lot_commonality_with_wafer_routing(
     wafer_id: str,
     top_k: int = 6,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Run lot commonality and fetch a single wafer's full MES routing in one DuckDB connection."""
+    """Run lot commonality and fetch a single wafer's full MES routing with mtime-keyed caching."""
+    safe_top_k = max(1, int(top_k))
+    sig = _try_db_signature(store)
+    cached_comm = (
+        store._get_cached_lot_commonality(sig, lot_id, safe_top_k)
+        if sig is not None and hasattr(store, "_get_cached_lot_commonality")
+        else None
+    )
+    cached_routing = (
+        store._get_cached_wafer_routing(sig, wafer_id)
+        if sig is not None and hasattr(store, "_get_cached_wafer_routing")
+        else None
+    )
+    if cached_comm is not None and cached_routing is not None:
+        return cached_comm, cached_routing
+
+    commonality = cached_comm
+    wafer_routing = cached_routing
     with store._connect() as conn:
-        wafer_rows = conn.execute(
-            """
-            SELECT wafer_id, yield_pct, is_abnormal
-            FROM v_wafer_summary
-            WHERE lot_id = ?
-            """,
-            [lot_id],
-        ).fetchall()
-        routing_rows = (
-            conn.execute(
+        if commonality is None:
+            wafer_rows = conn.execute(
                 """
-                SELECT wafer_id, step_seq, step_id, tool_id, chamber_id
-                FROM v_lot_routing
+                SELECT wafer_id, yield_pct, is_abnormal
+                FROM v_wafer_summary
                 WHERE lot_id = ?
                 """,
                 [lot_id],
             ).fetchall()
-            if wafer_rows
-            else []
-        )
-        cur = conn.execute(
-            """
-            SELECT step_seq, step_id, tool_id, chamber_id, recipe_id, process_time
-            FROM v_lot_routing
-            WHERE wafer_id = ?
-            ORDER BY step_seq
-            """,
-            [wafer_id],
-        )
-        cols = [d[0] for d in cur.description]
-        wafer_routing = [dict(zip(cols, r)) for r in cur.fetchall()]
-    commonality = _compute_lot_commonality(lot_id, wafer_rows, routing_rows, top_k=top_k)
+            routing_rows = (
+                conn.execute(
+                    """
+                    SELECT wafer_id, step_seq, step_id, tool_id, chamber_id
+                    FROM v_lot_routing
+                    WHERE lot_id = ?
+                    """,
+                    [lot_id],
+                ).fetchall()
+                if wafer_rows
+                else []
+            )
+            commonality = _compute_lot_commonality(lot_id, wafer_rows, routing_rows, top_k=safe_top_k)
+        if wafer_routing is None:
+            cur = conn.execute(
+                """
+                SELECT step_seq, step_id, tool_id, chamber_id, recipe_id, process_time
+                FROM v_lot_routing
+                WHERE wafer_id = ?
+                ORDER BY step_seq
+                """,
+                [wafer_id],
+            )
+            cols = [d[0] for d in cur.description]
+            wafer_routing = [dict(zip(cols, r)) for r in cur.fetchall()]
+
+    if cached_comm is None and sig is not None and hasattr(store, "_put_cached_lot_commonality"):
+        store._put_cached_lot_commonality(sig, lot_id, safe_top_k, commonality)
+    if cached_routing is None and wafer_routing and sig is not None and hasattr(store, "_put_cached_wafer_routing"):
+        store._put_cached_wafer_routing(sig, wafer_id, wafer_routing)
+
     return commonality, wafer_routing

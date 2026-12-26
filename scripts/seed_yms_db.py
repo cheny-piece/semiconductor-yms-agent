@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -8,7 +9,7 @@ from typing import Any
 import duckdb
 import numpy as np
 
-from app.config import BASE_DIR
+from app.config import BASE_DIR, _resolve_path
 from app.vision.features import extract_wafer_features
 from app.vision.synthetic import generate_synthetic_wafer
 
@@ -130,6 +131,9 @@ def seed_database(db_path: Path, seed: int = 2026) -> dict[str, Any]:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     if db_path.exists():
         db_path.unlink()
+    wal_path = db_path.with_name(db_path.name + ".wal")
+    if wal_path.exists():
+        wal_path.unlink()
 
     rng = np.random.default_rng(seed)
     real_pools = _load_real_wm811k_pools(BASE_DIR / "data" / "raw" / "wm811k" / "test.pkl")
@@ -352,9 +356,17 @@ def seed_database(db_path: Path, seed: int = 2026) -> dict[str, Any]:
     }
 
 
-def main() -> None:
-    stats = seed_database(BASE_DIR / "data" / "yms_analytics.duckdb")
+def resolve_seed_db_path(raw_path: str | None = None) -> Path:
+    """Resolve target DuckDB path, honoring explicit override or DUCKDB_PATH env var."""
+    candidate = raw_path if (raw_path is not None and raw_path.strip()) else os.getenv("DUCKDB_PATH")
+    return _resolve_path(candidate, "data/yms_analytics.duckdb")
+
+
+def main(db_path: Path | None = None) -> dict[str, Any]:
+    target = db_path if db_path is not None else resolve_seed_db_path()
+    stats = seed_database(target)
     print(json.dumps(stats, ensure_ascii=False, indent=2))
+    return stats
 
 
 if __name__ == "__main__":

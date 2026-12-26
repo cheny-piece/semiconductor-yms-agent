@@ -542,3 +542,82 @@ def test_p2_15_shared_utils_duckdb_bool_bad_cases_strict_json_registry_env_and_d
     readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
     assert "非空结果率" in readme
     assert "83.3%" in readme
+
+
+def test_round65_p2_16_seed_duckdb_path_healthcheck_and_compose_env_file(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import re
+    import urllib.request
+
+    import pytest
+
+    from app.analytics.commonality import run_lot_commonality_analysis
+    from app.analytics.duckdb_store import YmsDuckDBStore
+    from scripts import seed_yms_db
+
+    # 1. seed_yms_db honors DUCKDB_PATH (absolute, relative, and blank/unset fallback)
+    monkeypatch.delenv("DUCKDB_PATH", raising=False)
+    assert seed_yms_db.resolve_seed_db_path() == (PROJECT_ROOT / "data" / "yms_analytics.duckdb")
+
+    monkeypatch.setenv("DUCKDB_PATH", "   ")
+    assert seed_yms_db.resolve_seed_db_path() == (PROJECT_ROOT / "data" / "yms_analytics.duckdb")
+
+    monkeypatch.setenv("DUCKDB_PATH", "data/custom_rel.duckdb")
+    assert seed_yms_db.resolve_seed_db_path() == (PROJECT_ROOT / "data" / "custom_rel.duckdb")
+
+    custom_db = tmp_path / "nested_seed" / "custom_yms.duckdb"
+    monkeypatch.setenv("DUCKDB_PATH", str(custom_db))
+    assert seed_yms_db.resolve_seed_db_path() == custom_db
+
+    # Write -> Read-Back: running main() seeds the DUCKDB_PATH target and serves valid lots/wafers/commonality
+    monkeypatch.setattr(seed_yms_db, "_load_real_wm811k_pools", lambda _p: {})
+    stats = seed_yms_db.main()
+    assert Path(stats["db_path"]) == custom_db
+    assert custom_db.exists()
+    assert stats["lots"] == 6 and stats["wafers"] == 150
+
+    YmsDuckDBStore.clear_caches()
+    seeded_store = YmsDuckDBStore(custom_db)
+    assert seeded_store.is_ready() is True
+    assert len(seeded_store.list_lots()) == 6
+    comm = run_lot_commonality_analysis(seeded_store, lot_id="LOT-202612-01", top_k=6)
+    assert comm["total_wafers"] == 25 and comm["suspects"][0]["is_significant"] is True
+
+    # 2. Dockerfile HEALTHCHECK validates JSON body status == 'ok' (degraded/invalid must exit non-zero)
+    dockerfile = (PROJECT_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    hc_match = re.search(r'HEALTHCHECK[^\n]*\\\s*\n\s*CMD python -c "(.*)"\s*$', dockerfile, re.MULTILINE)
+    assert hc_match is not None, "Dockerfile HEALTHCHECK python -c command not found"
+    hc_code = hc_match.group(1).replace('\\"', '"')
+    assert "status" in hc_code and "ok" in hc_code
+
+    class _FakeHealthResp:
+        def __init__(self, status: int, body: bytes) -> None:
+            self.status = status
+            self._body = body
+            self.closed = False
+
+        def read(self) -> bytes:
+            return self._body
+
+        def close(self) -> None:
+            self.closed = True
+
+    def _run_healthcheck_with(resp: _FakeHealthResp) -> int:
+        monkeypatch.setattr(urllib.request, "urlopen", lambda url, timeout=3: resp)
+        with pytest.raises(SystemExit) as exc_info:
+            exec(compile(hc_code, "<dockerfile-healthcheck>", "exec"), {})
+        assert resp.closed is True
+        return int(exc_info.value.code)
+
+    assert _run_healthcheck_with(_FakeHealthResp(200, b'{"status":"ok","duckdb_ready":true}')) == 0
+    assert _run_healthcheck_with(_FakeHealthResp(200, b'{"status":"degraded","duckdb_ready":false}')) == 1
+    assert _run_healthcheck_with(_FakeHealthResp(200, b"[]")) == 1
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda url, timeout=3: _FakeHealthResp(200, b"not-json"))
+    with pytest.raises(json.JSONDecodeError):
+        exec(compile(hc_code, "<dockerfile-healthcheck>", "exec"), {})
+
+    # 3. docker-compose.yml marks .env optional via required: false
+    compose = (PROJECT_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert re.search(r"env_file:\s*\n\s*-\s*path:\s*\.env\s*\n\s*required:\s*false", compose) is not None
