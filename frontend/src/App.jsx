@@ -279,6 +279,7 @@ export default function App() {
   const casesAbortRef = useRef(null);
   const doneDataRef = useRef(null);
   doneDataRef.current = doneData;
+  const focusCaseSeqRef = useRef(0);
 
   useEffect(() => {
     return () => {
@@ -1332,6 +1333,13 @@ export default function App() {
               onAnalysisReviewed={handleExternalAnalysisReviewed}
               externalReviewSync={workbenchReviewSync}
               focusCaseTarget={focusCaseTarget}
+              onFocusCaseConsumed={(consumed) =>
+                setFocusCaseTarget((prev) =>
+                  prev && consumed && prev.caseId === consumed.caseId && prev.seq === consumed.seq
+                    ? null
+                    : prev
+                )
+              }
             />
           </div>
 
@@ -1877,7 +1885,11 @@ export default function App() {
                             <button
                               type="button"
                               onClick={() => {
-                                setFocusCaseTarget({ caseId: reviewFeedback.caseId, seq: Date.now() });
+                                focusCaseSeqRef.current += 1;
+                                setFocusCaseTarget({
+                                  caseId: reviewFeedback.caseId,
+                                  seq: focusCaseSeqRef.current,
+                                });
                                 setYmsSubTab("kb_cases");
                                 refreshCases();
                               }}

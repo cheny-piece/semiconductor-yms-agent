@@ -18,7 +18,10 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import { normalizeAnalysisRecord } from "../utils/analysisLocate.js";
+import {
+  normalizeAnalysisRecord,
+  shouldConsumeFocusCaseTarget,
+} from "../utils/analysisLocate.js";
 import { readHttpError } from "../utils/httpError.js";
 
 const KB_QUICK_TAGS = ["Edge-Ring", "Scratch", "Center", "Donut", "聚焦环"];
@@ -65,6 +68,7 @@ export default function YmsCaseKnowledgeView({
   onAnalysisReviewed,
   externalReviewSync,
   focusCaseTarget = null,
+  onFocusCaseConsumed,
 }) {
   const [caseTab, setCaseTab] = useState("active");
   const [caseFilter, setCaseFilter] = useState("");
@@ -115,6 +119,8 @@ export default function YmsCaseKnowledgeView({
   const analysisCardRefs = useRef({});
   const pendingScrollCaseRef = useRef(null);
   const pendingScrollAnalysisRef = useRef(null);
+  const lastConsumedFocusKeyRef = useRef(null);
+  const actionBusyRef = useRef(false);
 
   useEffect(() => {
     return () => {
@@ -376,6 +382,8 @@ export default function YmsCaseKnowledgeView({
 
   const handleRevoke = async (caseId) => {
     if (actionBusy) return;
+    if (actionBusyRef.current) return;
+    actionBusyRef.current = true;
     setActionBusy(true);
     setActionMsg({ text: "", isError: false });
     try {
@@ -398,12 +406,15 @@ export default function YmsCaseKnowledgeView({
     } catch (e) {
       setActionMsg({ text: `作废请求异常：${e.message}`, isError: true });
     } finally {
+      actionBusyRef.current = false;
       setActionBusy(false);
     }
   };
 
   const handleRestore = async (caseId) => {
     if (actionBusy) return;
+    if (actionBusyRef.current) return;
+    actionBusyRef.current = true;
     setActionBusy(true);
     setActionMsg({ text: "", isError: false });
     try {
@@ -421,6 +432,7 @@ export default function YmsCaseKnowledgeView({
     } catch (e) {
       setActionMsg({ text: `恢复请求异常：${e.message}`, isError: true });
     } finally {
+      actionBusyRef.current = false;
       setActionBusy(false);
     }
   };
@@ -597,9 +609,15 @@ export default function YmsCaseKnowledgeView({
   const displayedAnalyses = isPinnedExtra ? [pinnedAnalysis, ...recentAnalyses] : recentAnalyses;
 
   useEffect(() => {
-    if (active && focusCaseTarget?.caseId) {
-      locateCase(focusCaseTarget.caseId);
-    }
+    const decision = shouldConsumeFocusCaseTarget(
+      active,
+      focusCaseTarget,
+      lastConsumedFocusKeyRef.current
+    );
+    if (!decision.shouldConsume) return;
+    lastConsumedFocusKeyRef.current = decision.key;
+    locateCase(focusCaseTarget.caseId);
+    onFocusCaseConsumed?.(focusCaseTarget);
   }, [active, focusCaseTarget]);
 
   useEffect(() => {
@@ -757,7 +775,10 @@ export default function YmsCaseKnowledgeView({
               <button
                 type="button"
                 aria-pressed={caseTab === "active"}
-                onClick={() => setCaseTab("active")}
+                onClick={() => {
+                  pendingScrollCaseRef.current = null;
+                  setCaseTab("active");
+                }}
                 className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold transition ${
                   caseTab === "active"
                     ? "bg-emerald-600 text-white"
@@ -769,7 +790,10 @@ export default function YmsCaseKnowledgeView({
               <button
                 type="button"
                 aria-pressed={caseTab === "revoked"}
-                onClick={() => setCaseTab("revoked")}
+                onClick={() => {
+                  pendingScrollCaseRef.current = null;
+                  setCaseTab("revoked");
+                }}
                 className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold transition ${
                   caseTab === "revoked"
                     ? "bg-slate-700 text-white dark:bg-slate-600"
@@ -798,7 +822,10 @@ export default function YmsCaseKnowledgeView({
             name="yms-case-filter"
             aria-label="筛选 YMS 案例"
             value={caseFilter}
-            onChange={(e) => setCaseFilter(e.target.value)}
+            onChange={(e) => {
+              pendingScrollCaseRef.current = null;
+              setCaseFilter(e.target.value);
+            }}
             placeholder="按案例号 / 缺陷模式 / 机台筛选..."
             className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500"
           />

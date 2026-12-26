@@ -2099,7 +2099,7 @@ def test_round58_perspective_a_e2e_stream_eof_isolated_csv_preview_review_jump_a
         "FDC 分析流提前中断，未收到完整排障结论，请重试。",
         "上传分析流提前中断，未收到完整排障结论，请重试。",
         'setFollowupInput("")',
-        'setErr("")',
+        'setScopedErr("followup", "")',
         "if (fdcCaseBusy) return;",
     ):
         assert token in fdc_view
@@ -3168,6 +3168,322 @@ def test_round71_p1_26_sticky_sidebar_trend_bar_pin_hit_target_and_fdc_empty_arr
     assert pinned_fast == "YMS-R71-FAST"
     assert _run_trend_chart_helper("isBarPinned", [pinned_fast, "YMS-R71-FAST", recent_trend]) is True
     assert _run_trend_chart_helper("resolveActiveBarId", [None, pinned_fast, recent_trend]) == "YMS-R71-FAST"
+
+
+def _run_focus_case_helper(fn_name: str, args: list) -> object:
+    node = _find_node()
+    if not node:
+        pytest.skip("Node.js runtime not found")
+    util_url = (FRONTEND_SRC / "utils" / "analysisLocate.js").resolve().as_uri()
+    script = (
+        f"import * as mod from '{util_url}';"
+        "const fnName = process.argv[1];"
+        "const args = JSON.parse(process.argv[2]);"
+        "console.log(JSON.stringify(mod[fnName](...args)));"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script, fn_name, json.dumps(args)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def _run_fdc_error_state_helper(fn_name: str, args: list) -> object:
+    node = _find_node()
+    if not node:
+        pytest.skip("Node.js runtime not found")
+    util_url = (FRONTEND_SRC / "utils" / "fdcErrorState.js").resolve().as_uri()
+    script = (
+        f"import * as mod from '{util_url}';"
+        "const fnName = process.argv[1];"
+        "const args = JSON.parse(process.argv[2]);"
+        "console.log(JSON.stringify(mod[fnName](...args)));"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script, fn_name, json.dumps(args)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def test_round73_p1_29_stale_focus_case_fdc_scoped_errors_and_revoke_await_lock(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    # 1. Happy path + boundary + negative: shouldConsumeFocusCaseTarget prevents tab re-entry hijack
+    first = _run_focus_case_helper(
+        "shouldConsumeFocusCaseTarget",
+        [True, {"caseId": "CASE-001", "seq": 1}, None],
+    )
+    assert first == {"shouldConsume": True, "key": "CASE-001::1"}
+
+    # Leaving tab (active=False) and returning (active=True) with same focusCaseTarget MUST NOT re-trigger
+    hidden = _run_focus_case_helper(
+        "shouldConsumeFocusCaseTarget",
+        [False, {"caseId": "CASE-001", "seq": 1}, first["key"]],
+    )
+    assert hidden == {"shouldConsume": False, "key": None}
+    reentered = _run_focus_case_helper(
+        "shouldConsumeFocusCaseTarget",
+        [True, {"caseId": "CASE-001", "seq": 1}, first["key"]],
+    )
+    assert reentered == {"shouldConsume": False, "key": "CASE-001::1"}
+
+    # Explicit new jump to the SAME caseId with incremented seq MUST trigger cleanly
+    second_jump = _run_focus_case_helper(
+        "shouldConsumeFocusCaseTarget",
+        [True, {"caseId": "CASE-001", "seq": 2}, first["key"]],
+    )
+    assert second_jump == {"shouldConsume": True, "key": "CASE-001::2"}
+
+    # Legacy target without seq still consumes once and deduplicates on re-entry
+    legacy_first = _run_focus_case_helper(
+        "shouldConsumeFocusCaseTarget",
+        [True, {"caseId": "CASE-LEGACY"}, None],
+    )
+    assert legacy_first == {"shouldConsume": True, "key": "CASE-LEGACY"}
+    legacy_again = _run_focus_case_helper(
+        "shouldConsumeFocusCaseTarget",
+        [True, {"caseId": "CASE-LEGACY"}, legacy_first["key"]],
+    )
+    assert legacy_again == {"shouldConsume": False, "key": "CASE-LEGACY"}
+
+    # Hidden tab before first consumption must defer until active=True
+    deferred = _run_focus_case_helper(
+        "shouldConsumeFocusCaseTarget",
+        [False, {"caseId": "CASE-002", "seq": 3}, None],
+    )
+    assert deferred == {"shouldConsume": False, "key": None}
+
+    # Negative / malformed focusCaseTarget inputs
+    for bad_target in (None, {}, {"caseId": ""}, {"caseId": "   "}, {"caseId": 123}, "CASE-001"):
+        res = _run_focus_case_helper("shouldConsumeFocusCaseTarget", [True, bad_target, None])
+        assert res == {"shouldConsume": False, "key": None}
+
+    # 2. Happy path + boundary + negative: fdcErrorState isolates SSE error from concurrent detail/channel/alarm fetches
+    errs = _run_fdc_error_state_helper("createEmptyFdcErrors", [])
+    assert _run_fdc_error_state_helper("getActiveFdcErrorEntries", [errs]) == []
+
+    # Simulate preset jump race: SSE fails fast -> detail fetch resolves 200 OK later -> SSE error MUST survive
+    errs = _run_fdc_error_state_helper("setScopedFdcError", [errs, "analysis", "FDC SSE 失败：服务繁忙"])
+    errs = _run_fdc_error_state_helper("setScopedFdcError", [errs, "detail", ""])
+    errs = _run_fdc_error_state_helper("setScopedFdcError", [errs, "channel", ""])
+    errs = _run_fdc_error_state_helper("setScopedFdcError", [errs, "alarms", ""])
+    active_entries = _run_fdc_error_state_helper("getActiveFdcErrorEntries", [errs])
+    assert active_entries == [{"scope": "analysis", "message": "FDC SSE 失败：服务繁忙"}]
+
+    # Concurrent alarms + analysis errors coexist independently without overwriting each other
+    errs = _run_fdc_error_state_helper("setScopedFdcError", [errs, "alarms", "无法连接 FDC 服务: 503"])
+    errs = _run_fdc_error_state_helper("setScopedFdcError", [errs, "channel", "加载传感器通道失败: 404"])
+    active_multi = _run_fdc_error_state_helper("getActiveFdcErrorEntries", [errs])
+    assert [e["scope"] for e in active_multi] == ["alarms", "channel", "analysis"]
+
+    # Same-wafer streaming reload clears only detail & channel, keeping analysis & alarms intact
+    errs_same_stream = _run_fdc_error_state_helper("clearScopedFdcErrors", [errs, ["detail", "channel"]])
+    assert [e["scope"] for e in _run_fdc_error_state_helper("getActiveFdcErrorEntries", [errs_same_stream])] == [
+        "alarms",
+        "analysis",
+    ]
+
+    # Switching to another wafer clears wafer-scoped errors while preserving alarms error
+    errs_switched = _run_fdc_error_state_helper(
+        "clearScopedFdcErrors", [errs, ["detail", "channel", "analysis", "followup"]]
+    )
+    assert _run_fdc_error_state_helper("getActiveFdcErrorEntries", [errs_switched]) == [
+        {"scope": "alarms", "message": "无法连接 FDC 服务: 503"}
+    ]
+
+    # Negative / malformed inputs for fdcErrorState
+    assert _run_fdc_error_state_helper("setScopedFdcError", [errs_switched, "unknown_scope", "boom"]) == errs_switched
+    assert _run_fdc_error_state_helper("setScopedFdcError", [None, "analysis", "  SSE 错误  "])["analysis"] == "SSE 错误"
+    assert _run_fdc_error_state_helper("setScopedFdcError", [errs_switched, "alarms", {"bad": 1}])["alarms"] == ""
+    assert _run_fdc_error_state_helper("clearScopedFdcErrors", [errs_switched, []]) == errs_switched
+    assert _run_fdc_error_state_helper("getActiveFdcErrorEntries", [None]) == []
+
+    # 3. Frontend contracts: YmsCaseKnowledgeView, App, and FdcWorkbenchView
+    app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
+    kb_view = (FRONTEND_SRC / "components" / "YmsCaseKnowledgeView.jsx").read_text(encoding="utf-8")
+    fdc_view = (FRONTEND_SRC / "components" / "FdcWorkbenchView.jsx").read_text(encoding="utf-8")
+
+    for token in (
+        "const focusCaseSeqRef = useRef(0);",
+        "focusCaseSeqRef.current += 1;",
+        "onFocusCaseConsumed=",
+    ):
+        assert token in app_jsx
+
+    for token in (
+        "shouldConsumeFocusCaseTarget",
+        "onFocusCaseConsumed",
+        "lastConsumedFocusKeyRef",
+        "actionBusyRef",
+        "lastConsumedFocusKeyRef.current = decision.key;",
+        "onFocusCaseConsumed?.(focusCaseTarget);",
+    ):
+        assert token in kb_view
+    # Manual tab switch and filter input must clear unfulfilled pendingScrollCaseRef
+    assert kb_view.count("pendingScrollCaseRef.current = null;") >= 5
+
+    for token in (
+        'from "../utils/fdcErrorState.js"',
+        "createEmptyFdcErrors",
+        "setScopedFdcError",
+        "clearScopedFdcErrors",
+        "getActiveFdcErrorEntries",
+        "const fdcCaseBusyRef = useRef(false);",
+        "if (fdcCaseBusyRef.current) return;",
+        "fdcCaseBusyRef.current = true;",
+        "fdcCaseBusyRef.current = false;",
+        "data-error-scope={scope}",
+        'scope === "detail" && !detail && selectedWafer',
+        'scope === "alarms"',
+        'aria-label="关闭此错误提示"',
+        'setScopedErr("detail", "")',
+        'setScopedErr("channel", "")',
+        'setScopedErr("alarms", "")',
+        'clearScopedErrs(["analysis", "followup"])',
+        'clearScopedErrs(["detail", "channel", "analysis", "followup"])',
+        "await loadKbAndSettings();",
+    ):
+        assert token in fdc_view
+    # Monolithic shared err state must be completely eliminated from FdcWorkbenchView
+    assert "const [err, setErr]" not in fdc_view
+    assert "setErr(" not in fdc_view
+    # Both handleFdcRevoke and handleFdcRestore MUST await Promise.all([loadKbAndSettings(), ...]) before unlocking
+    assert fdc_view.count("await Promise.all([") >= 2
+    assert fdc_view.count("loadKbAndSettings(),") >= 2
+    assert fdc_view.count("kbSearched ? handleKbSearch(kbQuery) : Promise.resolve()") >= 2
+
+    # 4. Write -> Read-Back closed loop: confirm -> focus jump key -> revoke -> restore read-back (YMS + FDC Hub)
+    db_path = tmp_path / "round73_p1_29.db"
+    sdb = YmsSqliteStore(db_path)
+    sdb.save_analysis(
+        analysis_id="YMS-R73-001",
+        wafer_id="LOT-202612-01-W01",
+        lot_id="LOT-202612-01",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=76.5,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "Round 73 案例跳转一次性消费与 FDC 作废恢复闭环验证",
+            "root_cause_hypotheses": [
+                {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}
+            ],
+            "eight_d_draft": {"d5_corrective_actions": ["更换聚焦环并复测"]},
+            "cited_evidence_ids": ["ONNX-01", "STAT-01"],
+        },
+        trace=[],
+        usage={"llm_calls": 1, "vlm_calls": 0, "total_tokens": 130, "total_latency_ms": 110},
+    )
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+
+    fdc_live_cases: list[dict] = [
+        {
+            "chunk_id": "case-r73-001",
+            "title": "Pressure 闭环震荡排查",
+            "subsystem": "vacuum_pressure",
+            "text": "节流阀响应滞后，清洗阀体后恢复。",
+        }
+    ]
+
+    class _FakeFdcResp:
+        def __init__(self, status_code: int, payload) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.headers = {"content-type": "application/json"}
+            self.content = json.dumps(payload).encode("utf-8")
+            self.text = self.content.decode("utf-8")
+
+        def json(self):
+            return self._payload
+
+    class _FakeFdcAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url: str, headers=None, **kwargs):
+            if url.endswith("/api/knowledge/chunks"):
+                return _FakeFdcResp(200, list(fdc_live_cases))
+            return _FakeFdcResp(404, {"detail": "not found"})
+
+        async def delete(self, url: str, headers=None, **kwargs):
+            cid = url.rsplit("/", 1)[-1]
+            before = len(fdc_live_cases)
+            fdc_live_cases[:] = [c for c in fdc_live_cases if c["chunk_id"] != cid]
+            if len(fdc_live_cases) == before:
+                return _FakeFdcResp(404, {"detail": f"case {cid} not found"})
+            return _FakeFdcResp(200, {"ok": True, "deleted": cid})
+
+        async def post(self, url: str, headers=None, json=None, **kwargs):
+            if url.endswith("/api/knowledge/chunks") and isinstance(json, dict):
+                fdc_live_cases.append(
+                    {
+                        "chunk_id": json.get("chunk_id", "case-r73-001"),
+                        "title": json.get("title", ""),
+                        "subsystem": json.get("subsystem", "vacuum_pressure"),
+                        "text": json.get("body", ""),
+                    }
+                )
+                return _FakeFdcResp(200, {"ok": True, "restored": json.get("chunk_id")})
+            return _FakeFdcResp(404, {"detail": "not found"})
+
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", _FakeFdcAsyncClient)
+    monkeypatch.setattr(
+        main_mod,
+        "get_settings",
+        lambda: SimpleNamespace(
+            fdc_base_url="http://fdc.invalid:8001",
+            fdc_admin_api_key="test-fdc-key",
+            sqlite_path=db_path,
+            duckdb_path=PROJECT_ROOT / "data" / "yms_analytics.duckdb",
+            cors_allow_origins=("*",),
+        ),
+    )
+
+    client = TestClient(app)
+
+    # YMS confirm -> obtain real case_id -> verify one-shot focus target consumption -> revoke/restore read-back
+    conf = client.post("/api/yms/analyses/YMS-R73-001/review", json={"decision": "confirmed"})
+    assert conf.status_code == 200
+    cid = conf.json()["case_id"]
+    assert cid
+    jump_once = _run_focus_case_helper("shouldConsumeFocusCaseTarget", [True, {"caseId": cid, "seq": 1}, None])
+    assert jump_once["shouldConsume"] is True
+    assert (
+        _run_focus_case_helper(
+            "shouldConsumeFocusCaseTarget", [True, {"caseId": cid, "seq": 1}, jump_once["key"]]
+        )["shouldConsume"]
+        is False
+    )
+
+    # FDC Hub case revoke -> read-back (now in revoked bucket) -> restore -> read-back (back in active bucket)
+    rev_fdc = client.post("/api/hub/fdc/cases/case-r73-001/revoke", json={"reason": "工艺参数已更新"})
+    assert rev_fdc.status_code == 200
+    after_revoke = client.get("/api/hub/fdc/cases").json()
+    assert after_revoke["fdc_connected"] is True
+    assert all(c["chunk_id"] != "case-r73-001" for c in after_revoke["active"])
+    assert any(c["chunk_id"] == "case-r73-001" for c in after_revoke["revoked"])
+
+    res_fdc = client.post("/api/hub/fdc/cases/case-r73-001/restore")
+    assert res_fdc.status_code == 200
+    after_restore = client.get("/api/hub/fdc/cases").json()
+    assert any(c["chunk_id"] == "case-r73-001" for c in after_restore["active"])
+    assert all(c["chunk_id"] != "case-r73-001" for c in after_restore["revoked"])
+
 
 
 

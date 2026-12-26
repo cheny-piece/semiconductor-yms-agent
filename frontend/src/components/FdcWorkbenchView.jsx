@@ -32,6 +32,12 @@ import { readSseStream } from "../utils/sse.js";
 import { buildLocalFdcCsvPreview } from "../utils/fdcCsvPreview.js";
 import { resolveNextTabIndex } from "../utils/tablistNav.js";
 import {
+  createEmptyFdcErrors,
+  setScopedFdcError,
+  clearScopedFdcErrors,
+  getActiveFdcErrorEntries,
+} from "../utils/fdcErrorState.js";
+import {
   SUBSYSTEM_ZH,
   SHAPE_ZH,
   toFiniteNumber,
@@ -170,7 +176,11 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
   const [stageMsg, setStageMsg] = useState("");
   const [toolTrace, setToolTrace] = useState([]);
   const [analysisResult, setAnalysisResult] = useState(null);
-  const [err, setErr] = useState("");
+  const [errors, setErrors] = useState(() => createEmptyFdcErrors());
+  const setScopedErr = (scope, message) =>
+    setErrors((prev) => setScopedFdcError(prev, scope, message));
+  const clearScopedErrs = (scopes) =>
+    setErrors((prev) => clearScopedFdcErrors(prev, scopes));
 
   const [followupInput, setFollowupInput] = useState("");
   const [followupBusy, setFollowupBusy] = useState(false);
@@ -224,6 +234,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
   const fdcRevokeTriggerRefs = useRef({});
   const fdcRevokeInputRef = useRef(null);
   const fdcTabRefs = useRef([]);
+  const fdcCaseBusyRef = useRef(false);
 
   const abortAnalysisActions = () => {
     if (followupAbortRef.current) {
@@ -297,7 +308,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
     const controller = new AbortController();
     alarmsAbortRef.current = controller;
     setLoading(true);
-    setErr("");
+    setScopedErr("alarms", "");
     fetch("/fdc-proxy/api/alarms", { signal: controller.signal })
       .then(async (r) => {
         if (!r.ok) throw new Error(await readHttpError(r));
@@ -312,7 +323,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
       })
       .catch((e) => {
         if (e.name !== "AbortError" && alarmsAbortRef.current === controller) {
-          setErr(`无法连接 FDC 服务: ${e.message}`);
+          setScopedErr("alarms", `无法连接 FDC 服务: ${e.message}`);
         }
       })
       .finally(() => {
@@ -388,6 +399,8 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
 
   const handleFdcRevoke = async (chunkId) => {
     if (fdcCaseBusy) return;
+    if (fdcCaseBusyRef.current) return;
+    fdcCaseBusyRef.current = true;
     setFdcCaseBusy(true);
     setFdcCaseMsg({ text: "", isError: false });
     try {
@@ -402,20 +415,25 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
           isError: false,
         });
         setFdcRevokeTarget(null);
-        loadKbAndSettings();
-        if (kbSearched) handleKbSearch(kbQuery);
+        await Promise.all([
+          loadKbAndSettings(),
+          kbSearched ? handleKbSearch(kbQuery) : Promise.resolve(),
+        ]);
       } else {
         setFdcCaseMsg({ text: `作废失败：${await readHttpError(r)}`, isError: true });
       }
     } catch (e) {
       setFdcCaseMsg({ text: `作废请求异常：${e.message}`, isError: true });
     } finally {
+      fdcCaseBusyRef.current = false;
       setFdcCaseBusy(false);
     }
   };
 
   const handleFdcRestore = async (chunkId) => {
     if (fdcCaseBusy) return;
+    if (fdcCaseBusyRef.current) return;
+    fdcCaseBusyRef.current = true;
     setFdcCaseBusy(true);
     setFdcCaseMsg({ text: "", isError: false });
     try {
@@ -427,14 +445,17 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
           text: `已将 ${chunkId} 写回 FDC 知识库并热重建索引，恢复生效。`,
           isError: false,
         });
-        loadKbAndSettings();
-        if (kbSearched) handleKbSearch(kbQuery);
+        await Promise.all([
+          loadKbAndSettings(),
+          kbSearched ? handleKbSearch(kbQuery) : Promise.resolve(),
+        ]);
       } else {
         setFdcCaseMsg({ text: `恢复失败：${await readHttpError(r)}`, isError: true });
       }
     } catch (e) {
       setFdcCaseMsg({ text: `恢复请求异常：${e.message}`, isError: true });
     } finally {
+      fdcCaseBusyRef.current = false;
       setFdcCaseBusy(false);
     }
   };
@@ -490,6 +511,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
     setExtraChannel(null);
     setSelectedChannelVar("");
     if (!isSameStreamingWafer) {
+      clearScopedErrs(["detail", "channel", "analysis", "followup"]);
       setAnalysisResult(null);
       setToolTrace([]);
       setFollowups([]);
@@ -497,6 +519,8 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
       setReviewDecision("");
       setPromotedCaseId("");
       setReviewMsg({ text: "", isError: false });
+    } else {
+      clearScopedErrs(["detail", "channel"]);
     }
     fetch(`/fdc-proxy/api/wafers/${encodeURIComponent(selectedWafer)}`, { signal: controller.signal })
       .then(async (r) => {
@@ -507,14 +531,14 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
       })
       .then((d) => {
         if (!controller.signal.aborted) {
-          setErr("");
+          setScopedErr("detail", "");
           setDetail(d);
         }
       })
       .catch((e) => {
         if (e.name !== "AbortError" && !controller.signal.aborted) {
           setDetail(null);
-          setErr(`加载晶圆失败: ${e.message}`);
+          setScopedErr("detail", `加载晶圆失败: ${e.message}`);
         }
       })
       .finally(() => {
@@ -533,10 +557,12 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
     if (!varName) {
       setSelectedChannelVar("");
       setExtraChannel(null);
+      setScopedErr("channel", "");
       return;
     }
     if (!selectedWafer) return;
     setSelectedChannelVar(varName);
+    setScopedErr("channel", "");
     const controller = new AbortController();
     channelAbortRef.current = controller;
     try {
@@ -549,12 +575,12 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
       }
       const channelData = await r.json();
       if (channelAbortRef.current === controller) {
-        setErr("");
+        setScopedErr("channel", "");
         setExtraChannel(channelData);
       }
     } catch (e) {
       if (e.name !== "AbortError" && channelAbortRef.current === controller) {
-        setErr(`加载传感器通道失败: ${e.message}`);
+        setScopedErr("channel", `加载传感器通道失败: ${e.message}`);
       }
     } finally {
       if (channelAbortRef.current === controller) {
@@ -580,7 +606,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
     }
     setStreaming(false);
     setStageMsg("");
-    setErr("已手动中止 FDC 排障请求。");
+    setScopedErr("analysis", "已手动中止 FDC 排障请求。");
   };
 
   const runSseAnalysis = async (waferIdOverride, questionOverride) => {
@@ -601,7 +627,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
     let receivedTerminal = false;
 
     setStreaming(true);
-    setErr("");
+    clearScopedErrs(["analysis", "followup"]);
     setToolTrace([]);
     setAnalysisResult(null);
     setFollowups([]);
@@ -643,22 +669,22 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
             setStageMsg("");
           } else if (evt.stage === "error") {
             receivedTerminal = true;
-            setErr(evt.message || "FDC 流式分析失败");
+            setScopedErr("analysis", evt.message || "FDC 流式分析失败");
             setStageMsg("");
           }
         },
         () => abortRef.current !== controller
       );
       if (abortRef.current === controller && !receivedTerminal) {
-        setErr("FDC 分析流提前中断，未收到完整排障结论，请重试。");
+        setScopedErr("analysis", "FDC 分析流提前中断，未收到完整排障结论，请重试。");
         setStageMsg("");
       }
     } catch (e) {
       if (abortRef.current !== controller) return;
       if (e.name === "AbortError") {
-        setErr("FDC SSE 请求超时（>38s）或已取消，请稍后重试。");
+        setScopedErr("analysis", "FDC SSE 请求超时（>38s）或已取消，请稍后重试。");
       } else {
-        setErr(`FDC SSE 失败：${e.message}`);
+        setScopedErr("analysis", `FDC SSE 失败：${e.message}`);
       }
       setStageMsg("");
     } finally {
@@ -689,13 +715,13 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
     const file = e.target.files?.[0];
     if (!file) return;
     if (file.size > 2 * 1024 * 1024) {
-      setErr("CSV 文件大小超过 2MB 限制，请精简后重试。");
+      setScopedErr("analysis", "CSV 文件大小超过 2MB 限制，请精简后重试。");
       e.target.value = "";
       return;
     }
     const reader = new FileReader();
     reader.onerror = () => {
-      setErr("读取 CSV 文件失败，请检查文件状态后重试。");
+      setScopedErr("analysis", "读取 CSV 文件失败，请检查文件状态后重试。");
     };
     reader.onload = async () => {
       const text = String(reader.result || "");
@@ -747,7 +773,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
           ? `已实时渲染 ${file.name} 曲线，正在流式执行 FDC 检测与排障...`
           : `正在上传 ${file.name} 并执行 FDC 检测与排障...`
       );
-      setErr("");
+      clearScopedErrs(["analysis", "followup"]);
       try {
         const resp = await fetch("/fdc-proxy/api/uploads/analyze/stream", {
           method: "POST",
@@ -813,7 +839,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
             } else if (evt.stage === "error") {
               receivedTerminal = true;
               rollbackUploadPreview();
-              setErr(evt.message || "上传流式分析失败");
+              setScopedErr("analysis", evt.message || "上传流式分析失败");
               setStageMsg("");
             }
           },
@@ -821,14 +847,14 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
         );
         if (abortRef.current === controller && !receivedTerminal) {
           rollbackUploadPreview();
-          setErr("上传分析流提前中断，未收到完整排障结论，请重试。");
+          setScopedErr("analysis", "上传分析流提前中断，未收到完整排障结论，请重试。");
           setStageMsg("");
         }
       } catch (ex) {
         if (abortRef.current !== controller) return;
         rollbackUploadPreview();
-        if (ex.name === "AbortError") setErr("上传分析超时或已中止。");
-        else setErr(`CSV 上传分析失败: ${ex.message}`);
+        if (ex.name === "AbortError") setScopedErr("analysis", "上传分析超时或已中止。");
+        else setScopedErr("analysis", `CSV 上传分析失败: ${ex.message}`);
         setStageMsg("");
       } finally {
         clearTimeout(timeoutId);
@@ -854,7 +880,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
     const controller = new AbortController();
     followupAbortRef.current = controller;
     setFollowupBusy(true);
-    setErr("");
+    setScopedErr("followup", "");
     try {
       const resp = await fetch(`/fdc-proxy/api/analyses/${encodeURIComponent(aid)}/followup`, {
         method: "POST",
@@ -875,7 +901,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
       setFollowupInput("");
     } catch (e) {
       if (e.name === "AbortError" || followupAbortRef.current !== controller) return;
-      setErr(`追问失败: ${e.message}`);
+      setScopedErr("followup", `追问失败: ${e.message}`);
     } finally {
       if (followupAbortRef.current === controller) {
         followupAbortRef.current = null;
@@ -947,7 +973,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
           text: `📌 已成功沉淀至 FDC Case Memory（${createdId}）！`,
           isError: false,
         });
-        loadKbAndSettings();
+        await loadKbAndSettings();
       } else {
         setReviewMsg({ text: `沉淀未通过：${await readHttpError(resp)}`, isError: true });
       }
@@ -1052,6 +1078,7 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
   const svidPct = clampPercent(mod.machine_pct, 0);
   const rfmPct = clampPercent(mod.rfm_pct, 0);
   const oesPct = clampPercent(mod.oes_pct, 0);
+  const activeErrors = getActiveFdcErrorEntries(errors);
 
   return (
     <div className="flex-1 flex flex-col">
@@ -1681,26 +1708,52 @@ export default function FdcWorkbenchView({ isDark, active, targetWaferId, target
             </button>
           </div>
 
-          {err && (
-            <div
-              role="alert"
-              aria-live="assertive"
-              className="mx-3 sm:mx-5 mt-4 p-3 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-300 dark:border-red-500/40 text-xs text-red-700 dark:text-red-200 flex flex-wrap items-center justify-between gap-2"
-            >
-              <span className="flex items-center gap-2">
-                <AlertTriangle className="w-4 h-4 shrink-0" />
-                {err}
-              </span>
-              {!detail && selectedWafer && (
-                <button
-                  type="button"
-                  disabled={detailLoading}
-                  onClick={() => setWaferReloadTick((t) => t + 1)}
-                  className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-red-300 dark:border-red-500/40 text-red-700 dark:text-red-200 text-[11px] font-medium hover:bg-red-100 dark:hover:bg-red-900/40 shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+          {activeErrors.length > 0 && (
+            <div className="mx-3 sm:mx-5 mt-4 space-y-2">
+              {activeErrors.map(({ scope, message }) => (
+                <div
+                  key={scope}
+                  role="alert"
+                  aria-live="assertive"
+                  data-error-scope={scope}
+                  className="p-3 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-300 dark:border-red-500/40 text-xs text-red-700 dark:text-red-200 flex flex-wrap items-center justify-between gap-2"
                 >
-                  {detailLoading ? "加载中..." : "重试加载"}
-                </button>
-              )}
+                  <span className="flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    {message}
+                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {scope === "detail" && !detail && selectedWafer && (
+                      <button
+                        type="button"
+                        disabled={detailLoading}
+                        onClick={() => setWaferReloadTick((t) => t + 1)}
+                        className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-red-300 dark:border-red-500/40 text-red-700 dark:text-red-200 text-[11px] font-medium hover:bg-red-100 dark:hover:bg-red-900/40 shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
+                        {detailLoading ? "加载中..." : "重试加载"}
+                      </button>
+                    )}
+                    {scope === "alarms" && (
+                      <button
+                        type="button"
+                        disabled={loading}
+                        onClick={loadAlarms}
+                        className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-red-300 dark:border-red-500/40 text-red-700 dark:text-red-200 text-[11px] font-medium hover:bg-red-100 dark:hover:bg-red-900/40 shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
+                        {loading ? "重试中..." : "重试连接"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      aria-label="关闭此错误提示"
+                      onClick={() => setScopedErr(scope, "")}
+                      className="px-2 py-1 rounded-lg text-[11px] text-red-700 dark:text-red-200 hover:bg-red-100 dark:hover:bg-red-900/40"
+                    >
+                      关闭
+                    </button>
+                  </div>
+                </div>
+              ))}
             </div>
           )}
 

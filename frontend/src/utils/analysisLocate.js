@@ -33,3 +33,33 @@ export function normalizeAnalysisRecord(rec, linkedCaseId = null) {
     cited_evidence_ids: Array.isArray(rec.cited_evidence_ids) ? rec.cited_evidence_ids : cited,
   };
 }
+
+/**
+ * Build a stable deduplication key for a one-shot focusCaseTarget payload.
+ */
+export function buildFocusCaseKey(target) {
+  if (!target || typeof target !== "object") return null;
+  const rawId = typeof target.caseId === "string" ? target.caseId.trim() : "";
+  if (!rawId) return null;
+  const seq = target.seq;
+  if (seq !== undefined && seq !== null && String(seq).trim() !== "") {
+    return `${rawId}::${String(seq).trim()}`;
+  }
+  return rawId;
+}
+
+/**
+ * Decide whether YmsCaseKnowledgeView should consume focusCaseTarget.
+ * Prevents Keep-Alive tab re-entry (active: false -> true) from re-running
+ * locateCase on a previously consumed target and wiping filter/scroll state.
+ */
+export function shouldConsumeFocusCaseTarget(active, target, lastConsumedKey) {
+  if (!active) {
+    return { shouldConsume: false, key: null };
+  }
+  const key = buildFocusCaseKey(target);
+  if (!key || key === lastConsumedKey) {
+    return { shouldConsume: false, key };
+  }
+  return { shouldConsume: true, key };
+}
