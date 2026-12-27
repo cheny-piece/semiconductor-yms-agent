@@ -1,8 +1,14 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Activity, AlertTriangle, ExternalLink, Layers, Link2, Waves, X } from "lucide-react";
+import { Activity, AlertTriangle, BookOpen, ExternalLink, Layers, Link2, Waves, X } from "lucide-react";
 import { readHttpError } from "../utils/httpError.js";
 import { sanitizeWaveformPoints } from "../utils/waveformSanitize.js";
-import { SUBSYSTEM_ZH, SHAPE_ZH, formatFiniteNumber, formatZScore } from "../utils/fdcFormat.js";
+import {
+  SUBSYSTEM_ZH,
+  SHAPE_ZH,
+  formatFiniteNumber,
+  formatZScore,
+  normalizeFdcRelatedCases,
+} from "../utils/fdcFormat.js";
 import { FOCUSABLE_SELECTOR, getNextFocusTrapIndex } from "../utils/focusTrap.js";
 
 function MiniSparkline({ name, points }) {
@@ -141,6 +147,7 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
 
   if (!target) return null;
 
+  const relatedCases = normalizeFdcRelatedCases(data?.related_cases, 3);
   const fdcWaferId = typeof data?.fdc_wafer_id === "string" ? data.fdc_wafer_id.trim() : "";
   const canOpenWithWafer = Boolean(
     !loading && !err && data?.connected && data?.status !== "no_active_alarms" && fdcWaferId
@@ -348,6 +355,49 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
                       <span key={i} className="px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-mono text-[11px]">
                         {s.variable} {s.max_z != null ? `(${formatZScore(s.max_z, 1)})` : ""}
                       </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {relatedCases.length > 0 && (
+                <div>
+                  <div className="font-semibold text-slate-700 dark:text-slate-300 mb-2 flex items-center gap-1.5">
+                    <BookOpen className="w-3.5 h-3.5 text-indigo-500" />
+                    关联 FDC 历史排障案例（FDC-01 召回 · {relatedCases.length} 条）
+                  </div>
+                  <div className="space-y-2">
+                    {relatedCases.map((c) => (
+                      <div
+                        key={c.id}
+                        className="p-2.5 rounded-lg bg-indigo-50/60 dark:bg-indigo-950/25 border border-indigo-200 dark:border-indigo-500/30 space-y-1.5"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-1.5">
+                          <span className="font-semibold text-slate-900 dark:text-slate-100 leading-snug">
+                            {c.title}
+                          </span>
+                          <div className="flex flex-wrap items-center gap-1 shrink-0">
+                            <span className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-500/40 font-mono text-[10px] text-indigo-700 dark:text-indigo-300">
+                              {c.id}
+                            </span>
+                            {c.subsystemLabel && (
+                              <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-[10px] font-medium">
+                                {c.subsystemLabel}
+                              </span>
+                            )}
+                            {c.scoreLabel && (
+                              <span className="text-[10px] font-mono text-emerald-700 dark:text-emerald-300">
+                                {c.scoreLabel}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        {c.summary && (
+                          <p className="text-[11px] leading-relaxed text-slate-700 dark:text-slate-300">
+                            {c.summary}
+                          </p>
+                        )}
+                      </div>
                     ))}
                   </div>
                 </div>

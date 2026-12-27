@@ -44,6 +44,7 @@ import { readSseStream } from "./utils/sse.js";
 import { resolveNextTabIndex } from "./utils/tablistNav.js";
 import { FOCUSABLE_SELECTOR, getNextFocusTrapIndex } from "./utils/focusTrap.js";
 import { extractSimilarWaferMatches, formatToolCallSummary } from "./utils/toolCallSummary.js";
+import { shouldHoldPendingWafer } from "./utils/analysisLocate.js";
 
 const ROUTE_BADGE = {
   onnx_fast_pass: {
@@ -294,6 +295,12 @@ export default function App() {
   const reviewBusyRef = useRef(false);
   const doneDataRef = useRef(null);
   doneDataRef.current = doneData;
+  const lotsRef = useRef([]);
+  lotsRef.current = lots;
+  const selectedLotRef = useRef("");
+  selectedLotRef.current = selectedLot;
+  const wafersRef = useRef([]);
+  wafersRef.current = wafers;
   const focusCaseSeqRef = useRef(0);
 
   useEffect(() => {
@@ -904,9 +911,20 @@ export default function App() {
       const rec = await resp.json();
       if (replayAbortRef.current !== controller) return;
       resetAnalysis();
-      const isDuckDbLot = Boolean(rec.lot_id && lots.some((l) => l.lot_id === rec.lot_id));
+      const curLots = lotsRef.current;
+      const isDuckDbLot = Boolean(rec.lot_id && curLots.some((l) => l.lot_id === rec.lot_id));
       if (isDuckDbLot) {
         pendingWaferRef.current = selectedLot !== rec.lot_id ? rec.wafer_id : null;
+        if (
+          shouldHoldPendingWafer({
+            targetLotId: rec.lot_id,
+            targetWaferId: rec.wafer_id,
+            currentLotId: selectedLotRef.current,
+            currentWafers: wafersRef.current,
+          })
+        ) {
+          pendingWaferRef.current = rec.wafer_id;
+        }
         setSelectedLot(rec.lot_id);
         if (rec.wafer_id) setSelectedWaferId(rec.wafer_id);
         if (
@@ -1014,6 +1032,7 @@ export default function App() {
       }
       const d = await resp.json().catch(() => ({}));
       if (reviewAbortRef.current !== controller) return;
+      const previousStatus = reviewStatus || doneDataRef.current?.status || "pending_review";
       setReviewStatus(decision);
       setDoneData((prev) =>
         prev && prev.analysis_id === aid
@@ -1049,6 +1068,7 @@ export default function App() {
       setWorkbenchReviewSync({
         analysisId: aid,
         decision,
+        previousStatus,
         caseId: d.case_id || null,
         rejectionReason: decision === "rejected" ? rejectReason : null,
         seq: Date.now(),

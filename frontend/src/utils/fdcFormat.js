@@ -4,6 +4,7 @@ export const SUBSYSTEM_ZH = {
   top_rf: "顶部射频子系统",
   tcp_rf: "顶部射频子系统",
   gas_mfc: "气体流量子系统",
+  gas_flow: "气体流量子系统",
   helium_chuck: "氦气背冷卡盘",
   optical_oes: "光学终点/OES",
   rf_match: "射频匹配器",
@@ -151,4 +152,68 @@ export function resolveRecommendedActions(diag) {
     return diag.actions;
   }
   return [];
+}
+
+/**
+ * Normalize FDC-01 related_cases payload for FdcDrawer rendering, filtering
+ * malformed entries, translating known subsystem enums, and truncating long bodies.
+ */
+export function normalizeFdcRelatedCases(rawCases, maxItems = 3, maxBodyChars = 180) {
+  if (!Array.isArray(rawCases) || rawCases.length === 0) {
+    return [];
+  }
+  const limit = Number.isInteger(maxItems) && maxItems > 0 ? maxItems : 3;
+  const bodyLimit = Number.isInteger(maxBodyChars) && maxBodyChars > 20 ? maxBodyChars : 180;
+  const results = [];
+  const seenKeys = new Set();
+
+  for (const item of rawCases) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      continue;
+    }
+    const id = readCleanString(item.chunk_id || item.case_id || item.id);
+    const title = readCleanString(item.title || item.name);
+    const rawSubsystem = readCleanString(item.subsystem);
+    const subsystemLabel = rawSubsystem ? formatSubsystem(rawSubsystem, rawSubsystem) : "";
+    const rawBody = readCleanString(
+      item.body || item.summary || item.text || item.snippet || item.content
+    );
+    const cleanBody = rawBody.replace(/\s+/g, " ").trim();
+    const summary =
+      cleanBody.length > bodyLimit
+        ? `${cleanBody.slice(0, bodyLimit).trimEnd()}…`
+        : cleanBody;
+
+    if (!id && !title && !summary) {
+      continue;
+    }
+
+    const dedupeKey = (id || `${title}|${summary}`).toLowerCase();
+    if (seenKeys.has(dedupeKey)) {
+      continue;
+    }
+    seenKeys.add(dedupeKey);
+
+    const scoreNum = toFiniteNumber(item.score ?? item.similarity, null);
+    let scoreLabel = "";
+    if (scoreNum !== null && scoreNum >= 0) {
+      scoreLabel =
+        scoreNum <= 1
+          ? `相关度 ${Math.round(scoreNum * 100)}%`
+          : `得分 ${formatFiniteNumber(scoreNum, 2)}`;
+    }
+
+    results.push({
+      id: id || `FDC-CASE-${results.length + 1}`,
+      title: title || id || "历史机台排障案例",
+      subsystem: rawSubsystem,
+      subsystemLabel,
+      summary,
+      scoreLabel,
+    });
+    if (results.length >= limit) {
+      break;
+    }
+  }
+  return results;
 }

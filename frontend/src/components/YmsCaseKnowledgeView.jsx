@@ -19,6 +19,7 @@ import {
   XCircle,
 } from "lucide-react";
 import {
+  applyExternalReviewSync,
   normalizeAnalysisRecord,
   shouldConsumeFocusCaseTarget,
 } from "../utils/analysisLocate.js";
@@ -125,6 +126,18 @@ export default function YmsCaseKnowledgeView({
   const actionBusyRef = useRef(false);
   const auditBusyRef = useRef(false);
   const openingAnalysisRef = useRef(false);
+  const recentAnalysesRef = useRef([]);
+  recentAnalysesRef.current = recentAnalyses;
+  const pinnedAnalysisRef = useRef(null);
+  pinnedAnalysisRef.current = pinnedAnalysis;
+  const auditSummaryRef = useRef(null);
+  auditSummaryRef.current = auditSummary;
+  const auditFilterRef = useRef("all");
+  auditFilterRef.current = auditFilter;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const replayOpenRef = useRef(false);
+  replayOpenRef.current = replayOpen;
 
   useEffect(() => {
     return () => {
@@ -365,29 +378,25 @@ export default function YmsCaseKnowledgeView({
 
   useEffect(() => {
     if (!externalReviewSync?.analysisId || !externalReviewSync?.decision) return;
-    const { analysisId, decision, rejectionReason, caseId } = externalReviewSync;
-    setRecentAnalyses((prev) =>
-      prev.map((a) =>
-        a.analysis_id === analysisId
-          ? {
-              ...a,
-              status: decision,
-              rejection_reason: decision === "rejected" ? rejectionReason : null,
-              linked_case_id: decision === "confirmed" ? caseId || a.linked_case_id : null,
-            }
-          : a
-      )
-    );
-    setPinnedAnalysis((prev) =>
-      prev && prev.analysis_id === analysisId
-        ? {
-            ...prev,
-            status: decision,
-            rejection_reason: decision === "rejected" ? rejectionReason : null,
-            linked_case_id: decision === "confirmed" ? caseId || prev.linked_case_id : null,
-          }
-        : prev
-    );
+    const synced = applyExternalReviewSync({
+      recentAnalyses: recentAnalysesRef.current,
+      pinnedAnalysis: pinnedAnalysisRef.current,
+      auditSummary: auditSummaryRef.current,
+      auditFilter: auditFilterRef.current,
+      sync: externalReviewSync,
+    });
+    if (!synced.changed) return;
+    setRecentAnalyses(synced.recentAnalyses);
+    setPinnedAnalysis(synced.pinnedAnalysis);
+    if (synced.auditSummary !== auditSummaryRef.current) {
+      setAuditSummary(synced.auditSummary);
+    }
+    if (activeRef.current && synced.needsReload) {
+      loadRecentAnalyses(auditFilterRef.current);
+      if (replayOpenRef.current) {
+        loadBadCaseReplay();
+      }
+    }
   }, [externalReviewSync]);
 
   const allCases = casesData?.cases || [];

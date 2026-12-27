@@ -63,3 +63,107 @@ export function shouldConsumeFocusCaseTarget(active, target, lastConsumedKey) {
   }
   return { shouldConsume: true, key };
 }
+
+/**
+ * Decide whether App.jsx should hold targetWaferId in pendingWaferRef during
+ * workbench analysis replay so an in-flight /api/yms/lots/{lot}/wafers response
+ * cannot overwrite the selected wafer with the lot's first abnormal wafer.
+ */
+export function shouldHoldPendingWafer({
+  targetLotId,
+  targetWaferId,
+  currentLotId,
+  currentWafers,
+} = {}) {
+  const waferId = typeof targetWaferId === "string" ? targetWaferId.trim() : "";
+  const lotId = typeof targetLotId === "string" ? targetLotId.trim() : "";
+  if (!waferId || !lotId) return false;
+  if (currentLotId !== lotId) return true;
+  if (!Array.isArray(currentWafers) || currentWafers.length === 0) return true;
+  return !currentWafers.some((w) => w && w.wafer_id === waferId);
+}
+
+const REVIEW_SUMMARY_COUNT_KEY = {
+  pending_review: "pending_count",
+  confirmed: "confirmed_count",
+  rejected: "rejected_count",
+  fast_pass: "fast_pass_count",
+};
+
+/**
+ * Synchronize YmsCaseKnowledgeView audit queue list, pinned record, and
+ * auditSummary counts when a review decision is submitted from the YMS workbench.
+ */
+export function applyExternalReviewSync({
+  recentAnalyses = [],
+  pinnedAnalysis = null,
+  auditSummary = null,
+  auditFilter = "all",
+  sync = null,
+} = {}) {
+  const safeRecent = Array.isArray(recentAnalyses) ? recentAnalyses : [];
+  const analysisId = typeof sync?.analysisId === "string" ? sync.analysisId.trim() : "";
+  const decision = typeof sync?.decision === "string" ? sync.decision.trim() : "";
+  if (!analysisId || (decision !== "confirmed" && decision !== "rejected")) {
+    return {
+      changed: false,
+      recentAnalyses: safeRecent,
+      pinnedAnalysis,
+      auditSummary,
+      needsReload: false,
+    };
+  }
+
+  const rejectionReason = decision === "rejected" ? (sync.rejectionReason ?? null) : null;
+  const nextCaseId = decision === "confirmed" ? (sync.caseId || null) : null;
+  const existingInRecent = safeRecent.find((a) => a && a.analysis_id === analysisId);
+  const existingPinned =
+    pinnedAnalysis && pinnedAnalysis.analysis_id === analysisId ? pinnedAnalysis : null;
+  const prevStatus =
+    existingInRecent?.status ||
+    existingPinned?.status ||
+    (typeof sync?.previousStatus === "string" ? sync.previousStatus.trim() : "");
+
+  const patchRecord = (rec) => ({
+    ...rec,
+    status: decision,
+    rejection_reason: rejectionReason,
+    linked_case_id: decision === "confirmed" ? (nextCaseId || rec.linked_case_id || null) : null,
+  });
+
+  let nextRecent = safeRecent.map((a) =>
+    a && a.analysis_id === analysisId ? patchRecord(a) : a
+  );
+  const activeFilter = typeof auditFilter === "string" && auditFilter ? auditFilter : "all";
+  if (activeFilter !== "all") {
+    nextRecent = nextRecent.filter((a) => a && a.status === activeFilter);
+  }
+
+  const nextPinned = existingPinned ? patchRecord(existingPinned) : pinnedAnalysis;
+
+  let nextSummary = auditSummary;
+  if (auditSummary && typeof auditSummary === "object" && !Array.isArray(auditSummary)) {
+    const fromKey = REVIEW_SUMMARY_COUNT_KEY[prevStatus];
+    const toKey = REVIEW_SUMMARY_COUNT_KEY[decision];
+    if (toKey && prevStatus !== decision) {
+      const updated = { ...auditSummary };
+      if (fromKey && Object.prototype.hasOwnProperty.call(updated, fromKey)) {
+        updated[fromKey] = Math.max(0, Number(updated[fromKey] || 0) - 1);
+      }
+      if (Object.prototype.hasOwnProperty.call(updated, toKey)) {
+        updated[toKey] = Math.max(0, Number(updated[toKey] || 0)) + 1;
+      }
+      nextSummary = updated;
+    }
+  }
+
+  const needsReload =
+    activeFilter === "all" || activeFilter === decision || Boolean(existingInRecent);
+  return {
+    changed: true,
+    recentAnalyses: nextRecent,
+    pinnedAnalysis: nextPinned,
+    auditSummary: nextSummary,
+    needsReload,
+  };
+}

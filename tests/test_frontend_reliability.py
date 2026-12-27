@@ -3949,6 +3949,413 @@ def test_round79_perspective_a_tool_summary_contract_async_races_and_sync_locks(
     assert any(it["analysis_id"] == "YMS-R79-001" for it in replay_data["items"])
 
 
+def _run_analysis_locate_helper(fn_name: str, args: list) -> object:
+    node = _find_node()
+    if not node:
+        pytest.skip("Node.js runtime not found")
+    util_url = (FRONTEND_SRC / "utils" / "analysisLocate.js").resolve().as_uri()
+    script = (
+        f"import * as mod from '{util_url}';"
+        "const fnName = process.argv[1];"
+        "const args = JSON.parse(process.argv[2]);"
+        "console.log(JSON.stringify(mod[fnName](...args)));"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script, fn_name, json.dumps(args)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def test_round82_p1_32_replay_pending_wafer_review_sync_and_fdc_related_cases(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import app.hub.fdc_client as fdc_client
+
+    # 1. Happy path + boundary/negative: shouldHoldPendingWafer prevents late wafer-list overwrite
+    assert (
+        _run_analysis_locate_helper(
+            "shouldHoldPendingWafer",
+            [
+                {
+                    "targetLotId": "LOT-202612-01",
+                    "targetWaferId": "LOT-202612-01-W05",
+                    "currentLotId": "LOT-202612-01",
+                    "currentWafers": [],
+                }
+            ],
+        )
+        is True
+    )
+    assert (
+        _run_analysis_locate_helper(
+            "shouldHoldPendingWafer",
+            [
+                {
+                    "targetLotId": "LOT-202612-01",
+                    "targetWaferId": "LOT-202612-01-W05",
+                    "currentLotId": "LOT-202612-01",
+                    "currentWafers": [{"wafer_id": "LOT-202612-02-W01"}],
+                }
+            ],
+        )
+        is True
+    )
+    assert (
+        _run_analysis_locate_helper(
+            "shouldHoldPendingWafer",
+            [
+                {
+                    "targetLotId": "LOT-202612-02",
+                    "targetWaferId": "LOT-202612-02-W03",
+                    "currentLotId": "LOT-202612-01",
+                    "currentWafers": [{"wafer_id": "LOT-202612-02-W03"}],
+                }
+            ],
+        )
+        is True
+    )
+    assert (
+        _run_analysis_locate_helper(
+            "shouldHoldPendingWafer",
+            [
+                {
+                    "targetLotId": "LOT-202612-01",
+                    "targetWaferId": "LOT-202612-01-W05",
+                    "currentLotId": "LOT-202612-01",
+                    "currentWafers": [{"wafer_id": "LOT-202612-01-W01"}, {"wafer_id": "LOT-202612-01-W05"}],
+                }
+            ],
+        )
+        is False
+    )
+    for bad_input in ({}, {"targetLotId": "", "targetWaferId": "W1"}, {"targetLotId": "L1", "targetWaferId": "  "}):
+        assert _run_analysis_locate_helper("shouldHoldPendingWafer", [bad_input]) is False
+
+    # 2. Happy path + boundary + negative: applyExternalReviewSync updates filtered list, pinned item & auditSummary
+    base_summary = {
+        "total_analyses": 5,
+        "pending_count": 2,
+        "confirmed_count": 2,
+        "rejected_count": 1,
+        "fast_pass_count": 0,
+    }
+    base_recent = [
+        {"analysis_id": "YMS-A1", "status": "pending_review", "linked_case_id": None, "rejection_reason": None},
+        {"analysis_id": "YMS-A2", "status": "pending_review", "linked_case_id": None, "rejection_reason": None},
+    ]
+    synced_filtered = _run_analysis_locate_helper(
+        "applyExternalReviewSync",
+        [
+            {
+                "recentAnalyses": base_recent,
+                "pinnedAnalysis": {"analysis_id": "YMS-A1", "status": "pending_review", "linked_case_id": None},
+                "auditSummary": base_summary,
+                "auditFilter": "pending_review",
+                "sync": {"analysisId": "YMS-A1", "decision": "confirmed", "caseId": "CASE-8201"},
+            }
+        ],
+    )
+    assert synced_filtered["changed"] is True
+    assert [a["analysis_id"] for a in synced_filtered["recentAnalyses"]] == ["YMS-A2"]
+    assert synced_filtered["pinnedAnalysis"]["status"] == "confirmed"
+    assert synced_filtered["pinnedAnalysis"]["linked_case_id"] == "CASE-8201"
+    assert synced_filtered["auditSummary"]["pending_count"] == 1
+    assert synced_filtered["auditSummary"]["confirmed_count"] == 3
+    assert synced_filtered["auditSummary"]["total_analyses"] == 5
+
+    # Boundary: idempotent re-confirm must NOT double-increment; zero floor clamped; off-page previousStatus fallback
+    synced_idempotent = _run_analysis_locate_helper(
+        "applyExternalReviewSync",
+        [
+            {
+                "recentAnalyses": [{"analysis_id": "YMS-A1", "status": "confirmed", "linked_case_id": "CASE-8201"}],
+                "auditSummary": base_summary,
+                "auditFilter": "all",
+                "sync": {"analysisId": "YMS-A1", "decision": "confirmed", "caseId": "CASE-8201"},
+            }
+        ],
+    )
+    assert synced_idempotent["auditSummary"] == base_summary
+
+    synced_offpage = _run_analysis_locate_helper(
+        "applyExternalReviewSync",
+        [
+            {
+                "recentAnalyses": [],
+                "auditSummary": {
+                    "total_analyses": 1,
+                    "pending_count": 0,
+                    "confirmed_count": 0,
+                    "rejected_count": 0,
+                    "fast_pass_count": 0,
+                },
+                "auditFilter": "confirmed",
+                "sync": {
+                    "analysisId": "YMS-OFFPAGE",
+                    "decision": "confirmed",
+                    "previousStatus": "pending_review",
+                    "caseId": "CASE-99",
+                },
+            }
+        ],
+    )
+    assert synced_offpage["changed"] is True
+    assert synced_offpage["needsReload"] is True
+    assert synced_offpage["auditSummary"]["pending_count"] == 0
+    assert synced_offpage["auditSummary"]["confirmed_count"] == 1
+
+    # Negative: malformed or unsupported decisions are safely ignored
+    for bad_sync in (None, {}, {"analysisId": "", "decision": "confirmed"}, {"analysisId": "YMS-1", "decision": "fast_pass"}):
+        res_bad = _run_analysis_locate_helper(
+            "applyExternalReviewSync",
+            [{"recentAnalyses": base_recent, "auditSummary": base_summary, "auditFilter": "all", "sync": bad_sync}],
+        )
+        assert res_bad["changed"] is False
+        assert res_bad["auditSummary"] == base_summary
+
+    # 3. Live backend -> frontend contract for /api/hub/fdc/diagnostics related_cases & normalizeFdcRelatedCases
+    long_body = "BCl3 质量流量计漂移导致边缘环异常，建议核查 MFC 零点校准与节流阀开度。" * 8
+
+    class _MockResp:
+        def __init__(self, payload, status_code: int = 200) -> None:
+            self._payload = payload
+            self.status_code = status_code
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self):
+            return self._payload
+
+    class _AsyncCasesMockClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url: str, params=None):
+            if url.endswith("/api/alarms"):
+                return _MockResp(
+                    [
+                        {
+                            "wafer_id": "l3120",
+                            "experiment": "l31",
+                            "chamber_id": "CH-B",
+                            "health_index": 26.5,
+                            "top_variable": "Vat Valve",
+                            "subsystem": "vacuum_pressure",
+                        }
+                    ]
+                )
+            if url.endswith("/api/wafers/l3120"):
+                return _MockResp(
+                    {
+                        "top_contributors": [
+                            {"variable": "Vat Valve", "subsystem": "vacuum_pressure", "step": 4, "z_score": 8.1},
+                            {"variable": "BCl3 Flow", "subsystem": "gas_flow", "step": 4, "z_score": 6.2},
+                        ],
+                        "causal_analysis": {"likely_upstream_roots": ["vacuum_pressure"]},
+                        "multivariate": {"t2": 42.1, "spe": 11.4, "is_mv_anomaly": True},
+                    }
+                )
+            if url.endswith("/api/knowledge/cases"):
+                return _MockResp(
+                    [
+                        "ignore-non-dict",
+                        {
+                            "chunk_id": "case-vat-01",
+                            "title": "Vat Valve 节流阀阶跃漂移案例",
+                            "subsystem": "vacuum_pressure",
+                            "body": long_body,
+                            "score": 0.92,
+                        },
+                        {
+                            "chunk_id": "case-gas-02",
+                            "title": "BCl3 流量波动排查记录",
+                            "subsystem": "gas_flow",
+                            "summary": "检查气体质量流量计与管路压力",
+                            "score": 0.81,
+                        },
+                    ]
+                )
+            raise AssertionError(url)
+
+    monkeypatch.setattr(fdc_client.httpx, "AsyncClient", _AsyncCasesMockClient)
+    client = TestClient(app)
+    diag_resp = client.get(
+        "/api/hub/fdc/diagnostics",
+        params={"step_id": "ETCH_MAIN", "tool_id": "ETCH-02", "chamber_id": "CH-B"},
+    )
+    assert diag_resp.status_code == 200
+    diag_payload = diag_resp.json()
+    assert diag_payload["connected"] is True
+    assert len(diag_payload["related_cases"]) == 2
+
+    normalized_cases = _run_fdc_format_helper("normalizeFdcRelatedCases", [diag_payload["related_cases"], 3])
+    assert len(normalized_cases) == 2
+    assert normalized_cases[0]["id"] == "case-vat-01"
+    assert normalized_cases[0]["subsystemLabel"] == "真空压力子系统"
+    assert normalized_cases[0]["scoreLabel"] == "相关度 92%"
+    assert normalized_cases[0]["summary"].endswith("…")
+    assert normalized_cases[1]["subsystemLabel"] == "气体流量子系统"
+    assert normalized_cases[1]["scoreLabel"] == "相关度 81%"
+
+    # Boundary & negative cases for normalizeFdcRelatedCases
+    assert _run_fdc_format_helper("normalizeFdcRelatedCases", [None]) == []
+    assert _run_fdc_format_helper("normalizeFdcRelatedCases", ["bad"]) == []
+    mixed_norm = _run_fdc_format_helper(
+        "normalizeFdcRelatedCases",
+        [
+            [
+                None,
+                123,
+                [],
+                {},
+                {"chunk_id": "dup-1", "title": "首个案例", "score": 0},
+                {"chunk_id": "dup-1", "title": "重复案例应去重", "score": 0.5},
+                {"chunk_id": "bad-score", "body": "无标题回退编号", "score": "NaN"},
+                {"chunk_id": "gt-one", "title": "BM25得分", "score": 3.456},
+                {"chunk_id": "overflow-4", "title": "超出上限3条"},
+            ],
+            3,
+        ],
+    )
+    assert [c["id"] for c in mixed_norm] == ["dup-1", "bad-score", "gt-one"]
+    assert mixed_norm[0]["scoreLabel"] == "相关度 0%"
+    assert mixed_norm[1]["title"] == "bad-score"
+    assert mixed_norm[1]["scoreLabel"] == ""
+    assert mixed_norm[2]["scoreLabel"] == "得分 3.46"
+
+    # 4. Frontend source contracts across App.jsx, YmsCaseKnowledgeView.jsx, and FdcDrawer.jsx
+    app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
+    kb_view = (FRONTEND_SRC / "components" / "YmsCaseKnowledgeView.jsx").read_text(encoding="utf-8")
+    fdc_drawer = (FRONTEND_SRC / "components" / "FdcDrawer.jsx").read_text(encoding="utf-8")
+
+    for token in (
+        'import { shouldHoldPendingWafer } from "./utils/analysisLocate.js"',
+        "lotsRef",
+        "selectedLotRef",
+        "wafersRef",
+        "shouldHoldPendingWafer({",
+        "previousStatus,",
+    ):
+        assert token in app_jsx
+
+    for token in (
+        "applyExternalReviewSync",
+        "recentAnalysesRef",
+        "pinnedAnalysisRef",
+        "auditSummaryRef",
+        "auditFilterRef",
+        "setAuditSummary(synced.auditSummary)",
+    ):
+        assert token in kb_view
+
+    for token in (
+        "normalizeFdcRelatedCases",
+        "const relatedCases = normalizeFdcRelatedCases(data?.related_cases, 3);",
+        "关联 FDC 历史排障案例（FDC-01 召回",
+        "c.subsystemLabel",
+        "c.scoreLabel",
+    ):
+        assert token in fdc_drawer
+
+    # 5. Write -> Read-Back closed loop: confirm -> verify client sync matches server filtered list & summary -> reject -> verify again
+    db_path = tmp_path / "round82_p1_32.db"
+    sdb = YmsSqliteStore(db_path)
+    sdb.save_analysis(
+        analysis_id="YMS-R82-001",
+        wafer_id="LOT-202612-01-W05",
+        lot_id="LOT-202612-01",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=76.8,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "Round 82 审阅同步与工作台回看闭环回归验证",
+            "root_cause_hypotheses": [
+                {"step_id": "ETCH_MAIN", "tool_id": "ETCH-02", "chamber_id": "CH-B"}
+            ],
+            "eight_d_draft": {"d5_corrective_actions": ["核查聚焦环与节流阀开度"]},
+            "cited_evidence_ids": ["ONNX-01", "STAT-01", "FDC-01"],
+        },
+        trace=[],
+        usage={"llm_calls": 1, "vlm_calls": 0, "total_tokens": 130, "total_latency_ms": 110},
+    )
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+
+    before_pending = client.get("/api/yms/analyses?status=pending_review&limit=20").json()
+    assert len(before_pending["analyses"]) == 1
+    assert before_pending["summary"]["pending_count"] == 1
+    assert before_pending["summary"]["confirmed_count"] == 0
+
+    confirm_resp = client.post("/api/yms/analyses/YMS-R82-001/review", json={"decision": "confirmed"})
+    assert confirm_resp.status_code == 200
+    cid = confirm_resp.json()["case_id"]
+
+    client_after_confirm = _run_analysis_locate_helper(
+        "applyExternalReviewSync",
+        [
+            {
+                "recentAnalyses": before_pending["analyses"],
+                "auditSummary": before_pending["summary"],
+                "auditFilter": "pending_review",
+                "sync": {
+                    "analysisId": "YMS-R82-001",
+                    "decision": "confirmed",
+                    "previousStatus": "pending_review",
+                    "caseId": cid,
+                },
+            }
+        ],
+    )
+    server_after_confirm = client.get("/api/yms/analyses?status=pending_review&limit=20").json()
+    assert client_after_confirm["recentAnalyses"] == server_after_confirm["analyses"] == []
+    assert client_after_confirm["auditSummary"]["pending_count"] == server_after_confirm["summary"]["pending_count"] == 0
+    assert client_after_confirm["auditSummary"]["confirmed_count"] == server_after_confirm["summary"]["confirmed_count"] == 1
+
+    confirmed_list = client.get("/api/yms/analyses?status=confirmed&limit=20").json()
+    assert len(confirmed_list["analyses"]) == 1 and confirmed_list["analyses"][0]["linked_case_id"] == cid
+
+    reject_resp = client.post(
+        "/api/yms/analyses/YMS-R82-001/review",
+        json={"decision": "rejected", "rejection_reason": "视觉误判"},
+    )
+    assert reject_resp.status_code == 200
+
+    client_after_reject = _run_analysis_locate_helper(
+        "applyExternalReviewSync",
+        [
+            {
+                "recentAnalyses": confirmed_list["analyses"],
+                "auditSummary": confirmed_list["summary"],
+                "auditFilter": "confirmed",
+                "sync": {
+                    "analysisId": "YMS-R82-001",
+                    "decision": "rejected",
+                    "previousStatus": "confirmed",
+                    "rejectionReason": "视觉误判",
+                },
+            }
+        ],
+    )
+    server_after_reject = client.get("/api/yms/analyses?status=confirmed&limit=20").json()
+    assert client_after_reject["recentAnalyses"] == server_after_reject["analyses"] == []
+    assert client_after_reject["auditSummary"]["confirmed_count"] == server_after_reject["summary"]["confirmed_count"] == 0
+    assert client_after_reject["auditSummary"]["rejected_count"] == server_after_reject["summary"]["rejected_count"] == 1
+
+
+
 
 
 
