@@ -23,6 +23,7 @@ import {
   normalizeAnalysisRecord,
   shouldConsumeFocusCaseTarget,
 } from "../utils/analysisLocate.js";
+import { resolveLinkedCaseStatus } from "../utils/caseFeedback.js";
 import { readHttpError } from "../utils/httpError.js";
 import { shouldHandleChildEscape } from "../utils/focusTrap.js";
 
@@ -69,6 +70,7 @@ export default function YmsCaseKnowledgeView({
   modalBlocked = false,
   onOpenAnalysisInWorkbench,
   onAnalysisReviewed,
+  onCaseStatusChanged,
   externalReviewSync,
   focusCaseTarget = null,
   onFocusCaseConsumed,
@@ -138,6 +140,10 @@ export default function YmsCaseKnowledgeView({
   activeRef.current = active;
   const replayOpenRef = useRef(false);
   replayOpenRef.current = replayOpen;
+  const kbSearchedRef = useRef(false);
+  kbSearchedRef.current = kbSearched;
+  const kbQueryRef = useRef(kbQuery);
+  kbQueryRef.current = kbQuery;
 
   useEffect(() => {
     return () => {
@@ -431,8 +437,9 @@ export default function YmsCaseKnowledgeView({
           isError: false,
         });
         setRevokeTarget(null);
-        await onRefreshCases();
-        if (kbSearched) await loadKb(kbQuery);
+        onCaseStatusChanged?.(caseId, "revoked");
+        await Promise.all([onRefreshCases(), loadRecentAnalyses(auditFilterRef.current)]);
+        if (kbSearchedRef.current) await loadKb(kbQueryRef.current);
       } else {
         setActionMsg({ text: `作废失败：${await readHttpError(r)}`, isError: true });
       }
@@ -457,8 +464,9 @@ export default function YmsCaseKnowledgeView({
           text: `已恢复案例 ${caseId} 为生效状态，可重新参与 YMS Agent 检索召回。`,
           isError: false,
         });
-        await onRefreshCases();
-        if (kbSearched) await loadKb(kbQuery);
+        onCaseStatusChanged?.(caseId, "active");
+        await Promise.all([onRefreshCases(), loadRecentAnalyses(auditFilterRef.current)]);
+        if (kbSearchedRef.current) await loadKb(kbQueryRef.current);
       } else {
         setActionMsg({ text: `恢复失败：${await readHttpError(r)}`, isError: true });
       }
@@ -528,9 +536,9 @@ export default function YmsCaseKnowledgeView({
           rejectionReason: decision === "rejected" ? rejectReason : null,
         });
         setRejectTargetId(null);
-        await Promise.all([loadRecentAnalyses(auditFilter), onRefreshCases()]);
-        if (kbSearched) await loadKb(kbQuery);
-        if (replayOpen) await loadBadCaseReplay();
+        await Promise.all([loadRecentAnalyses(auditFilterRef.current), onRefreshCases()]);
+        if (kbSearchedRef.current) await loadKb(kbQueryRef.current);
+        if (replayOpenRef.current) await loadBadCaseReplay();
       } else {
         setAuditActionMsg({
           text: `复核提交失败：${await readHttpError(r)}`,
@@ -1505,6 +1513,8 @@ export default function YmsCaseKnowledgeView({
                 const stMeta = AUDIT_STATUS_META[a.status] || AUDIT_STATUS_META.pending_review;
                 const isBusy = auditBusyId === a.analysis_id;
                 const isHistoryPinned = isPinnedExtra && pinnedAnalysis?.analysis_id === a.analysis_id;
+                const linkedCaseStatus = resolveLinkedCaseStatus(a.linked_case_id, allCases);
+                const isLinkedCaseRevoked = linkedCaseStatus === "revoked";
                 return (
                   <div
                     key={a.analysis_id}
@@ -1545,8 +1555,15 @@ export default function YmsCaseKnowledgeView({
                           </span>
                         )}
                         {a.linked_case_id && (
-                          <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300 font-mono text-[10px] font-medium">
+                          <span
+                            className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-medium ${
+                              isLinkedCaseRevoked
+                                ? "bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300"
+                                : "bg-indigo-100 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300"
+                            }`}
+                          >
                             → {a.linked_case_id}
+                            {isLinkedCaseRevoked ? " (已作废)" : ""}
                           </span>
                         )}
                         <span className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${stMeta.cls}`}>
@@ -1600,14 +1617,22 @@ export default function YmsCaseKnowledgeView({
 
                         {a.linked_case_id && (
                           <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-slate-600 dark:text-slate-400">已沉淀案例：</span>
+                            <span className="text-slate-600 dark:text-slate-400">
+                              {isLinkedCaseRevoked ? "关联案例（已作废）：" : "已沉淀案例："}
+                            </span>
                             <button
                               type="button"
                               onClick={() => locateCase(a.linked_case_id)}
-                              className="font-mono font-semibold text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-0.5"
+                              className={`font-mono font-semibold hover:underline flex items-center gap-0.5 ${
+                                isLinkedCaseRevoked
+                                  ? "text-amber-700 dark:text-amber-300"
+                                  : "text-indigo-600 dark:text-indigo-400"
+                              }`}
                             >
                               <Link2 className="w-3 h-3" />
-                              在左侧定位 {a.linked_case_id}
+                              {isLinkedCaseRevoked
+                                ? `在左侧已作废栏查看 ${a.linked_case_id}`
+                                : `在左侧定位 ${a.linked_case_id}`}
                             </button>
                           </div>
                         )}

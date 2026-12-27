@@ -1,14 +1,16 @@
 /**
- * Rehydrate UI diagnostic state (ONNX, VLM, commonality, tool calls) from a persisted analysis trace.
+ * Rehydrate UI diagnostic state (ONNX, VLM, commonality, tool calls, verification events)
+ * from a persisted analysis trace.
  */
 export function extractReplayFromTrace(trace) {
   let classifyData = null;
   let vlmData = null;
   let commonalityData = null;
   const toolCalls = [];
+  const verifyEvents = [];
 
   if (!Array.isArray(trace)) {
-    return { classifyData, vlmData, commonalityData, toolCalls };
+    return { classifyData, vlmData, commonalityData, toolCalls, verifyEvents };
   }
 
   for (const item of trace) {
@@ -23,10 +25,16 @@ export function extractReplayFromTrace(trace) {
       commonalityData = item.data;
     } else if (item.node === "tool_call") {
       toolCalls.push(item.data);
+    } else if (item.node === "verify_grounding" || item.node === "verify") {
+      verifyEvents.push({
+        passed: Boolean(item.data.passed),
+        ...(item.data.attempt != null ? { attempt: item.data.attempt } : {}),
+        errors: Array.isArray(item.data.errors) ? item.data.errors.map((e) => String(e)) : [],
+      });
     }
   }
 
-  return { classifyData, vlmData, commonalityData, toolCalls };
+  return { classifyData, vlmData, commonalityData, toolCalls, verifyEvents };
 }
 
 /**

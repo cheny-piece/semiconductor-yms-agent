@@ -153,6 +153,44 @@ export function applyExternalReviewSync({
       if (Object.prototype.hasOwnProperty.call(updated, toKey)) {
         updated[toKey] = Math.max(0, Number(updated[toKey] || 0)) + 1;
       }
+      const nextConfirmed = Math.max(0, Number(updated.confirmed_count || 0));
+      const nextRejected = Math.max(0, Number(updated.rejected_count || 0));
+      const nextReviewed = nextConfirmed + nextRejected;
+      if (Object.prototype.hasOwnProperty.call(updated, "reviewed_count")) {
+        updated.reviewed_count = nextReviewed;
+      }
+      if (Object.prototype.hasOwnProperty.call(updated, "acceptance_rate_pct")) {
+        updated.acceptance_rate_pct =
+          nextReviewed > 0 ? Number(((nextConfirmed / nextReviewed) * 100).toFixed(1)) : null;
+      }
+      if (Array.isArray(updated.rejection_breakdown)) {
+        const nextBreakdown = updated.rejection_breakdown
+          .filter((item) => item && typeof item === "object")
+          .map((item) => ({ ...item, count: Math.max(0, Number(item.count || 0)) }));
+        const prevReason =
+          prevStatus === "rejected"
+            ? String(existingInRecent?.rejection_reason || existingPinned?.rejection_reason || "未填写原因").trim() ||
+              "未填写原因"
+            : "";
+        if (prevReason) {
+          const prevIdx = nextBreakdown.findIndex((item) => item.reason === prevReason);
+          if (prevIdx >= 0) {
+            nextBreakdown[prevIdx].count = Math.max(0, nextBreakdown[prevIdx].count - 1);
+          }
+        }
+        if (decision === "rejected") {
+          const addReason = String(rejectionReason || "未填写原因").trim() || "未填写原因";
+          const addIdx = nextBreakdown.findIndex((item) => item.reason === addReason);
+          if (addIdx >= 0) {
+            nextBreakdown[addIdx].count += 1;
+          } else {
+            nextBreakdown.push({ reason: addReason, count: 1 });
+          }
+        }
+        updated.rejection_breakdown = nextBreakdown
+          .filter((item) => item.count > 0)
+          .sort((a, b) => b.count - a.count || String(a.reason).localeCompare(String(b.reason)));
+      }
       nextSummary = updated;
     }
   }

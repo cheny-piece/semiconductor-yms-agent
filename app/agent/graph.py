@@ -762,7 +762,9 @@ async def stream_yms_analysis(
                     valid_entities=valid_entities,
                 )
                 if parsed is None and errors:
-                    yield {"event": "verify", "data": {"passed": False, "attempt": 1, "errors": errors}}
+                    verify_evt = {"passed": False, "attempt": 1, "errors": list(errors)}
+                    trace.append({"node": "verify_grounding", "data": verify_evt})
+                    yield {"event": "verify", "data": verify_evt}
                     if not await asyncio.to_thread(
                         sdb.check_and_increment_usage, "llm", cfg.max_daily_llm_calls
                     ):
@@ -818,10 +820,14 @@ async def stream_yms_analysis(
                 if parsed is not None:
                     verified_dict = parsed.model_dump()
                     verified_dict["generation_mode"] = f"deepseek_verified:{cfg.deepseek_model}"
-                    yield {"event": "verify", "data": {"passed": True, "errors": []}}
+                    verify_evt = {"passed": True, "errors": []}
+                    trace.append({"node": "verify_grounding", "data": verify_evt})
+                    yield {"event": "verify", "data": verify_evt}
                 elif not budget_exhausted:
                     fallback_reason = f"verification_failed:{'; '.join(errors[:2])}"
-                    yield {"event": "verify", "data": {"passed": False, "attempt": 2, "errors": errors}}
+                    verify_evt = {"passed": False, "attempt": 2, "errors": list(errors)}
+                    trace.append({"node": "verify_grounding", "data": verify_evt})
+                    yield {"event": "verify", "data": verify_evt}
         except Exception as exc:
             fallback_reason = f"llm_runtime_error:{type(exc).__name__}"
 

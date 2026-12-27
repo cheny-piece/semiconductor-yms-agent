@@ -416,12 +416,14 @@ def test_workbench_trace_replay_dynamic_fdc_tools_and_error_surfacing(tmp_path, 
         "vlmData": None,
         "commonalityData": None,
         "toolCalls": [],
+        "verifyEvents": [],
     }
     assert _run_extract_replay_from_trace([None, {"node": "unknown", "data": {}}, {"node": "tool_call"}]) == {
         "classifyData": None,
         "vlmData": None,
         "commonalityData": None,
         "toolCalls": [],
+        "verifyEvents": [],
     }
 
     # 2. Happy path & Write -> Read-back: persisted trace rehydrates ONNX/VLM/commonality/toolCalls
@@ -2844,6 +2846,7 @@ def test_round69_perspective_a_http_error_422_html_workbench_replay_and_fdc_hitl
 
     # 3. Frontend contracts: App.jsx workbench replay fidelity, visited chamber badge & reload guards
     app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
+    case_feedback_js = (FRONTEND_SRC / "utils" / "caseFeedback.js").read_text(encoding="utf-8")
     for token in (
         "extractWaferRoutingFromTrace",
         "replayedRouting",
@@ -2852,14 +2855,15 @@ def test_round69_perspective_a_http_error_422_html_workbench_replay_and_fdc_hitl
         "reviewFeedback.isRejected",
         "linked_case_id: rec.linked_case_id || null",
         "rejection_reason: rec.rejection_reason || null",
-        "该历史分析已确认并关联生效案例",
-        "该历史分析已驳回标注",
+        "buildReplayReviewFeedback",
         "buildExternalReviewFeedback",
         "const handleExternalAnalysisReviewed = (analysisId, decision, meta = {})",
         "waferDetail?.wafer_id !== selectedWaferId",
         "waferDetail?.wafer_id !== demo.waferId",
     ):
         assert token in app_jsx
+    assert "该历史分析已确认并关联生效案例" in case_feedback_js
+    assert "该历史分析已驳回标注" in case_feedback_js
 
     # 4. Frontend contracts: FdcWorkbenchView.jsx HITL mutual exclusion, persistent state, case jump & stale detail reload
     fdc_view = (FRONTEND_SRC / "components" / "FdcWorkbenchView.jsx").read_text(encoding="utf-8")
@@ -2867,10 +2871,10 @@ def test_round69_perspective_a_http_error_422_html_workbench_replay_and_fdc_hitl
         "const [reviewDecision, setReviewDecision] = useState(\"\");",
         "const [promotedCaseId, setPromotedCaseId] = useState(\"\");",
         "if (reviewBusy || promoteBusy || !aid || reviewDecision === decision) return;",
-        "if (promoteBusy || reviewBusy || !aid || promotedCaseId) return;",
+        'if (promoteBusy || reviewBusy || !aid || promotedCaseId || reviewDecision === "rejected") return;',
         'disabled={reviewBusy || promoteBusy || reviewDecision === "confirmed"}',
         'disabled={reviewBusy || promoteBusy || reviewDecision === "rejected"}',
-        "disabled={promoteBusy || reviewBusy || Boolean(promotedCaseId)}",
+        'disabled={promoteBusy || reviewBusy || Boolean(promotedCaseId) || reviewDecision === "rejected"}',
         "前往 FDC 案例库查看",
         "(!detail || detail.is_local_preview || detail.wafer_id !== wid)",
         "(!detail || detail.is_local_preview || detail.wafer_id !== p.waferId)",
@@ -4524,6 +4528,297 @@ def test_round85_p2_21_wcag_aa_contrast_and_focus_visible_rings(
     cases_after = client.get("/api/yms/cases?status=all").json()
     assert cases_after["active_count"] == 1
     assert any(c["case_id"] == cid for c in cases_after["cases"])
+
+
+def _run_case_feedback_helper(fn_name: str, args: list) -> object:
+    node = _find_node()
+    if not node:
+        pytest.skip("Node.js runtime not found")
+    util_url = (FRONTEND_SRC / "utils" / "caseFeedback.js").resolve().as_uri()
+    script = (
+        f"import * as mod from '{util_url}';"
+        "const fnName = process.argv[1];"
+        "const args = JSON.parse(process.argv[2]);"
+        "console.log(JSON.stringify(mod[fnName](...args)));"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script, fn_name, json.dumps(args)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def test_round88_perspective_a_verify_replay_case_governance_sync_and_fdc_guards(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import asyncio
+    from dataclasses import replace
+    import numpy as np
+    from app.agent import graph as graph_mod
+    from app.analytics.duckdb_store import YmsDuckDBStore
+    from app.config import get_settings
+
+    # 1. Happy path + Write -> Read-Back: verify_grounding events persisted in trace and replayed by traceReplay.js
+    db_path = tmp_path / "round88_perspective_a.db"
+    sdb = YmsSqliteStore(db_path)
+    ddb = YmsDuckDBStore(PROJECT_ROOT / "data" / "yms_analytics.duckdb")
+    cfg = replace(
+        get_settings(),
+        sqlite_path=db_path,
+        deepseek_api_key="test-key",
+        vlm_api_key="",
+        vision_vlm_enabled=False,
+    )
+
+    llm_turn = {"n": 0}
+
+    async def _fake_deepseek_chat(messages, *, settings=None, with_tools=True, json_mode=False):
+        llm_turn["n"] += 1
+        if llm_turn["n"] == 1:
+            # First draft intentionally cites a hallucinated evidence ID to trigger verify retry (attempt 1 fail)
+            bad_draft = {
+                "defect_pattern": "Edge-Ring",
+                "is_composite": False,
+                "severity": "high",
+                "executive_summary": "边缘环异常初稿（含未注册证据 ID）",
+                "root_cause_hypotheses": [
+                    {
+                        "step_id": "ETCH_MAIN",
+                        "tool_id": "ETCH-03",
+                        "chamber_id": "CH-B",
+                        "confidence": 0.9,
+                        "rationale": "共性归因显著指向 ETCH-03 CH-B",
+                        "evidence_ids": ["FAKE-99"],
+                    }
+                ],
+                "eight_d_draft": {
+                    "d2_problem": "边缘环良率下降",
+                    "d3_containment": ["暂停 ETCH-03 CH-B 进片"],
+                    "d4_root_cause": "聚焦环磨损",
+                    "d5_corrective_actions": ["更换聚焦环并复测"],
+                    "d6_verification": ["复测 5 片控片良率恢复至 96% 以上"],
+                },
+                "cited_evidence_ids": ["FAKE-99"],
+            }
+            return {
+                "choices": [{"message": {"content": json.dumps(bad_draft, ensure_ascii=False)}}],
+                "usage": {"prompt_tokens": 80, "completion_tokens": 40, "total_tokens": 120},
+            }
+        # Reflection retry fixes evidence_ids to valid ONNX-01 / STAT-01 (attempt 2 pass)
+        good_draft = {
+            "defect_pattern": "Edge-Ring",
+            "is_composite": False,
+            "severity": "high",
+            "executive_summary": "LOT-202612-01-W01 边缘环异常指向 ETCH-03 CH-B",
+            "root_cause_hypotheses": [
+                {
+                    "step_id": "ETCH_MAIN",
+                    "tool_id": "ETCH-03",
+                    "chamber_id": "CH-B",
+                    "confidence": 0.92,
+                    "rationale": "Fisher 共性归因显著指向 ETCH-03 CH-B",
+                    "evidence_ids": ["ONNX-01", "STAT-01"],
+                }
+            ],
+            "eight_d_draft": {
+                "d2_problem": "边缘环良率下降",
+                "d3_containment": ["隔离 ETCH-03 CH-B"],
+                "d4_root_cause": "刻蚀腔室聚焦环边缘损耗",
+                "d5_corrective_actions": ["更换 ETCH-03 CH-B 聚焦环"],
+                "d6_verification": ["连续监控后续 3 批次边缘环良率"],
+            },
+            "cited_evidence_ids": ["ONNX-01", "STAT-01"],
+        }
+        return {
+            "choices": [{"message": {"content": json.dumps(good_draft, ensure_ascii=False)}}],
+            "usage": {"prompt_tokens": 90, "completion_tokens": 50, "total_tokens": 140},
+        }
+
+    monkeypatch.setattr(graph_mod, "_call_deepseek_chat", _fake_deepseek_chat)
+    rec_wafer = ddb.get_wafer_record("LOT-202612-01-W01")
+    assert rec_wafer is not None
+
+    async def _collect_stream():
+        events = []
+        async for evt in graph_mod.stream_yms_analysis(
+            wafer_map=np.asarray(rec_wafer["wafer_map"], dtype=np.uint8),
+            wafer_id="LOT-202612-01-W01",
+            lot_id="LOT-202612-01",
+            force_deep=True,
+            settings=cfg,
+            duckdb_store=ddb,
+            sqlite_store=sdb,
+        ):
+            events.append(evt)
+        return events
+
+    stream_events = asyncio.run(_collect_stream())
+    done_evts = [e for e in stream_events if e["event"] == "done"]
+    assert len(done_evts) == 1
+    aid = done_evts[0]["data"]["analysis_id"]
+
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+    client = TestClient(app)
+
+    # Read-back full analysis via HTTP and feed persisted trace directly into Node extractReplayFromTrace
+    persisted = client.get(f"/api/yms/analyses/{aid}").json()
+    replayed = _run_extract_replay_from_trace(persisted["trace"])
+    assert len(replayed["verifyEvents"]) == 2
+    assert replayed["verifyEvents"][0]["passed"] is False
+    assert replayed["verifyEvents"][0]["attempt"] == 1
+    assert any("FAKE-99" in err for err in replayed["verifyEvents"][0]["errors"])
+    assert replayed["verifyEvents"][1] == {"passed": True, "errors": []}
+
+    # Boundary: legacy trace without verify_grounding or null/empty trace returns verifyEvents=[]
+    assert _run_extract_replay_from_trace([])["verifyEvents"] == []
+    assert _run_extract_replay_from_trace(None)["verifyEvents"] == []
+    assert _run_extract_replay_from_trace([{"node": "ingest_and_classify", "data": {"top1_label": "Edge-Ring"}}])["verifyEvents"] == []
+
+    # 2. Write -> Read-Back closed loop for linked case revoke/restore status feedback (never misreport revoked as active)
+    conf_resp = client.post(f"/api/yms/analyses/{aid}/review", json={"decision": "confirmed"})
+    assert conf_resp.status_code == 200
+    cid = conf_resp.json()["case_id"]
+    assert cid
+
+    rec_active = client.get(f"/api/yms/analyses/{aid}").json()
+    cases_active = client.get("/api/yms/cases?status=all").json()["cases"]
+    assert _run_case_feedback_helper("resolveLinkedCaseStatus", [cid, cases_active]) == "active"
+    fb_active = _run_case_feedback_helper("buildReplayReviewFeedback", [rec_active, cases_active])
+    assert fb_active["caseId"] == cid
+    assert fb_active["isRevokedCase"] is False
+    assert fb_active["isRejected"] is False
+    assert "生效案例" in fb_active["text"]
+
+    revoke_resp = client.post(f"/api/yms/cases/{cid}/revoke", json={"reason": "工艺参数已更新"})
+    assert revoke_resp.status_code == 200
+    rec_after_revoke = client.get(f"/api/yms/analyses/{aid}").json()
+    cases_after_revoke = client.get("/api/yms/cases?status=all").json()["cases"]
+    assert rec_after_revoke["linked_case_id"] == cid
+    assert _run_case_feedback_helper("resolveLinkedCaseStatus", [cid, cases_after_revoke]) == "revoked"
+    fb_revoked = _run_case_feedback_helper("buildReplayReviewFeedback", [rec_after_revoke, cases_after_revoke])
+    assert fb_revoked["caseId"] == cid
+    assert fb_revoked["isRevokedCase"] is True
+    assert fb_revoked["isRejected"] is True
+    assert "已作废下线" in fb_revoked["text"]
+    assert "生效案例" not in fb_revoked["text"]
+
+    restore_resp = client.post(f"/api/yms/cases/{cid}/restore")
+    assert restore_resp.status_code == 200
+    cases_after_restore = client.get("/api/yms/cases?status=all").json()["cases"]
+    assert _run_case_feedback_helper("resolveLinkedCaseStatus", [cid, cases_after_restore]) == "active"
+
+    # Governance sync banner helpers + boundary/negative inputs
+    sync_rev = _run_case_feedback_helper("buildCaseGovernanceSyncFeedback", [cid, "revoked"])
+    assert sync_rev["isRevokedCase"] is True and cid in sync_rev["text"]
+    sync_act = _run_case_feedback_helper("buildCaseGovernanceSyncFeedback", [cid, "active"])
+    assert sync_act["isRevokedCase"] is False and "恢复生效" in sync_act["text"]
+    assert _run_case_feedback_helper("resolveLinkedCaseStatus", ["", cases_active]) == "unknown"
+    assert _run_case_feedback_helper("resolveLinkedCaseStatus", ["CASE-MISSING", []]) == "unknown"
+    assert _run_case_feedback_helper("buildReplayReviewFeedback", [None, []]) is None
+    assert _run_case_feedback_helper("buildCaseGovernanceSyncFeedback", [cid, "unknown"]) is None
+
+    # 3. applyExternalReviewSync recomputes reviewed_count, acceptance_rate_pct, and rejection_breakdown accurately
+    summary_init = {
+        "total_analyses": 3,
+        "pending_count": 2,
+        "confirmed_count": 1,
+        "rejected_count": 0,
+        "fast_pass_count": 0,
+        "reviewed_count": 1,
+        "acceptance_rate_pct": 100.0,
+        "rejection_breakdown": [],
+    }
+    recent_init = [
+        {"analysis_id": "YMS-S1", "status": "pending_review", "linked_case_id": None, "rejection_reason": None},
+        {"analysis_id": "YMS-S2", "status": "confirmed", "linked_case_id": "CASE-1", "rejection_reason": None},
+    ]
+    # pending -> rejected updates reviewed_count=2, acceptance_rate_pct=50.0, rejection_breakdown=[视觉误判 x1]
+    res_rej = _run_analysis_locate_helper(
+        "applyExternalReviewSync",
+        [
+            {
+                "recentAnalyses": recent_init,
+                "auditSummary": summary_init,
+                "auditFilter": "all",
+                "sync": {
+                    "analysisId": "YMS-S1",
+                    "decision": "rejected",
+                    "previousStatus": "pending_review",
+                    "rejectionReason": "视觉误判",
+                },
+            }
+        ],
+    )
+    assert res_rej["auditSummary"]["reviewed_count"] == 2
+    assert res_rej["auditSummary"]["acceptance_rate_pct"] == 50.0
+    assert res_rej["auditSummary"]["rejection_breakdown"] == [{"reason": "视觉误判", "count": 1}]
+
+    # rejected -> confirmed removes 视觉误判 from rejection_breakdown and restores acceptance_rate_pct=100.0
+    res_reconfirm = _run_analysis_locate_helper(
+        "applyExternalReviewSync",
+        [
+            {
+                "recentAnalyses": res_rej["recentAnalyses"],
+                "auditSummary": res_rej["auditSummary"],
+                "auditFilter": "all",
+                "sync": {
+                    "analysisId": "YMS-S1",
+                    "decision": "confirmed",
+                    "previousStatus": "rejected",
+                    "caseId": "CASE-2",
+                },
+            }
+        ],
+    )
+    assert res_reconfirm["auditSummary"]["reviewed_count"] == 2
+    assert res_reconfirm["auditSummary"]["acceptance_rate_pct"] == 100.0
+    assert res_reconfirm["auditSummary"]["rejection_breakdown"] == []
+
+    # 4. Frontend source contracts across App.jsx, YmsCaseKnowledgeView.jsx, and FdcWorkbenchView.jsx
+    app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
+    kb_view = (FRONTEND_SRC / "components" / "YmsCaseKnowledgeView.jsx").read_text(encoding="utf-8")
+    fdc_view = (FRONTEND_SRC / "components" / "FdcWorkbenchView.jsx").read_text(encoding="utf-8")
+
+    for token in (
+        "buildCaseGovernanceSyncFeedback",
+        "buildReplayReviewFeedback",
+        "selectedWaferIdRef",
+        "waferDetailRef",
+        "casesDataRef",
+        "if (replayed.verifyEvents.length > 0) setVerifyEvents(replayed.verifyEvents);",
+        "onCaseStatusChanged={handleCaseStatusChanged}",
+        "前往案例库查看/恢复",
+    ):
+        assert token in app_jsx
+
+    for token in (
+        "resolveLinkedCaseStatus",
+        "onCaseStatusChanged?.(caseId, \"revoked\")",
+        "onCaseStatusChanged?.(caseId, \"active\")",
+        "kbSearchedRef",
+        "kbQueryRef",
+        "loadRecentAnalyses(auditFilterRef.current)",
+        "isLinkedCaseRevoked",
+        "(已作废)",
+    ):
+        assert token in kb_view
+
+    for token in (
+        "settingsSaveAbortRef",
+        "streamingRef",
+        "analysisResultRef",
+        "uploadedWaferRef",
+        'reviewDecision === "rejected"',
+        "当前分析已驳回，不可沉淀为 FDC 生效案例",
+        "已同步刷新告警列表与审计指标",
+    ):
+        assert token in fdc_view
+
 
 
 

@@ -45,6 +45,10 @@ import { resolveNextTabIndex } from "./utils/tablistNav.js";
 import { FOCUSABLE_SELECTOR, getNextFocusTrapIndex } from "./utils/focusTrap.js";
 import { extractSimilarWaferMatches, formatToolCallSummary } from "./utils/toolCallSummary.js";
 import { shouldHoldPendingWafer } from "./utils/analysisLocate.js";
+import {
+  buildCaseGovernanceSyncFeedback,
+  buildReplayReviewFeedback,
+} from "./utils/caseFeedback.js";
 
 const ROUTE_BADGE = {
   onnx_fast_pass: {
@@ -299,6 +303,12 @@ export default function App() {
   lotsRef.current = lots;
   const selectedLotRef = useRef("");
   selectedLotRef.current = selectedLot;
+  const selectedWaferIdRef = useRef("");
+  selectedWaferIdRef.current = selectedWaferId;
+  const waferDetailRef = useRef(null);
+  waferDetailRef.current = waferDetail;
+  const casesDataRef = useRef({ cases: [], active_count: 0, revoked_count: 0 });
+  casesDataRef.current = casesData;
   const wafersRef = useRef([]);
   wafersRef.current = wafers;
   const focusCaseSeqRef = useRef(0);
@@ -781,6 +791,16 @@ export default function App() {
     pendingWaferRef.current = selectedLot !== demo.lotId ? demo.waferId : null;
     if (!wafers.length) pendingWaferRef.current = demo.waferId;
     if (
+      shouldHoldPendingWafer({
+        targetLotId: demo.lotId,
+        targetWaferId: demo.waferId,
+        currentLotId: selectedLotRef.current,
+        currentWafers: wafersRef.current,
+      })
+    ) {
+      pendingWaferRef.current = demo.waferId;
+    }
+    if (
       selectedWaferId === demo.waferId &&
       (waferDetail?.lot_id === "CUSTOM_UPLOAD" ||
         waferDetail?.wafer_id !== demo.waferId ||
@@ -927,12 +947,14 @@ export default function App() {
         }
         setSelectedLot(rec.lot_id);
         if (rec.wafer_id) setSelectedWaferId(rec.wafer_id);
+        const curWaferId = selectedWaferIdRef.current;
+        const curDetail = waferDetailRef.current;
         if (
           rec.wafer_id &&
-          selectedWaferId === rec.wafer_id &&
-          (waferDetail?.lot_id === "CUSTOM_UPLOAD" ||
-            waferDetail?.wafer_id !== rec.wafer_id ||
-            !waferDetail?.wafer_map)
+          curWaferId === rec.wafer_id &&
+          (curDetail?.lot_id === "CUSTOM_UPLOAD" ||
+            curDetail?.wafer_id !== rec.wafer_id ||
+            !curDetail?.wafer_map)
         ) {
           setWaferReloadTick((t) => t + 1);
         }
@@ -960,6 +982,7 @@ export default function App() {
         setReplayedRouting(replayedSteps);
       }
       if (replayed.toolCalls.length > 0) setToolCalls(replayed.toolCalls);
+      if (replayed.verifyEvents.length > 0) setVerifyEvents(replayed.verifyEvents);
       setDoneData({
         analysis_id: rec.analysis_id,
         wafer_id: rec.wafer_id,
@@ -972,18 +995,9 @@ export default function App() {
         usage: rec.usage,
       });
       setReviewStatus(rec.status || "pending_review");
-      if (rec.status === "confirmed" && rec.linked_case_id) {
-        setReviewFeedback({
-          text: `该历史分析已确认并关联生效案例 ${rec.linked_case_id}。`,
-          caseId: rec.linked_case_id,
-          isRejected: false,
-        });
-      } else if (rec.status === "rejected") {
-        setReviewFeedback({
-          text: `该历史分析已驳回标注（原因：${rec.rejection_reason || "未填写原因"}）。`,
-          caseId: null,
-          isRejected: true,
-        });
+      const replayFb = buildReplayReviewFeedback(rec, casesDataRef.current?.cases);
+      if (replayFb) {
+        setReviewFeedback(replayFb);
       }
       setYmsSubTab("diagnose");
       return { ok: true };
@@ -1124,6 +1138,16 @@ export default function App() {
           }
         : prev
     );
+  };
+
+  const handleCaseStatusChanged = (caseId, nextStatus) => {
+    if (!caseId || (nextStatus !== "revoked" && nextStatus !== "active")) return;
+    if (doneDataRef.current?.linked_case_id === caseId) {
+      const nextFb = buildCaseGovernanceSyncFeedback(caseId, nextStatus);
+      if (nextFb) {
+        setReviewFeedback(nextFb);
+      }
+    }
   };
 
   const report = doneData?.report;
@@ -1426,6 +1450,7 @@ export default function App() {
               modalBlocked={modalOverlayOpen}
               onOpenAnalysisInWorkbench={handleOpenAnalysisInWorkbench}
               onAnalysisReviewed={handleExternalAnalysisReviewed}
+              onCaseStatusChanged={handleCaseStatusChanged}
               externalReviewSync={workbenchReviewSync}
               focusCaseTarget={focusCaseTarget}
               onFocusCaseConsumed={(consumed) =>
@@ -1988,9 +2013,15 @@ export default function App() {
                                 setYmsSubTab("kb_cases");
                                 refreshCases();
                               }}
-                              className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-600 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                              className={`px-2 py-0.5 rounded bg-white dark:bg-slate-900 border text-[11px] font-semibold shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                                reviewFeedback.isRevokedCase
+                                  ? "border-amber-300 dark:border-amber-600 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/40"
+                                  : "border-emerald-300 dark:border-emerald-600 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/40"
+                              }`}
                             >
-                              前往案例库查看 {reviewFeedback.caseId}
+                              {reviewFeedback.isRevokedCase
+                                ? `前往案例库查看/恢复 ${reviewFeedback.caseId}`
+                                : `前往案例库查看 ${reviewFeedback.caseId}`}
                             </button>
                           )}
                         </div>

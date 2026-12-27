@@ -229,6 +229,12 @@ export default function FdcWorkbenchView({
   const pendingUploadRollbackRef = useRef(null);
   const selectedWaferRef = useRef(selectedWafer);
   selectedWaferRef.current = selectedWafer;
+  const streamingRef = useRef(streaming);
+  streamingRef.current = streaming;
+  const analysisResultRef = useRef(analysisResult);
+  analysisResultRef.current = analysisResult;
+  const uploadedWaferRef = useRef(uploadedWafer);
+  uploadedWaferRef.current = uploadedWafer;
   const targetWaferIdRef = useRef(targetWaferId);
   targetWaferIdRef.current = targetWaferId;
   const skipNextWaferResetRef = useRef(null);
@@ -236,6 +242,7 @@ export default function FdcWorkbenchView({
   const channelAbortRef = useRef(null);
   const uploadDetailAbortRef = useRef(null);
   const kbSettingsAbortRef = useRef(null);
+  const settingsSaveAbortRef = useRef(null);
   const followupAbortRef = useRef(null);
   const reviewAbortRef = useRef(null);
   const promoteAbortRef = useRef(null);
@@ -276,6 +283,7 @@ export default function FdcWorkbenchView({
       channelAbortRef.current?.abort();
       uploadDetailAbortRef.current?.abort();
       kbSettingsAbortRef.current?.abort();
+      settingsSaveAbortRef.current?.abort();
       followupAbortRef.current?.abort();
       reviewAbortRef.current?.abort();
       promoteAbortRef.current?.abort();
@@ -982,6 +990,7 @@ export default function FdcWorkbenchView({
           text: decision === "confirmed" ? "已提交 EE 确认复核" : "已提交驳回标注",
           isError: false,
         });
+        loadKbAndSettings();
       } else {
         setReviewMsg({ text: `复核失败：${await readHttpError(resp)}`, isError: true });
       }
@@ -999,7 +1008,7 @@ export default function FdcWorkbenchView({
 
   const handlePromoteCase = async () => {
     const aid = analysisResult?.id || analysisResult?.analysis_id;
-    if (promoteBusy || reviewBusy || !aid || promotedCaseId) return;
+    if (promoteBusy || reviewBusy || !aid || promotedCaseId || reviewDecision === "rejected") return;
     if (reviewPromoteBusyRef.current) return;
     reviewPromoteBusyRef.current = true;
     if (promoteAbortRef.current) {
@@ -1077,6 +1086,11 @@ export default function FdcWorkbenchView({
   const applyThresholdPreset = async (mode) => {
     if (settingsBusy) return;
     if (settingsBusyRef.current) return;
+    if (settingsSaveAbortRef.current) {
+      settingsSaveAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    settingsSaveAbortRef.current = controller;
     settingsBusyRef.current = true;
     setSettingsBusy(true);
     setSettingsMsg({ text: "", isError: false });
@@ -1089,21 +1103,43 @@ export default function FdcWorkbenchView({
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
+        signal: controller.signal,
       });
+      if (settingsSaveAbortRef.current !== controller) return;
       if (r.ok) {
-        setFdcSettings(await r.json());
+        const nextSettings = await r.json();
+        if (settingsSaveAbortRef.current !== controller) return;
+        setFdcSettings(nextSettings);
         setSettingsMsg({
-          text: mode === "conservative" ? "已切换为「保守低误报」阈值档位" : "已切换为「标准均衡」阈值档位",
+          text:
+            mode === "conservative"
+              ? "已切换为「保守低误报」阈值档位，已同步刷新告警列表与审计指标。"
+              : "已切换为「标准均衡」阈值档位，已同步刷新告警列表与审计指标。",
           isError: false,
         });
+        loadAlarms();
+        loadKbAndSettings();
+        if (
+          !streamingRef.current &&
+          !analysisResultRef.current &&
+          selectedWaferRef.current &&
+          selectedWaferRef.current !== uploadedWaferRef.current?.wafer_id
+        ) {
+          setWaferReloadTick((t) => t + 1);
+        }
       } else {
         setSettingsMsg({ text: `阈值保存失败：${await readHttpError(r)}`, isError: true });
       }
     } catch (e) {
-      setSettingsMsg({ text: `阈值保存异常：${e.message}`, isError: true });
+      if (e.name !== "AbortError" && settingsSaveAbortRef.current === controller) {
+        setSettingsMsg({ text: `阈值保存异常：${e.message}`, isError: true });
+      }
     } finally {
-      settingsBusyRef.current = false;
-      setSettingsBusy(false);
+      if (settingsSaveAbortRef.current === controller) {
+        settingsSaveAbortRef.current = null;
+        settingsBusyRef.current = false;
+        setSettingsBusy(false);
+      }
     }
   };
 
@@ -2375,7 +2411,14 @@ export default function FdcWorkbenchView({
                         <button
                           type="button"
                           onClick={handlePromoteCase}
-                          disabled={promoteBusy || reviewBusy || Boolean(promotedCaseId)}
+                          disabled={promoteBusy || reviewBusy || Boolean(promotedCaseId) || reviewDecision === "rejected"}
+                          title={
+                            reviewDecision === "rejected"
+                              ? "当前分析已驳回，不可沉淀为 FDC 生效案例"
+                              : promotedCaseId
+                              ? `已沉淀为案例 ${promotedCaseId}`
+                              : "将当前诊断结论沉淀至 FDC Case Memory"
+                          }
                           className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center gap-1"
                         >
                           <Pin className="w-3.5 h-3.5" />
