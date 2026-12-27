@@ -865,26 +865,34 @@ class YmsSqliteStore:
                             (restored_hits, summary_txt, corr_txt, analysis_id, case_id),
                         )
                     else:
-                        case_id = f"CASE-{uuid.uuid4().hex[:6].upper()}"
-                        conn.execute(
-                            """
-                            INSERT INTO verified_cases (
-                                case_id, analysis_id, defect_pattern, root_step, root_tool,
-                                root_chamber, summary, corrective_action, status, hit_count, created_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?)
-                            """,
-                            (
-                                case_id,
-                                analysis_id,
-                                defect_pat,
-                                r_step,
-                                r_tool,
-                                r_chamber,
-                                summary_txt,
-                                corr_txt,
-                                now,
-                            ),
-                        )
+                        for attempt in range(8):
+                            hex_len = 6 if attempt < 6 else 8
+                            candidate_cid = f"CASE-{uuid.uuid4().hex[:hex_len].upper()}"
+                            try:
+                                conn.execute(
+                                    """
+                                    INSERT INTO verified_cases (
+                                        case_id, analysis_id, defect_pattern, root_step, root_tool,
+                                        root_chamber, summary, corrective_action, status, hit_count, created_at
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?)
+                                    """,
+                                    (
+                                        candidate_cid,
+                                        analysis_id,
+                                        defect_pat,
+                                        r_step,
+                                        r_tool,
+                                        r_chamber,
+                                        summary_txt,
+                                        corr_txt,
+                                        now,
+                                    ),
+                                )
+                                case_id = candidate_cid
+                                break
+                            except sqlite3.IntegrityError:
+                                if attempt == 7:
+                                    raise
                         conn.execute(
                             "DELETE FROM verified_case_analyses WHERE analysis_id = ?",
                             (analysis_id,),
@@ -1289,6 +1297,7 @@ class YmsSqliteStore:
             candidate_aids = list(dict.fromkeys(([backing_aid] if backing_aid else []) + linked_aids))
             confirmed_ids: list[str] = []
             rejected_ids: list[str] = []
+            non_confirmed_ids: list[tuple[str, str]] = []
             if candidate_aids:
                 placeholders = ",".join("?" for _ in candidate_aids)
                 ana_rows = conn.execute(
@@ -1301,18 +1310,31 @@ class YmsSqliteStore:
                     candidate_aids,
                 ).fetchall()
                 for ar in ana_rows:
-                    st = str(ar["status"] or "")
+                    st = str(ar["status"] or "").strip()
                     aid_str = str(ar["analysis_id"])
                     if st == "confirmed":
                         confirmed_ids.append(aid_str)
                     elif st == "rejected":
                         rejected_ids.append(aid_str)
-                if not confirmed_ids and rejected_ids:
-                    conn.execute("ROLLBACK")
+                    else:
+                        non_confirmed_ids.append((aid_str, st))
+
+            if not confirmed_ids:
+                conn.execute("ROLLBACK")
+                if rejected_ids:
                     raise ReviewStateError(
                         f"案例 {case_id} 关联的分析 {rejected_ids[0]} 已被人工驳回（已写入避坑记忆 PITFALL-*），"
                         "不允许直接恢复以防记忆污染；请先在审阅队列重新确认该分析。"
                     )
+                if non_confirmed_ids:
+                    bad_aid, bad_st = non_confirmed_ids[0]
+                    raise ReviewStateError(
+                        f"案例 {case_id} 关联的分析 {bad_aid} 当前状态为 {bad_st or 'unknown'}（非 confirmed），"
+                        "不允许直接恢复未经人工确认的案例；请先在审阅队列确认该分析。"
+                    )
+                raise ReviewStateError(
+                    f"案例 {case_id} 缺少已人工确认（confirmed）的底层分析记录，不允许直接恢复以防注入无来源记忆。"
+                )
 
             dup = conn.execute(
                 """
@@ -1340,44 +1362,36 @@ class YmsSqliteStore:
                     f"不允许重复恢复 {case_id} 以防案例库冲突。"
                 )
 
-            if rejected_ids:
-                placeholders = ",".join("?" for _ in rejected_ids)
+            confirmed_set = set(confirmed_ids)
+            stale_linked_ids = [aid for aid in linked_aids if aid not in confirmed_set]
+            if stale_linked_ids:
+                placeholders = ",".join("?" for _ in stale_linked_ids)
                 conn.execute(
                     f"DELETE FROM verified_case_analyses WHERE case_id = ? AND analysis_id IN ({placeholders})",
-                    [case_id, *rejected_ids],
+                    [case_id, *stale_linked_ids],
                 )
-            if confirmed_ids:
-                now_restore = _utc_now()
-                for c_aid in confirmed_ids:
-                    conn.execute(
-                        """
-                        INSERT OR IGNORE INTO verified_case_analyses (case_id, analysis_id, linked_at)
-                        VALUES (?, ?, ?)
-                        """,
-                        (case_id, c_aid, now_restore),
-                    )
-                next_owner = backing_aid if backing_aid in confirmed_ids else confirmed_ids[0]
+            now_restore = _utc_now()
+            for c_aid in confirmed_ids:
                 conn.execute(
                     """
-                    UPDATE verified_cases
-                    SET status = 'active',
-                        revoked_reason = NULL,
-                        revoked_at = NULL,
-                        hit_count = ?,
-                        analysis_id = ?
-                    WHERE case_id = ?
+                    INSERT OR IGNORE INTO verified_case_analyses (case_id, analysis_id, linked_at)
+                    VALUES (?, ?, ?)
                     """,
-                    (max(1, len(confirmed_ids)), next_owner, case_id),
+                    (case_id, c_aid, now_restore),
                 )
-            else:
-                conn.execute(
-                    """
-                    UPDATE verified_cases
-                    SET status = 'active', revoked_reason = NULL, revoked_at = NULL
-                    WHERE case_id = ?
-                    """,
-                    (case_id,),
-                )
+            next_owner = backing_aid if backing_aid in confirmed_set else confirmed_ids[0]
+            conn.execute(
+                """
+                UPDATE verified_cases
+                SET status = 'active',
+                    revoked_reason = NULL,
+                    revoked_at = NULL,
+                    hit_count = ?,
+                    analysis_id = ?
+                WHERE case_id = ?
+                """,
+                (max(1, len(confirmed_ids)), next_owner, case_id),
+            )
             updated = conn.execute("SELECT * FROM verified_cases WHERE case_id = ?", (case_id,)).fetchone()
             conn.execute("COMMIT")
             return dict(updated)

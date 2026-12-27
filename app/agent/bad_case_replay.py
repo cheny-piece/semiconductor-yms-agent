@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 from typing import Any
 
+import duckdb
 import numpy as np
 
 from app.agent.knowledge import (
@@ -115,6 +116,26 @@ def load_bad_cases_jsonl(jsonl_path: Path, limit: int = 200) -> list[dict[str, A
     return items
 
 
+def _probe_duckdb_available(duckdb_store: Any, *, allow_connect_probe: bool) -> bool:
+    """Verify DuckDB availability without adding an extra cold connection when replay will query DuckDB anyway."""
+    db_path = getattr(duckdb_store, "db_path", None)
+    if db_path is not None:
+        try:
+            p = Path(db_path)
+            if not p.is_file() or p.stat().st_size <= 0:
+                return False
+        except OSError:
+            return False
+    if allow_connect_probe:
+        is_ready_fn = getattr(duckdb_store, "is_ready", None)
+        if callable(is_ready_fn):
+            try:
+                return bool(is_ready_fn())
+            except Exception:
+                return False
+    return True
+
+
 def run_bad_case_replay(
     sqlite_store: YmsSqliteStore,
     duckdb_store: YmsDuckDBStore,
@@ -140,25 +161,30 @@ def run_bad_case_replay(
         except FileNotFoundError:
             clf = None
     onnx_available = clf is not None if cases else cfg.onnx_model_path.exists()
-    db_path = getattr(duckdb_store, "db_path", None)
-    duckdb_available = Path(db_path).exists() if db_path is not None else True
+    unique_wids = list(
+        dict.fromkeys(str(bc.get("wafer_id") or "").strip() for bc in cases if str(bc.get("wafer_id") or "").strip())
+    )
+    has_lot_queries = any(
+        (norm_lot := normalize_lot_id(bc.get("lot_id"))) and not is_custom_upload_lot(norm_lot)
+        for bc in cases
+    )
+    will_query_duckdb = bool(unique_wids or has_lot_queries)
+    duckdb_available = _probe_duckdb_available(duckdb_store, allow_connect_probe=not will_query_duckdb)
     lot_cache: dict[str, dict[str, Any]] = {}
     wafer_rec_cache: dict[str, dict[str, Any] | None] = {}
     wafer_pred_cache: dict[str, Any] = {}
 
     # Batch-fetch DuckDB wafer records in a single connection to eliminate N+1 connection churn
     if cases and duckdb_available:
-        unique_wids = list(
-            dict.fromkeys(str(bc.get("wafer_id") or "").strip() for bc in cases if str(bc.get("wafer_id") or "").strip())
-        )
         batch_getter = getattr(duckdb_store, "get_wafer_records_batch", None)
         if unique_wids and callable(batch_getter):
             try:
                 batch_records = batch_getter(unique_wids)
                 for wid in unique_wids:
                     wafer_rec_cache[wid] = batch_records.get(wid)
-            except FileNotFoundError:
+            except (FileNotFoundError, duckdb.Error, OSError):
                 duckdb_available = False
+                wafer_rec_cache.clear()
             except Exception:
                 # Fall back to per-wafer lookup if batch read fails unexpectedly
                 wafer_rec_cache.clear()
@@ -205,7 +231,7 @@ def run_bad_case_replay(
             else:
                 try:
                     rec = duckdb_store.get_wafer_record(wafer_id)
-                except FileNotFoundError:
+                except (FileNotFoundError, duckdb.Error, OSError):
                     duckdb_available = False
                     rec = None
                 except Exception:
@@ -259,11 +285,11 @@ def run_bad_case_replay(
         replay_top_suspect: dict[str, Any] | None = None
         replay_significant_suspects: list[dict[str, Any]] = []
         composite_unmasked = False
-        if lot_id and not is_custom_upload_lot(lot_id):
+        if lot_id and duckdb_available and not is_custom_upload_lot(lot_id):
             if lot_id not in lot_cache:
                 try:
                     lot_cache[lot_id] = run_lot_commonality_analysis(duckdb_store, lot_id=lot_id, top_k=6)
-                except FileNotFoundError:
+                except (FileNotFoundError, duckdb.Error, OSError):
                     duckdb_available = False
                     lot_cache[lot_id] = {"suspects": [], "composite_unmasked": False}
                 except Exception:

@@ -88,6 +88,8 @@ class YmsDuckDBStore:
             sig = self._db_file_signature()
         except (FileNotFoundError, OSError):
             return False
+        if sig[2] <= 0:
+            return False
 
         with self._FEATURE_CACHE_LOCK:
             if self._READY_CACHE.get(sig) is True:

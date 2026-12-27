@@ -933,3 +933,204 @@ def test_round75_p2_19_composite_truth_replay_scoring(tmp_path, monkeypatch) -> 
     assert body["onnx_truth_match_count"] == (1 if expected_match else 0)
 
 
+def test_round83_p1_30_bad_case_replay_zero_byte_and_corrupt_duckdb_no_n_plus_1(tmp_path, monkeypatch) -> None:
+    """Round 83 (YMS-P1-30): detect 0-byte/corrupt DuckDB accurately & eliminate N+1 duckdb.Error exception storms."""
+    import duckdb
+    from app.agent import bad_case_replay as replay_mod
+
+    db_path = tmp_path / "r83_replay.db"
+    sdb = YmsSqliteStore(db_path)
+    for idx, (lot_id, wid) in enumerate(
+        (
+            ("LOT-202612-01", "LOT-202612-01-W01"),
+            ("LOT-202612-01", "LOT-202612-01-W02"),
+            ("LOT-202612-02", "LOT-202612-02-W01"),
+            ("LOT-202612-03", "LOT-202612-03-W01"),
+            ("LOT-202612-03", "LOT-202612-03-W02"),
+        ),
+        start=1,
+    ):
+        _seed_rejected_analysis(
+            sdb,
+            analysis_id=f"YMS-R83-BC-{idx:02d}",
+            wafer_id=wid,
+            lot_id=lot_id,
+            predicted_pattern="Edge-Ring",
+            step_id="ETCH_MAIN",
+            tool_id="ETCH-03",
+            chamber_id="CH-B",
+            reason="视觉误判",
+            note="实为边缘工艺漂移",
+        )
+
+    # 1. Zero-byte and corrupted garbage DuckDB files:
+    #    - is_ready() MUST be False
+    #    - zero-byte makes 0 DuckDB calls; corrupt non-empty fails O(1) in batch (1 call) with 0 N+1 per-wafer/commonality calls
+    zero_ddb_path = tmp_path / "zero_replay.duckdb"
+    zero_ddb_path.write_bytes(b"")
+
+    corrupt_ddb_path = tmp_path / "corrupt_replay.duckdb"
+    corrupt_ddb_path.write_bytes(b"not-a-valid-duckdb-file-corrupted-bytes" * 4)
+
+    for label, bad_path, expected_batch_calls in (
+        ("zero_byte", zero_ddb_path, 0),
+        ("corrupt_bytes", corrupt_ddb_path, 1),
+    ):
+        bad_ddb = YmsDuckDBStore(bad_path)
+        assert bad_ddb.is_ready() is False, f"{label} should not be ready"
+
+        orig_batch = bad_ddb.get_wafer_records_batch
+        batch_calls = 0
+        single_calls = 0
+        comm_calls = 0
+
+        def _count_batch(wids, _orig=orig_batch, _lbl=label):
+            nonlocal batch_calls
+            batch_calls += 1
+            if _lbl == "zero_byte":
+                raise AssertionError("Batch getter should not be called on zero_byte DuckDB")
+            return _orig(wids)
+
+        def _count_single(wid, _lbl=label):
+            nonlocal single_calls
+            single_calls += 1
+            raise AssertionError(f"Single getter should not be called on {_lbl} DuckDB (no N+1 fallback)")
+
+        def _count_comm(*_a, _lbl=label, **_kw):
+            nonlocal comm_calls
+            comm_calls += 1
+            raise AssertionError(f"Commonality should not be called on {_lbl} DuckDB")
+
+        monkeypatch.setattr(bad_ddb, "get_wafer_records_batch", _count_batch)
+        monkeypatch.setattr(bad_ddb, "get_wafer_record", _count_single)
+        monkeypatch.setattr(replay_mod, "run_lot_commonality_analysis", _count_comm)
+
+        bad_cfg = replace(get_settings(), sqlite_path=db_path, duckdb_path=bad_path)
+        empty_res = replay_mod.run_bad_case_replay(sdb, bad_ddb, bad_cfg, bad_cases=[], limit=10)
+        assert empty_res["duckdb_available"] is False
+        assert empty_res["total_bad_cases"] == 0
+
+        pop_res = replay_mod.run_bad_case_replay(sdb, bad_ddb, bad_cfg, limit=20)
+        assert pop_res["duckdb_available"] is False
+        assert pop_res["total_bad_cases"] == 5
+        assert pop_res["replayed_with_duckdb"] == 0
+        assert pop_res["skipped_missing_wafer"] == 5
+        assert pop_res["pitfall_injected_count"] == 5
+        assert batch_calls == expected_batch_calls
+        assert single_calls == 0
+        assert comm_calls == 0
+        json.dumps(pop_res, allow_nan=False)
+
+    # 2. Mid-run duckdb.Error circuit breaker:
+    #    If DuckDB fails with duckdb.Error during batch fetch, MUST trip duckdb_available=False immediately
+    #    with 0 per-wafer N+1 retries and 0 commonality retries.
+    mid_batch_calls = 0
+    mid_single_calls = 0
+    mid_comm_calls = 0
+
+    class _MidFailBatchDuckDB:
+        db_path = None
+
+        def is_ready(self) -> bool:
+            return True
+
+        def get_wafer_records_batch(self, wafer_ids: list[str]):
+            nonlocal mid_batch_calls
+            mid_batch_calls += 1
+            raise duckdb.IOException("simulated corrupted DuckDB page during batch read")
+
+        def get_wafer_record(self, wafer_id: str):
+            nonlocal mid_single_calls
+            mid_single_calls += 1
+            raise AssertionError("Must not fall back to N+1 get_wafer_record after duckdb.Error")
+
+    def _fail_comm_should_not_run(*_a, **_kw):
+        nonlocal mid_comm_calls
+        mid_comm_calls += 1
+        raise AssertionError("Must not run commonality after batch duckdb.Error tripped duckdb_available=False")
+
+    monkeypatch.setattr(replay_mod, "run_lot_commonality_analysis", _fail_comm_should_not_run)
+    mid_res = replay_mod.run_bad_case_replay(sdb, _MidFailBatchDuckDB(), get_settings(), limit=20)  # type: ignore[arg-type]
+    assert mid_res["duckdb_available"] is False
+    assert mid_res["total_bad_cases"] == 5
+    assert mid_res["replayed_with_duckdb"] == 0
+    assert mid_res["pitfall_injected_count"] == 5
+    assert mid_batch_calls == 1
+    assert mid_single_calls == 0
+    assert mid_comm_calls == 0
+
+    # 3. Mid-run duckdb.CatalogException in commonality on lot #1 immediately short-circuits remaining lots
+    comm_fail_calls = 0
+
+    class _MidFailCommDuckDB:
+        db_path = None
+
+        def is_ready(self) -> bool:
+            return True
+
+        def get_wafer_records_batch(self, wafer_ids: list[str]):
+            return {wid: None for wid in wafer_ids}
+
+    def _comm_raises_catalog(*_a, **_kw):
+        nonlocal comm_fail_calls
+        comm_fail_calls += 1
+        raise duckdb.CatalogException("Table with name v_wafer_summary does not exist!")
+
+    monkeypatch.setattr(replay_mod, "run_lot_commonality_analysis", _comm_raises_catalog)
+    comm_fail_res = replay_mod.run_bad_case_replay(sdb, _MidFailCommDuckDB(), get_settings(), limit=20)  # type: ignore[arg-type]
+    assert comm_fail_res["duckdb_available"] is False
+    assert comm_fail_calls == 1
+
+    # 4. Write -> Read-Back via FastAPI endpoint against corrupt DuckDB + recovery on healthy DuckDB
+    monkeypatch.undo()
+    corrupt_ddb_live = YmsDuckDBStore(corrupt_ddb_path)
+    corrupt_cfg_live = replace(get_settings(), sqlite_path=db_path, duckdb_path=corrupt_ddb_path)
+    monkeypatch.setattr(main_mod, "get_settings", lambda: corrupt_cfg_live)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _c=None: sdb)
+    monkeypatch.setattr(main_mod.YmsDuckDBStore, "from_settings", lambda _c=None: corrupt_ddb_live)
+
+    client = TestClient(app)
+    sdb.save_analysis(
+        analysis_id="YMS-R83-API-REJ",
+        wafer_id="LOT-202612-01-W01",
+        lot_id="LOT-202612-01",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=78.0,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "ETCH-03 CH-B 测试样本",
+            "root_cause_hypotheses": [{"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}],
+        },
+        trace=[],
+        usage={},
+    )
+    assert client.post(
+        "/api/yms/analyses/YMS-R83-API-REJ/review",
+        json={"decision": "rejected", "rejection_reason": "视觉误判"},
+    ).status_code == 200
+
+    api_corrupt = client.get("/api/yms/analyses/bad-cases/replay?limit=20")
+    assert api_corrupt.status_code == 200
+    body_corrupt = api_corrupt.json()
+    assert body_corrupt["duckdb_available"] is False
+    assert body_corrupt["total_bad_cases"] == 6
+    assert body_corrupt["replayed_with_duckdb"] == 0
+    assert body_corrupt["pitfall_injected_count"] == 6
+    assert any(it["analysis_id"] == "YMS-R83-API-REJ" and it["pitfall_injected"] is True for it in body_corrupt["items"])
+
+    # Healthy DuckDB recovery check
+    real_ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    assert real_ddb.is_ready() is True
+    healthy_cfg = replace(get_settings(), sqlite_path=db_path)
+    monkeypatch.setattr(main_mod, "get_settings", lambda: healthy_cfg)
+    monkeypatch.setattr(main_mod.YmsDuckDBStore, "from_settings", lambda _c=None: real_ddb)
+    api_healthy = client.get("/api/yms/analyses/bad-cases/replay?limit=20")
+    assert api_healthy.status_code == 200
+    body_healthy = api_healthy.json()
+    assert body_healthy["duckdb_available"] is True
+    assert body_healthy["replayed_with_duckdb"] >= 1
+
+
+

@@ -3528,6 +3528,310 @@ def test_round80_p0_09_all_mutation_origin_guard_and_chained_join_sql_hardening(
         assert res["row_count"] == 1, f"Valid Round 80 SQL query failed: {q}"
 
 
+def test_round83_p1_30_restore_non_confirmed_guard_and_corrupt_duckdb_upload_degradation(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """Round 83 (YMS-P1-30): block restore_verified_case when zero backing analyses are confirmed & degrade lot-bound CSV uploads on duckdb.Error."""
+    from dataclasses import replace
+    import sqlite3
+    import duckdb
+    from app.config import get_settings
+    from app.db.sqlite_store import ReviewStateError
+
+    db_path = tmp_path / "r83_p1_30.db"
+    sdb = YmsSqliteStore(db_path)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    client = TestClient(app)
+
+    def _seed(aid: str, pattern: str = "Edge-Ring", chamber: str = "CH-B", status: str = "pending_review") -> None:
+        sdb.save_analysis(
+            analysis_id=aid,
+            wafer_id="LOT-202612-01-W01",
+            lot_id="LOT-202612-01",
+            vision_route="onnx_only",
+            final_pattern=pattern,
+            yield_pct=79.5,
+            status=status,
+            report={
+                "defect_pattern": pattern,
+                "executive_summary": f"{aid} {chamber} 缺陷分析摘要",
+                "root_cause_hypotheses": [
+                    {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": chamber}
+                ],
+                "eight_d_draft": {"d5_corrective_actions": [f"维护 {chamber} 聚焦环"]},
+            },
+            trace=[],
+            usage={},
+        )
+
+    # 1a. Negative: backing analysis overwritten to pending_review -> restore MUST fail (409) & stay revoked
+    _seed("ANA-R83-PEND", chamber="CH-P")
+    cid_pend = sdb.submit_review("ANA-R83-PEND", decision="confirmed")["case_id"]
+    assert cid_pend is not None
+    sdb.revoke_verified_case(cid_pend, reason="人工复核暂停")
+    _seed("ANA-R83-PEND", chamber="CH-P", status="pending_review")
+
+    with pytest.raises(ReviewStateError, match="pending_review"):
+        sdb.restore_verified_case(cid_pend)
+    resp_pend = client.post(f"/api/yms/cases/{cid_pend}/restore")
+    assert resp_pend.status_code == 409
+    assert "pending_review" in resp_pend.json()["detail"]
+
+    # 1b. Negative: backing analysis changed to fast_pass -> restore MUST fail (409)
+    _seed("ANA-R83-FAST", chamber="CH-F")
+    cid_fast = sdb.submit_review("ANA-R83-FAST", decision="confirmed")["case_id"]
+    assert cid_fast is not None
+    sdb.revoke_verified_case(cid_fast, reason="误沉淀")
+    _seed("ANA-R83-FAST", chamber="CH-F", status="fast_pass")
+
+    resp_fast = client.post(f"/api/yms/cases/{cid_fast}/restore")
+    assert resp_fast.status_code == 409
+    assert "fast_pass" in resp_fast.json()["detail"]
+
+    # 1c. Negative: orphan case whose backing analysis row was deleted from analyses -> restore MUST fail (409)
+    _seed("ANA-R83-ORPHAN", chamber="CH-O")
+    cid_orphan = sdb.submit_review("ANA-R83-ORPHAN", decision="confirmed")["case_id"]
+    assert cid_orphan is not None
+    sdb.revoke_verified_case(cid_orphan, reason="孤儿记录")
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute("DELETE FROM analyses WHERE analysis_id = ?", ("ANA-R83-ORPHAN",))
+        conn.commit()
+
+    resp_orphan = client.post(f"/api/yms/cases/{cid_orphan}/restore")
+    assert resp_orphan.status_code == 409
+    assert "confirmed" in resp_orphan.json()["detail"]
+
+    # 1d. Negative: rejected backing analysis preserves PITFALL-* 409 message
+    _seed("ANA-R83-REJ", chamber="CH-R")
+    cid_rej = sdb.submit_review("ANA-R83-REJ", decision="confirmed")["case_id"]
+    assert cid_rej is not None
+    sdb.submit_review("ANA-R83-REJ", decision="rejected", rejection_reason="视觉误判")
+    resp_rej = client.post(f"/api/yms/cases/{cid_rej}/restore")
+    assert resp_rej.status_code == 409
+    assert "PITFALL" in resp_rej.json()["detail"]
+
+    # Read-back: all 4 blocked cases remain revoked (zero active pollution)
+    cases_blocked = client.get("/api/yms/cases?status=all").json()
+    assert cases_blocked["active_count"] == 0
+    assert cases_blocked["revoked_count"] == 4
+
+    # 1e. Boundary + Write -> Read-Back: merged case with 1 confirmed + 1 pending_review + 1 ghost link
+    #     restores cleanly, prunes non-confirmed/ghost links, and sets exact hit_count=1 & confirmed owner
+    _seed("ANA-R83-MIX-1", chamber="CH-M")
+    _seed("ANA-R83-MIX-2", chamber="CH-M")
+    cid_mix = sdb.submit_review("ANA-R83-MIX-1", decision="confirmed")["case_id"]
+    r_mix2 = sdb.submit_review("ANA-R83-MIX-2", decision="confirmed")
+    assert cid_mix is not None and r_mix2["case_id"] == cid_mix and r_mix2["merged"] is True
+    sdb.revoke_verified_case(cid_mix, reason="混合状态复查")
+    with sqlite3.connect(str(db_path)) as conn:
+        # Reset owner ANA-R83-MIX-2 back to pending_review while keeping stale link + injecting ghost link
+        conn.execute("UPDATE analyses SET status = 'pending_review' WHERE analysis_id = ?", ("ANA-R83-MIX-2",))
+        conn.execute(
+            "INSERT OR IGNORE INTO verified_case_analyses (case_id, analysis_id, linked_at) VALUES (?, ?, ?)",
+            (cid_mix, "ANA-R83-GHOST", "2026-12-27T00:00:00+00:00"),
+        )
+        conn.commit()
+
+    resp_mix_restore = client.post(f"/api/yms/cases/{cid_mix}/restore")
+    assert resp_mix_restore.status_code == 200
+    restored = resp_mix_restore.json()["case"]
+    assert restored["status"] == "active"
+    assert restored["hit_count"] == 1
+    assert restored["analysis_id"] == "ANA-R83-MIX-1"
+    with sqlite3.connect(str(db_path)) as conn:
+        rem_links = [
+            r[0]
+            for r in conn.execute(
+                "SELECT analysis_id FROM verified_case_analyses WHERE case_id = ?",
+                (cid_mix,),
+            ).fetchall()
+        ]
+    assert rem_links == ["ANA-R83-MIX-1"]
+    assert client.get("/api/yms/cases?status=all").json()["active_count"] == 1
+    assert client.get("/api/yms/analyses/ANA-R83-MIX-1").json()["linked_case_id"] == cid_mix
+
+    # 1f. Boundary: 6-hex UUID collision on verified_cases.case_id retries cleanly instead of raising IntegrityError
+    import app.db.sqlite_store as sqlite_mod
+
+    colliding_hex = cid_mix.removeprefix("CASE-").lower()
+    uuid_seq = iter([SimpleNamespace(hex=colliding_hex + "0" * 26), SimpleNamespace(hex="abcdef1234567890" * 2)])
+    monkeypatch.setattr(sqlite_mod.uuid, "uuid4", lambda: next(uuid_seq))
+    _seed("ANA-R83-COLLIDE", chamber="CH-COL")
+    r_col = sdb.submit_review("ANA-R83-COLLIDE", decision="confirmed")
+    assert r_col["case_id"] == "CASE-ABCDEF"
+    assert r_col["case_id"] != cid_mix
+    monkeypatch.undo()
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+
+    # 2. Corrupted / 0-byte / empty-schema DuckDB graceful degradation on lot_id-bound CSV upload
+    csv_ring = "\n".join(
+        ",".join("2" if (r in (0, 7) or c in (0, 7)) else "1" for c in range(8))
+        for r in range(8)
+    )
+
+    zero_ddb_path = tmp_path / "r83_zero.duckdb"
+    zero_ddb_path.write_bytes(b"")
+
+    garbage_ddb_path = tmp_path / "r83_garbage.duckdb"
+    garbage_ddb_path.write_bytes(b"corrupted-not-a-valid-duckdb-header-payload" * 8)
+
+    empty_schema_ddb_path = tmp_path / "r83_empty_schema.duckdb"
+    empty_conn = duckdb.connect(str(empty_schema_ddb_path))
+    empty_conn.execute("CREATE TABLE unrelated_dummy (id INTEGER)")
+    empty_conn.close()
+
+    def _reject_nan(token: str) -> None:
+        raise ValueError(f"Non-RFC8259 token: {token}")
+
+    for label, bad_ddb_path in (
+        ("zero", zero_ddb_path),
+        ("garbage", garbage_ddb_path),
+        ("empty_schema", empty_schema_ddb_path),
+    ):
+        bad_ddb = YmsDuckDBStore(bad_ddb_path)
+        assert bad_ddb.is_ready() is False, f"{label} DuckDB must not report is_ready=True"
+
+        bad_cfg = replace(
+            get_settings(),
+            duckdb_path=bad_ddb_path,
+            sqlite_path=db_path,
+            deepseek_api_key="",
+            vlm_api_key="",
+            vision_vlm_enabled=False,
+        )
+        monkeypatch.setattr(main_mod, "get_settings", lambda c=bad_cfg: c)
+        monkeypatch.setattr(main_mod.YmsDuckDBStore, "from_settings", lambda _c=None, d=bad_ddb: d)
+
+        # Catalog wafer stream still fails cleanly with HTTP 503
+        cat_503 = client.post("/api/yms/analyses/stream", json={"wafer_id": "LOT-202612-01-W01"})
+        assert cat_503.status_code == 503, f"Expected 503 for catalog wafer on {label} DuckDB"
+
+        # Lot-bound CSV upload gracefully degrades without event: error and persists full read-back record
+        with client.stream(
+            "POST",
+            "/api/yms/analyses/stream",
+            json={
+                "csv_text": csv_ring,
+                "lot_id": "LOT-202612-01",
+                "wafer_id": f"CSV-{label.upper()}-W1",
+                "force_deep": True,
+            },
+        ) as resp_stream:
+            assert resp_stream.status_code == 200
+            raw_sse = "".join(resp_stream.iter_text())
+
+        assert "event: error" not in raw_sse, f"Unexpected SSE error on {label} DuckDB: {raw_sse}"
+        assert "event: done" in raw_sse
+        comm_evt = None
+        done_evt = None
+        for block in raw_sse.split("\n\n"):
+            evt_name = ""
+            data_str = ""
+            for ln in block.splitlines():
+                if ln.startswith("event: "):
+                    evt_name = ln[7:].strip()
+                elif ln.startswith("data: "):
+                    data_str = ln[6:]
+            if data_str:
+                parsed_data = json.loads(data_str, parse_constant=_reject_nan)
+                if evt_name == "commonality":
+                    comm_evt = parsed_data
+                elif evt_name == "done":
+                    done_evt = parsed_data
+
+        assert comm_evt is not None and comm_evt.get("duckdb_unavailable") is True
+        assert comm_evt.get("suspects") == []
+        assert done_evt is not None
+        aid = done_evt["analysis_id"]
+        rb = client.get(f"/api/yms/analyses/{aid}")
+        assert rb.status_code == 200
+        rb_json = rb.json()
+        assert rb_json["lot_id"] == "LOT-202612-01"
+        assert rb_json["report"]["defect_pattern"]
+        assert rb_json["report"]["executive_summary"]
+        assert rb_json["report"]["root_cause_hypotheses"] == []
+
+    # 3. Contrast: catalog wafer (include_wafer_snapshot=False) calling stream_yms_analysis directly still raises duckdb.Error
+    corrupt_ddb = YmsDuckDBStore(garbage_ddb_path)
+    corrupt_cfg = replace(
+        get_settings(),
+        duckdb_path=garbage_ddb_path,
+        sqlite_path=db_path,
+        deepseek_api_key="",
+        vlm_api_key="",
+        vision_vlm_enabled=False,
+    )
+    wm_small = np.array([[2, 2, 2, 2], [2, 1, 1, 2], [2, 1, 1, 2], [2, 2, 2, 2]], dtype=np.uint8)
+
+    async def _run_catalog_on_corrupt():
+        async for _evt in graph_mod.stream_yms_analysis(
+            wafer_map=wm_small,
+            wafer_id="LOT-202612-01-W01",
+            lot_id="LOT-202612-01",
+            force_deep=True,
+            include_wafer_snapshot=False,
+            settings=corrupt_cfg,
+            duckdb_store=corrupt_ddb,
+            sqlite_store=sdb,
+        ):
+            pass
+
+    with pytest.raises(duckdb.Error):
+        asyncio.run(_run_catalog_on_corrupt())
+
+    # 4. LLM-enabled CSV upload with bound lot_id against corrupt DuckDB passes duckdb_unavailable=True in user_context
+    captured_ctx: dict = {}
+
+    async def _fake_llm_corrupt(messages, settings, with_tools=True, json_mode=False):
+        ctx_raw = messages[1]["content"].split("：\n", 1)[1]
+        captured_ctx.update(json.loads(ctx_raw, parse_constant=_reject_nan))
+        rep = {
+            "defect_pattern": "Edge-Ring",
+            "is_composite": False,
+            "severity": "high",
+            "executive_summary": "DuckDB 暂不可用，仅基于晶圆图视觉特征判定 Edge-Ring，暂不归因机台。",
+            "root_cause_hypotheses": [],
+            "cited_evidence_ids": ["ONNX-01"],
+            "eight_d_draft": {
+                "d2_problem": "单晶圆边缘环失效。",
+                "d3_containment": ["待分析库恢复后补查批次过站路由。"],
+                "d4_root_cause": "分析库暂不可用，缺少共性与过站上下文。",
+                "d5_corrective_actions": ["修复分析库后复核批次腔室分布。"],
+                "d6_verification": ["恢复后抽检确认良率趋势。"],
+            },
+        }
+        return {
+            "choices": [{"message": {"content": json.dumps(rep, ensure_ascii=False), "tool_calls": None}}],
+            "usage": {"prompt_tokens": 30, "completion_tokens": 25, "total_tokens": 55},
+        }
+
+    llm_corrupt_cfg = replace(corrupt_cfg, deepseek_api_key="test-key", max_daily_llm_calls=10)
+    monkeypatch.setattr(graph_mod, "_call_deepseek_chat", _fake_llm_corrupt)
+
+    async def _run_upload_with_llm():
+        evts = []
+        async for evt in graph_mod.stream_yms_analysis(
+            wafer_map=wm_small,
+            wafer_id="CSV-LLM-CORRUPT",
+            lot_id="LOT-202612-01",
+            force_deep=True,
+            include_wafer_snapshot=True,
+            settings=llm_corrupt_cfg,
+            duckdb_store=corrupt_ddb,
+            sqlite_store=sdb,
+        ):
+            evts.append(evt)
+        return evts
+
+    llm_evts = asyncio.run(_run_upload_with_llm())
+    assert captured_ctx["commonality_summary"]["duckdb_unavailable"] is True
+    done_llm = next(e["data"] for e in llm_evts if e["event"] == "done")
+    assert done_llm["report"]["root_cause_hypotheses"] == []
+    assert done_llm["commonality"]["duckdb_unavailable"] is True
+
+
+
 
 
 

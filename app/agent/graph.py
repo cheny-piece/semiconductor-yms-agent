@@ -7,6 +7,7 @@ import time
 import uuid
 from typing import Any, AsyncGenerator
 
+import duckdb
 import numpy as np
 
 from app.agent.knowledge import compact_documents_for_llm, search_knowledge_and_cases, search_rejected_pitfalls
@@ -445,7 +446,7 @@ async def stream_yms_analysis(
             else:
                 commonality = await asyncio.to_thread(run_lot_commonality_analysis, ddb, lot_id=lot_id, top_k=6)
                 wafer_routing = await asyncio.to_thread(ddb.get_wafer_routing, wafer_id)
-        except FileNotFoundError:
+        except (FileNotFoundError, duckdb.Error, OSError):
             if not include_wafer_snapshot:
                 raise
             commonality = {
@@ -625,6 +626,11 @@ async def stream_yms_analysis(
                 "tested_chambers": commonality.get("tested_chambers", 0),
                 "fdr_method": commonality.get("fdr_method"),
                 "composite_unmasked": bool(commonality.get("composite_unmasked", False)),
+                **(
+                    {"duckdb_unavailable": True}
+                    if commonality.get("duckdb_unavailable")
+                    else {}
+                ),
             },
             "commonality_top_suspects": top_suspects,
             "fdc_bridge_targets": fdc_bridge_targets,
