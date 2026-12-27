@@ -405,7 +405,9 @@ def run_lot_commonality_with_wafer_routing(
 
     commonality = cached_comm
     wafer_routing = cached_routing
+    wafer_exists_for_empty_routing = False
     with store._connect() as conn:
+        wafer_ids_in_lot: set[str] = set()
         if commonality is None:
             wafer_rows = conn.execute(
                 """
@@ -415,6 +417,7 @@ def run_lot_commonality_with_wafer_routing(
                 """,
                 [lot_id],
             ).fetchall()
+            wafer_ids_in_lot = {str(r[0]) for r in wafer_rows}
             routing_rows = (
                 conn.execute(
                     """
@@ -440,10 +443,24 @@ def run_lot_commonality_with_wafer_routing(
             )
             cols = [d[0] for d in cur.description]
             wafer_routing = [dict(zip(cols, r)) for r in cur.fetchall()]
+            if not wafer_routing and sig is not None:
+                if str(wafer_id) in wafer_ids_in_lot:
+                    wafer_exists_for_empty_routing = True
+                else:
+                    wafer_exists_for_empty_routing = (
+                        conn.execute(
+                            "SELECT 1 FROM wafers WHERE wafer_id = ? LIMIT 1",
+                            [wafer_id],
+                        ).fetchone()
+                        is not None
+                    )
 
     if cached_comm is None and sig is not None and hasattr(store, "_put_cached_lot_commonality"):
         store._put_cached_lot_commonality(sig, lot_id, safe_top_k, commonality)
-    if cached_routing is None and wafer_routing and sig is not None and hasattr(store, "_put_cached_wafer_routing"):
-        store._put_cached_wafer_routing(sig, wafer_id, wafer_routing)
+    if cached_routing is None and sig is not None and hasattr(store, "_put_cached_wafer_routing"):
+        if wafer_routing:
+            store._put_cached_wafer_routing(sig, wafer_id, wafer_routing)
+        elif wafer_exists_for_empty_routing:
+            store._put_cached_wafer_routing(sig, wafer_id, wafer_routing, allow_empty=True)
 
     return commonality, wafer_routing

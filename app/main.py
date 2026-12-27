@@ -221,6 +221,11 @@ def _duckdb_unavailable_http_error(exc: Exception) -> HTTPException:
     return HTTPException(status_code=503, detail=f"YMS 分析库（DuckDB）暂不可用：{exc}")
 
 
+def _open_sqlite_store_sync(cfg: Any | None = None) -> YmsSqliteStore:
+    """Resolve YmsSqliteStore inside a worker thread so _INIT_LOCK / file stat / schema init never blocks the event loop."""
+    return YmsSqliteStore.from_settings() if cfg is None else YmsSqliteStore.from_settings(cfg)
+
+
 @app.get("/api/yms/lots")
 async def list_lots() -> dict[str, Any]:
     ddb = YmsDuckDBStore.from_settings()
@@ -354,7 +359,6 @@ async def analyze_wafer_stream(request: Request) -> StreamingResponse:
         raise HTTPException(status_code=422, detail=exc.errors()) from exc
 
     ddb = YmsDuckDBStore.from_settings(cfg)
-    sdb = YmsSqliteStore.from_settings(cfg)
 
     force_deep = bool(req.force_deep)
     is_custom_upload = bool(req.csv_text)
@@ -390,6 +394,7 @@ async def analyze_wafer_stream(request: Request) -> StreamingResponse:
             detail="晶圆图不含有效 Die（全为 0 或矩阵为空），请检查上传的 CSV 数据。",
         )
 
+    sdb = await asyncio.to_thread(_open_sqlite_store_sync, cfg)
     del raw_body, raw_text, payload, req
     return StreamingResponse(
         _make_yms_stream_generator(
@@ -413,20 +418,25 @@ async def list_analyses(
     limit: int = Query(default=20, ge=1, le=50),
     status: str = "all",
 ) -> dict[str, Any]:
-    sdb = YmsSqliteStore.from_settings()
     filter_status = status if status in {"pending_review", "confirmed", "rejected", "fast_pass"} else None
-    return await asyncio.to_thread(sdb.list_analyses_with_summary, limit=limit, status=filter_status)
+
+    def _run() -> dict[str, Any]:
+        return _open_sqlite_store_sync().list_analyses_with_summary(limit=limit, status=filter_status)
+
+    return await asyncio.to_thread(_run)
 
 
 @app.get("/api/yms/analyses/bad-cases.jsonl", response_class=PlainTextResponse)
 async def export_rejected_bad_cases() -> PlainTextResponse:
-    sdb = YmsSqliteStore.from_settings()
-    bad_cases = await asyncio.to_thread(sdb.list_rejected_bad_cases, limit=200)
-    lines = [
-        json.dumps(sanitize_json_value(item), ensure_ascii=False, allow_nan=False)
-        for item in bad_cases
-    ]
-    content = "\n".join(lines) + ("\n" if lines else "")
+    def _run() -> str:
+        bad_cases = _open_sqlite_store_sync().list_rejected_bad_cases(limit=200)
+        lines = [
+            json.dumps(sanitize_json_value(item), ensure_ascii=False, allow_nan=False)
+            for item in bad_cases
+        ]
+        return "\n".join(lines) + ("\n" if lines else "")
+
+    content = await asyncio.to_thread(_run)
     return PlainTextResponse(
         content=content,
         media_type="application/x-ndjson; charset=utf-8",
@@ -440,15 +450,21 @@ async def preview_rejected_bad_cases_replay(
 ) -> dict[str, Any]:
     """Deterministically replay rejected bad cases against current ONNX, commonality, and pitfall RAG."""
     cfg = get_settings()
-    sdb = YmsSqliteStore.from_settings(cfg)
     ddb = YmsDuckDBStore.from_settings(cfg)
-    return await asyncio.to_thread(run_bad_case_replay, sdb, ddb, cfg, limit=limit)
+
+    def _run() -> dict[str, Any]:
+        sdb = _open_sqlite_store_sync(cfg)
+        return run_bad_case_replay(sdb, ddb, cfg, limit=limit)
+
+    return await asyncio.to_thread(_run)
 
 
 @app.get("/api/yms/analyses/{analysis_id}")
 async def get_analysis(analysis_id: str) -> dict[str, Any]:
-    sdb = YmsSqliteStore.from_settings()
-    rec = await asyncio.to_thread(sdb.get_analysis, analysis_id)
+    def _run() -> dict[str, Any] | None:
+        return _open_sqlite_store_sync().get_analysis(analysis_id)
+
+    rec = await asyncio.to_thread(_run)
     if rec is None:
         raise HTTPException(status_code=404, detail=f"Analysis '{analysis_id}' not found.")
     return rec
@@ -458,15 +474,17 @@ async def get_analysis(analysis_id: str) -> dict[str, Any]:
 async def review_analysis(analysis_id: str, req: ReviewRequest, request: Request) -> dict[str, Any]:
     cfg = get_settings()
     _assert_same_origin_for_mutation(request, cfg)
-    sdb = YmsSqliteStore.from_settings(cfg)
-    try:
-        return await asyncio.to_thread(
-            sdb.submit_review,
+
+    def _run() -> dict[str, Any]:
+        return _open_sqlite_store_sync(cfg).submit_review(
             analysis_id=analysis_id,
             decision=req.decision,
             rejection_reason=req.rejection_reason,
             reviewer_note=req.reviewer_note,
         )
+
+    try:
+        return await asyncio.to_thread(_run)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ReviewStateError as exc:
@@ -477,11 +495,15 @@ async def review_analysis(analysis_id: str, req: ReviewRequest, request: Request
 
 @app.get("/api/yms/analyses/{analysis_id}/report.md", response_class=PlainTextResponse)
 async def export_8d_report(analysis_id: str) -> PlainTextResponse:
-    sdb = YmsSqliteStore.from_settings()
-    rec = await asyncio.to_thread(sdb.get_analysis, analysis_id)
-    if rec is None:
+    def _run() -> str | None:
+        rec = _open_sqlite_store_sync().get_analysis(analysis_id)
+        if rec is None:
+            return None
+        return render_8d_markdown(rec)
+
+    md = await asyncio.to_thread(_run)
+    if md is None:
         raise HTTPException(status_code=404, detail=f"Analysis '{analysis_id}' not found.")
-    md = render_8d_markdown(rec)
     safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", analysis_id) or "analysis"
     return PlainTextResponse(
         content=md,
@@ -495,22 +517,27 @@ async def list_cases(
     status: str = "all",
     limit: int = Query(default=50, ge=1, le=200),
 ) -> dict[str, Any]:
-    sdb = YmsSqliteStore.from_settings()
     allowed = status if status in {"active", "revoked", "all"} else "all"
-    return await asyncio.to_thread(sdb.list_cases_with_counts, limit=limit, status=allowed)
+
+    def _run() -> dict[str, Any]:
+        return _open_sqlite_store_sync().list_cases_with_counts(limit=limit, status=allowed)
+
+    return await asyncio.to_thread(_run)
 
 
 @app.post("/api/yms/cases/{case_id}/revoke")
 async def revoke_yms_case(case_id: str, req: CaseRevokeRequest, request: Request) -> dict[str, Any]:
     cfg = get_settings()
     _assert_same_origin_for_mutation(request, cfg)
-    sdb = YmsSqliteStore.from_settings(cfg)
-    try:
-        updated = await asyncio.to_thread(
-            sdb.revoke_verified_case,
+
+    def _run() -> dict[str, Any]:
+        return _open_sqlite_store_sync(cfg).revoke_verified_case(
             case_id,
             reason=req.reason or "误操作或结论已过时",
         )
+
+    try:
+        updated = await asyncio.to_thread(_run)
         return {"case": updated}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -520,9 +547,12 @@ async def revoke_yms_case(case_id: str, req: CaseRevokeRequest, request: Request
 async def restore_yms_case(case_id: str, request: Request) -> dict[str, Any]:
     cfg = get_settings()
     _assert_same_origin_for_mutation(request, cfg)
-    sdb = YmsSqliteStore.from_settings(cfg)
+
+    def _run() -> dict[str, Any]:
+        return _open_sqlite_store_sync(cfg).restore_verified_case(case_id)
+
     try:
-        updated = await asyncio.to_thread(sdb.restore_verified_case, case_id)
+        updated = await asyncio.to_thread(_run)
         return {"case": updated}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -536,7 +566,6 @@ async def yms_knowledge_search(
     defect_type: str = Query(default="", max_length=100),
     top_k: int = Query(default=6, ge=1, le=12),
 ) -> dict[str, Any]:
-    sdb = YmsSqliteStore.from_settings()
     if not q.strip() and not defect_type.strip():
         docs = [
             {
@@ -552,20 +581,23 @@ async def yms_knowledge_search(
             for d in YMS_KNOWLEDGE_DOCS[: min(top_k, 12)]
         ]
         return {"results": docs}
-    hits = await asyncio.to_thread(
-        search_knowledge_and_cases,
-        query=q.strip() or defect_type.strip(),
-        defect_type=defect_type.strip(),
-        sqlite_store=sdb,
-        top_k=min(top_k, 12),
-    )
+
+    def _run() -> list[dict[str, Any]]:
+        sdb = _open_sqlite_store_sync()
+        return search_knowledge_and_cases(
+            query=q.strip() or defect_type.strip(),
+            defect_type=defect_type.strip(),
+            sqlite_store=sdb,
+            top_k=min(top_k, 12),
+        )
+
+    hits = await asyncio.to_thread(_run)
     return {"results": hits}
 
 
 @app.get("/api/hub/fdc/cases")
 async def hub_fdc_cases() -> dict[str, Any]:
     cfg = get_settings()
-    sdb = YmsSqliteStore.from_settings(cfg)
 
     async def _fetch_active_cases() -> tuple[list[dict[str, Any]], bool, str | None]:
         out: list[dict[str, Any]] = []
@@ -600,9 +632,12 @@ async def hub_fdc_cases() -> dict[str, Any]:
         except Exception as exc:
             return [], False, f"FDC 服务不可达（{type(exc).__name__}）"
 
+    def _fetch_revoked_cases() -> list[dict[str, Any]]:
+        return _open_sqlite_store_sync(cfg).list_revoked_fdc_cases(limit=50)
+
     (active_cases, fdc_connected, fdc_error), revoked_cases = await asyncio.gather(
         _fetch_active_cases(),
-        asyncio.to_thread(sdb.list_revoked_fdc_cases, limit=50),
+        asyncio.to_thread(_fetch_revoked_cases),
     )
     return {
         "active": active_cases,
@@ -772,7 +807,7 @@ async def hub_fdc_revoke_case(chunk_id: str, req: CaseRevokeRequest, request: Re
     _assert_same_origin_for_admin_mutation(request, cfg)
     if not _CASE_CHUNK_ID_RE.fullmatch(chunk_id):
         raise HTTPException(status_code=400, detail="仅允许作废格式合法的沉淀案例（case-*），不允许删除内置设备手册。")
-    sdb = YmsSqliteStore.from_settings(cfg)
+    sdb = await asyncio.to_thread(_open_sqlite_store_sync, cfg)
     base = cfg.fdc_base_url.rstrip("/")
     async with _get_fdc_case_mutation_lock(chunk_id):
         try:
@@ -880,7 +915,7 @@ async def hub_fdc_restore_case(chunk_id: str, request: Request) -> dict[str, Any
     _assert_same_origin_for_admin_mutation(request, cfg)
     if not _CASE_CHUNK_ID_RE.fullmatch(chunk_id):
         raise HTTPException(status_code=400, detail="案例编号格式非法。")
-    sdb = YmsSqliteStore.from_settings(cfg)
+    sdb = await asyncio.to_thread(_open_sqlite_store_sync, cfg)
     base = cfg.fdc_base_url.rstrip("/")
     async with _get_fdc_case_mutation_lock(chunk_id):
         archived = await asyncio.to_thread(sdb.get_archived_fdc_case, chunk_id)
@@ -1173,8 +1208,11 @@ async def yms_followup(analysis_id: str, req: FollowupRequest, request: Request)
     if not question:
         raise HTTPException(status_code=422, detail="追问内容不能为空。")
 
-    sdb = YmsSqliteStore.from_settings(cfg)
-    rec = await asyncio.to_thread(sdb.get_analysis, analysis_id)
+    def _load_followup_analysis() -> tuple[YmsSqliteStore, dict[str, Any] | None]:
+        store = _open_sqlite_store_sync(cfg)
+        return store, store.get_analysis(analysis_id)
+
+    sdb, rec = await asyncio.to_thread(_load_followup_analysis)
     if rec is None:
         raise HTTPException(status_code=404, detail=f"Analysis '{analysis_id}' not found.")
 
@@ -1307,14 +1345,16 @@ async def hub_observability(
 ) -> dict[str, Any]:
     """Aggregate daily LLM/VLM quotas, routing ratios, HITL confirmation rate, and latency/token trends."""
     cfg = get_settings()
-    sdb = YmsSqliteStore.from_settings(cfg)
-    summary = await asyncio.to_thread(
-        sdb.get_observability_summary,
-        max_daily_llm_calls=cfg.max_daily_llm_calls,
-        max_daily_vlm_calls=cfg.max_daily_vlm_calls,
-        trend_limit=trend_limit,
-        days_limit=days_limit,
-    )
+
+    def _run() -> dict[str, Any]:
+        return _open_sqlite_store_sync(cfg).get_observability_summary(
+            max_daily_llm_calls=cfg.max_daily_llm_calls,
+            max_daily_vlm_calls=cfg.max_daily_vlm_calls,
+            trend_limit=trend_limit,
+            days_limit=days_limit,
+        )
+
+    summary = await asyncio.to_thread(_run)
     summary["models"] = {
         "deepseek_model": cfg.deepseek_model,
         "deepseek_configured": bool(cfg.deepseek_api_key),

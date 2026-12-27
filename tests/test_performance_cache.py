@@ -295,7 +295,7 @@ def test_sqlite_session_deterministic_close_indexes_and_usage_sanitization(tmp_p
         }
     assert {
         "idx_analyses_status_created",
-        "idx_analyses_created",
+        "idx_analyses_created_asc",
         "idx_verified_cases_analysis_status",
         "idx_verified_cases_status_hits",
     } <= idx_names
@@ -2094,3 +2094,385 @@ def test_round90_p0_10_stateless_http_pool_sse_isolation_bounded_proxy_and_threa
     list_rb = client.get("/api/yms/analyses?limit=10")
     assert list_rb.status_code == 200
     assert any(a["analysis_id"] == done_aid for a in list_rb.json()["analyses"])
+
+
+def test_round96_p2_24_async_sqlite_offload_backfill_indexes_utc_date_and_duckdb_perf(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Round 96 P2-24: async SQLite offload, non-N+1 backfill, redundant index cleanup, UTC date, DuckDB negative cache/no-double-clone/argpartition."""
+    import ast
+    from datetime import datetime as real_datetime, timezone
+    import threading
+    import numpy as np
+
+    from app.analytics.commonality import run_lot_commonality_with_wafer_routing
+    from app.db import sqlite_store as sdb_mod
+
+    # 1. Static AST guard: zero direct YmsSqliteStore.from_settings(...) calls inside async def route bodies in app/main.py
+    main_source = (BASE_DIR / "app" / "main.py").read_text(encoding="utf-8")
+    tree = ast.parse(main_source)
+    direct_async_sqlite_inits: list[str] = []
+    for node in tree.body:
+        if not isinstance(node, ast.AsyncFunctionDef):
+            continue
+        # Only inspect top-level async handlers (skipping nested def helpers intended for asyncio.to_thread)
+        stack: list[ast.AST] = list(node.body)
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, ast.FunctionDef):
+                continue  # sync helper passed to asyncio.to_thread
+            if isinstance(cur, ast.Call) and isinstance(cur.func, ast.Attribute):
+                if (
+                    cur.func.attr == "from_settings"
+                    and isinstance(cur.func.value, ast.Name)
+                    and cur.func.value.id == "YmsSqliteStore"
+                ):
+                    direct_async_sqlite_inits.append(node.name)
+            stack.extend(ast.iter_child_nodes(cur))
+    assert direct_async_sqlite_inits == []
+
+    # 2. SQLite redundant index migration cleanup & EXPLAIN QUERY PLAN verification
+    legacy_db = tmp_path / "r96_legacy_indexes.db"
+    sdb = YmsSqliteStore(legacy_db)
+    # Manually recreate legacy redundant indexes on disk, clear init cache, and re-open to verify migration DROP
+    with sqlite3.connect(str(legacy_db)) as raw_conn:
+        raw_conn.execute("CREATE INDEX IF NOT EXISTS idx_analyses_created ON analyses(created_at DESC)")
+        raw_conn.execute("CREATE INDEX IF NOT EXISTS idx_vca_analysis_id ON verified_case_analyses(analysis_id)")
+        raw_conn.commit()
+    with YmsSqliteStore._INIT_LOCK:
+        YmsSqliteStore._INITIALIZED_PATHS.discard(legacy_db.resolve())
+    sdb = YmsSqliteStore(legacy_db)
+
+    with sdb._session() as conn:
+        idx_names = {
+            r["name"]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        assert "idx_analyses_created" not in idx_names
+        assert "idx_vca_analysis_id" not in idx_names
+        assert {"idx_analyses_created_asc", "idx_vca_analysis_case"} <= idx_names
+
+        recent_plan = " | ".join(
+            str(r["detail"])
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT analysis_id FROM analyses ORDER BY created_at DESC LIMIT 20"
+            ).fetchall()
+        )
+        obs_plan = " | ".join(
+            str(r["detail"])
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT analysis_id FROM analyses ORDER BY created_at DESC, rowid DESC LIMIT 200"
+            ).fetchall()
+        )
+        vca_plan = " | ".join(
+            str(r["detail"])
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT case_id FROM verified_case_analyses WHERE analysis_id = 'YMS-X'"
+            ).fetchall()
+        )
+    assert "idx_analyses_created_asc" in recent_plan and "TEMP B-TREE" not in recent_plan.upper()
+    assert "idx_analyses_created_asc" in obs_plan and "TEMP B-TREE" not in obs_plan.upper()
+    assert "COVERING INDEX idx_vca_analysis_case" in vca_plan and "SCAN VERIFIED_CASE_ANALYSES" not in vca_plan.upper()
+
+    # 3. _backfill_verified_case_links eliminates N+1 SELECTs & steady-state redundant scans while preserving exact semantics
+    backfill_db = tmp_path / "r96_backfill.db"
+    bsdb = YmsSqliteStore(backfill_db)
+    with bsdb._session() as conn:
+        # Seed 25 confirmed analyses + 25 legacy verified_cases without verified_case_analyses rows,
+        # plus 1 rejected owner (must NOT link), 1 orphan owner (must link), and 1 extra confirmed analysis matching sig.
+        ana_rows = []
+        vc_rows = []
+        for i in range(25):
+            aid = f"YMS-BF-{i:02d}"
+            cid = f"CASE-BF-{i:02d}"
+            pat = "Edge-Ring"
+            tool = f"ETCH-{i:02d}"
+            rep_json = json.dumps(
+                {
+                    "defect_pattern": pat,
+                    "executive_summary": f"sum-{i}",
+                    "root_cause_hypotheses": [{"step_id": "ETCH_MAIN", "tool_id": tool, "chamber_id": "CH-B"}],
+                }
+            )
+            ana_rows.append(
+                (aid, f"W-{i}", "LOT-BF", "onnx_only", pat, 80.0, "confirmed", rep_json, "[]", "{}", "2026-12-26T10:00:00+00:00", "2026-12-26T10:00:00+00:00")
+            )
+            vc_rows.append(
+                (cid, aid, pat, "ETCH_MAIN", tool, "CH-B", f"sum-{i}", "act", "active", 1, "2026-12-26T10:00:00+00:00")
+            )
+        # Rejected owner case (must NOT backfill into vca)
+        ana_rows.append(
+            ("YMS-BF-REJ", "W-REJ", "LOT-BF", "onnx_only", "Scratch", 82.0, "rejected", "{}", "[]", "{}", "2026-12-26T10:00:00+00:00", "2026-12-26T10:00:00+00:00")
+        )
+        vc_rows.append(
+            ("CASE-BF-REJ", "YMS-BF-REJ", "Scratch", "CMP", "CMP-01", "P1", "rej", "act", "revoked", 1, "2026-12-26T10:00:00+00:00")
+        )
+        # Orphan owner (no row in analyses -> must backfill into vca)
+        vc_rows.append(
+            ("CASE-BF-ORPHAN", "YMS-BF-ORPHAN", "Center", "LITHO", "SCAN-01", "ST-1", "orp", "act", "active", 1, "2026-12-26T10:00:00+00:00")
+        )
+        # Extra merged confirmed analysis matching CASE-BF-00 signature
+        ana_rows.append(
+            (
+                "YMS-BF-MERGED",
+                "W-M",
+                "LOT-BF",
+                "onnx_only",
+                "Edge-Ring",
+                79.0,
+                "confirmed",
+                json.dumps(
+                    {
+                        "defect_pattern": "Edge-Ring",
+                        "executive_summary": "merged",
+                        "root_cause_hypotheses": [{"step_id": "ETCH_MAIN", "tool_id": "ETCH-00", "chamber_id": "CH-B"}],
+                    }
+                ),
+                "[]",
+                "{}",
+                "2026-12-26T11:00:00+00:00",
+                "2026-12-26T11:00:00+00:00",
+            )
+        )
+        conn.executemany(
+            """
+            INSERT INTO analyses (
+                analysis_id, wafer_id, lot_id, vision_route, final_pattern,
+                yield_pct, status, report_json, trace_json, usage_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ana_rows,
+        )
+        conn.executemany(
+            """
+            INSERT INTO verified_cases (
+                case_id, analysis_id, defect_pattern, root_step, root_tool, root_chamber,
+                summary, corrective_action, status, hit_count, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            vc_rows,
+        )
+
+    cold_sqls: list[str] = []
+    with bsdb._session() as conn:
+        conn.set_trace_callback(cold_sqls.append)
+        bsdb._backfill_verified_case_links(conn)
+        conn.set_trace_callback(None)
+        links = {
+            (str(r["case_id"]), str(r["analysis_id"]))
+            for r in conn.execute("SELECT case_id, analysis_id FROM verified_case_analyses").fetchall()
+        }
+
+    # All 25 confirmed owners + 1 orphan + 1 signature-merged linked; rejected owner NOT linked
+    assert len(links) == 27
+    assert ("CASE-BF-00", "YMS-BF-00") in links
+    assert ("CASE-BF-00", "YMS-BF-MERGED") in links
+    assert ("CASE-BF-ORPHAN", "YMS-BF-ORPHAN") in links
+    assert ("CASE-BF-REJ", "YMS-BF-REJ") not in links
+    # Cold backfill used single LEFT JOIN on verified_cases + single NOT EXISTS on analyses (zero N+1)
+    ana_selects_cold = [s for s in cold_sqls if "FROM analyses" in s]
+    assert len(ana_selects_cold) == 1
+    assert not any("WHERE analysis_id =" in s for s in cold_sqls)
+
+    # Steady-state re-run does zero owner lookups and zero INSERTs (only 3 fixed index queries)
+    warm_sqls: list[str] = []
+    with bsdb._session() as conn:
+        conn.set_trace_callback(warm_sqls.append)
+        bsdb._backfill_verified_case_links(conn)
+        conn.set_trace_callback(None)
+    assert not any("INSERT" in s.upper() for s in warm_sqls)
+    assert len(warm_sqls) == 3
+
+    # 4. UTC date consistency across daily_usage and observability (no local-timezone drift)
+    class _FixedUtcDatetime(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return real_datetime(2026, 12, 26, 23, 55, 0, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(sdb_mod, "datetime", _FixedUtcDatetime)
+    utc_sdb = YmsSqliteStore(tmp_path / "r96_utc.db")
+    assert utc_sdb.check_and_increment_usage("llm", max_limit=10, tokens=120) is True
+    utc_sdb.add_tokens(80)
+    obs_utc = utc_sdb.get_observability_summary(max_daily_llm_calls=10, max_daily_vlm_calls=5)
+    assert obs_utc["daily_quota"]["usage_date"] == "2026-12-26"
+    assert obs_utc["daily_quota"]["llm_used"] == 1
+    assert obs_utc["daily_quota"]["today_tokens"] == 200
+    assert obs_utc["daily_history"][0]["usage_date"] == "2026-12-26"
+    monkeypatch.undo()
+
+    # 5. DuckDB empty-routing negative cache, zero cold-miss double cloning, and argpartition Top-K parity
+    YmsDuckDBStore.clear_caches()
+    ddb_path = tmp_path / "r96_duckdb_perf.duckdb"
+    _create_wafers_and_routing_duckdb(
+        ddb_path,
+        wafers=[
+            ("LOT-NR-W01", "LOT-NR", 1, 82.0, True, "Edge-Ring"),
+            ("LOT-NR-W02", "LOT-NR", 2, 97.5, False, "none"),
+        ],
+        routing=[
+            # W02 has routing; W01 exists in wafers but has ZERO routing rows
+            ("LOT-NR", "LOT-NR-W02", 20, "ETCH_MAIN", "ETCH-03", "CH-A"),
+        ],
+    )
+    store = YmsDuckDBStore(ddb_path)
+    orig_connect = store._connect
+    ddb_connects = 0
+
+    def _count_ddb_connect():
+        nonlocal ddb_connects
+        ddb_connects += 1
+        return orig_connect()
+
+    monkeypatch.setattr(store, "_connect", _count_ddb_connect)
+
+    orig_clone = YmsDuckDBStore._clone_wafer_record
+    clone_calls = 0
+
+    def _count_clone(rec: dict) -> dict:
+        nonlocal clone_calls
+        clone_calls += 1
+        return orig_clone(rec)
+
+    monkeypatch.setattr(YmsDuckDBStore, "_clone_wafer_record", staticmethod(_count_clone))
+
+    # 5a. Cold get_wafer_record clones ONCE (into cache) and isolates caller mutations
+    rec_w2 = store.get_wafer_record("LOT-NR-W02")
+    assert rec_w2 is not None and ddb_connects == 1 and clone_calls == 1
+    rec_w2["wafer_map"][0][0] = 77
+    rec_w2_warm = store.get_wafer_record("LOT-NR-W02")
+    assert rec_w2_warm is not None and rec_w2_warm["wafer_map"][0][0] == 1
+    assert ddb_connects == 1 and clone_calls == 2  # +1 clone on warm read
+
+    # 5b. Existing wafer with empty routing: cold detail uses 1 connect & 1 clone, negatively caches []
+    clone_calls = 0
+    det_empty_1 = store.get_wafer_detail_with_routing("LOT-NR-W01")
+    assert det_empty_1 is not None and det_empty_1["routing"] == []
+    assert ddb_connects == 2 and clone_calls == 1
+    det_empty_1["wafer_map"][0][0] = 88
+    det_empty_1["routing"].append({"step_id": "MUTATED"})
+
+    # Warm detail + get_wafer_routing + run_lot_commonality_with_wafer_routing reuse empty routing negative cache
+    det_empty_2 = store.get_wafer_detail_with_routing("LOT-NR-W01")
+    assert det_empty_2 is not None and det_empty_2["routing"] == [] and det_empty_2["wafer_map"][0][0] == 1
+    assert store.get_wafer_routing("LOT-NR-W01") == []
+    assert ddb_connects == 2  # 0 extra DuckDB connections!
+
+    # First commonality call fetches lot commonality (1 connect) while reusing cached empty routing for W01
+    comm_1, rt_1 = run_lot_commonality_with_wafer_routing(store, lot_id="LOT-NR", wafer_id="LOT-NR-W01", top_k=6)
+    assert comm_1["total_wafers"] == 2 and rt_1 == [] and ddb_connects == 3
+    # Second call hits both caches (0 extra connects)
+    comm_2, rt_2 = run_lot_commonality_with_wafer_routing(store, lot_id="LOT-NR", wafer_id="LOT-NR-W01", top_k=6)
+    assert comm_2 == comm_1 and rt_2 == [] and ddb_connects == 3
+
+    # Also verify cold get_wafer_routing directly caches empty routing for existing wafer (without prior detail call)
+    YmsDuckDBStore.clear_caches()
+    ddb_connects = 0
+    assert store.get_wafer_routing("LOT-NR-W01") == []
+    assert ddb_connects == 1
+    assert store.get_wafer_routing("LOT-NR-W01") == []
+    assert ddb_connects == 1  # hit negative cache!
+
+    # Unknown wafer must NOT pollute _WAFER_ROUTING_CACHE
+    rt_keys_before = set(YmsDuckDBStore._WAFER_ROUTING_CACHE.keys())
+    assert store.get_wafer_routing("NO-SUCH-WAFER-R96") == []
+    assert set(YmsDuckDBStore._WAFER_ROUTING_CACHE.keys()) == rt_keys_before
+
+    # Disk update adding a routing row automatically invalidates the negative cache
+    conn_upd = duckdb.connect(str(ddb_path))
+    conn_upd.execute(
+        "INSERT INTO lot_routing VALUES ('LOT-NR', 'LOT-NR-W01', 20, 'ETCH_MAIN', 'ETCH-03', 'CH-B', 'RCP_NEW', '2026-12-27 12:00:00')"
+    )
+    conn_upd.close()
+    refreshed_rt = store.get_wafer_routing("LOT-NR-W01")
+    assert len(refreshed_rt) == 1 and refreshed_rt[0]["chamber_id"] == "CH-B"
+
+    # 5c. find_similar_wafers argpartition Top-K: exact parity with reference stable sort across ties, exclusions, and large N
+    sim_db = tmp_path / "r96_sim_argpart.duckdb"
+    sim_rows = []
+    # 10 exact-tie wafers + 110 varied-angle wafers
+    for i in range(10):
+        sim_rows.append((f"W-TIE-{i:02d}", "LOT-SIM", 85.0, "Edge-Ring", True, json.dumps([1.0, 0.0, 0.0, 0.0])))
+    for i in range(110):
+        ang = (i + 1) * 0.025
+        sim_rows.append(
+            (f"W-ANG-{i:03d}", "LOT-SIM", 90.0, "Scratch", True, json.dumps([float(np.cos(ang)), float(np.sin(ang)), 0.0, 0.0]))
+        )
+    _create_wafers_duckdb(sim_db, sim_rows)
+    sim_store = YmsDuckDBStore(sim_db)
+
+    # Exact tie-breaking preserves original index order & honors exclude_wafer_id
+    tie_res = sim_store.find_similar_wafers([1.0, 0.0, 0.0, 0.0], exclude_wafer_id="W-TIE-00", top_k=5)
+    assert [r["wafer_id"] for r in tie_res] == [f"W-TIE-{i:02d}" for i in range(1, 6)]
+    assert all(r["similarity"] == 1.0 for r in tie_res)
+
+    # Non-tie query matches reference full-sort exactly for top_k=7 and caps top_k at 50
+    q_vec = [0.6, 0.8, 0.0, 0.0]
+    got_7 = sim_store.find_similar_wafers(q_vec, exclude_wafer_id="W-ANG-036", top_k=7)
+    mat, metas = sim_store._get_feature_matrix_by_dim()[4]
+    q_arr = np.asarray(q_vec, dtype=np.float32)
+    q_unit = q_arr / np.float32(np.linalg.norm(q_arr))
+    ref_scored = [
+        (float(s), idx, meta)
+        for idx, (s, meta) in enumerate(zip((mat @ q_unit).tolist(), metas))
+        if meta["wafer_id"] != "W-ANG-036"
+    ]
+    ref_scored.sort(key=lambda t: (-t[0], t[1]))
+    expected_7 = [{**m, "similarity": round(s, 4)} for s, _, m in ref_scored[:7]]
+    assert got_7 == expected_7
+
+    got_capped = sim_store.find_similar_wafers(q_vec, top_k=99)
+    assert len(got_capped) == 50
+    assert sim_store.find_similar_wafers(q_vec, top_k=True) == []  # type: ignore[arg-type]
+
+    # 6. Runtime async offload check + Write -> Read-Back closed loop across FastAPI routes
+    import asyncio
+
+    api_sdb = YmsSqliteStore(tmp_path / "r96_api_offload.db")
+    api_cfg = replace(get_settings(), sqlite_path=api_sdb.db_path, deepseek_api_key="", vision_vlm_enabled=False)
+    from_settings_on_worker: list[bool] = []
+
+    def _tracking_from_settings(_cfg=None):
+        try:
+            asyncio.get_running_loop()
+            on_worker = False  # running directly on event-loop thread!
+        except RuntimeError:
+            on_worker = True  # properly offloaded via asyncio.to_thread
+        from_settings_on_worker.append(on_worker)
+        return api_sdb
+
+    monkeypatch.setattr(main_mod, "get_settings", lambda: api_cfg)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", _tracking_from_settings)
+    client = TestClient(app)
+
+    # Empty knowledge search short-circuits WITHOUT touching SQLite at all
+    kb_empty = client.get("/api/yms/knowledge/search")
+    assert kb_empty.status_code == 200 and len(kb_empty.json()["results"]) > 0
+    assert from_settings_on_worker == []
+
+    # Non-empty knowledge search, analyses list, cases list, observability, bad-cases.jsonl all run offloaded
+    assert client.get("/api/yms/knowledge/search?q=Edge-Ring").status_code == 200
+    assert client.get("/api/yms/analyses?limit=10").status_code == 200
+    assert client.get("/api/yms/cases?status=all").status_code == 200
+    obs_api = client.get("/api/hub/observability")
+    assert obs_api.status_code == 200
+    assert obs_api.json()["daily_quota"]["usage_date"] == real_datetime.now(timezone.utc).date().isoformat()
+    assert client.get("/api/yms/analyses/bad-cases.jsonl").status_code == 200
+    assert len(from_settings_on_worker) == 5 and all(from_settings_on_worker)
+
+    # Write -> Read-Back via stream -> confirm -> report.md & analyses read-back
+    with client.stream("POST", "/api/yms/analyses/stream", json={"wafer_id": "LOT-202612-01-W01"}) as sse_resp:
+        assert sse_resp.status_code == 200
+        raw_sse = "".join(sse_resp.iter_text())
+    done_line = [
+        line[len("data: ") :]
+        for line in raw_sse.splitlines()
+        if line.startswith("data: ") and '"analysis_id"' in line and '"report"' in line
+    ][-1]
+    aid = json.loads(done_line)["analysis_id"]
+    assert aid
+    assert client.post(f"/api/yms/analyses/{aid}/review", json={"decision": "confirmed"}).status_code == 200
+    md_resp = client.get(f"/api/yms/analyses/{aid}/report.md")
+    assert md_resp.status_code == 200 and aid in md_resp.text
+    list_after = client.get("/api/yms/analyses?limit=10").json()
+    assert any(a["analysis_id"] == aid and a["status"] == "confirmed" for a in list_after["analyses"])
+

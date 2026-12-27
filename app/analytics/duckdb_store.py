@@ -329,9 +329,14 @@ class YmsDuckDBStore:
             return [dict(r) for r in cached]
 
     def _put_cached_wafer_routing(
-        self, sig: tuple[str, int, int, int, int, int], wafer_id: str, routing: list[dict[str, Any]]
+        self,
+        sig: tuple[str, int, int, int, int, int],
+        wafer_id: str,
+        routing: list[dict[str, Any]],
+        *,
+        allow_empty: bool = False,
     ) -> None:
-        if not routing:
+        if not routing and not allow_empty:
             return
         cache_key = (sig, str(wafer_id))
         stored = [dict(r) for r in routing]
@@ -385,7 +390,7 @@ class YmsDuckDBStore:
                 return None
             rec = self._parse_wafer_row(row)
         self._put_cached_wafer_record(sig, wafer_id, rec)
-        return self._clone_wafer_record(rec)
+        return rec
 
     def get_wafer_detail_with_routing(self, wafer_id: str) -> dict[str, Any] | None:
         """Fetch wafer record and MES routing with mtime-keyed bounded caching (single cold connection)."""
@@ -427,12 +432,12 @@ class YmsDuckDBStore:
 
         if cached_rec is None:
             self._put_cached_wafer_record(sig, wafer_id, rec)
-        if cached_routing is None and routing:
-            self._put_cached_wafer_routing(sig, wafer_id, routing)
+        if cached_routing is None:
+            # Wafer is confirmed to exist in `wafers`; negatively cache empty routing [] to prevent repeated misses.
+            self._put_cached_wafer_routing(sig, wafer_id, routing, allow_empty=True)
 
-        out = self._clone_wafer_record(rec)
-        out["routing"] = [dict(r) for r in routing]
-        return out
+        rec["routing"] = routing
+        return rec
 
     def get_wafer_records_batch(self, wafer_ids: list[str]) -> dict[str, dict[str, Any]]:
         """Batch-fetch multiple wafer records reusing mtime-keyed cache and a single DuckDB connection for misses."""
@@ -486,13 +491,28 @@ class YmsDuckDBStore:
         WHERE wafer_id = ?
         ORDER BY step_seq
         """
+        wafer_exists = False
         with self._connect() as conn:
             cur = conn.execute(sql, [wafer_id])
             cols = [d[0] for d in cur.description]
             rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+            if not rows:
+                with self._FEATURE_CACHE_LOCK:
+                    wafer_exists = (sig, str(wafer_id)) in self._WAFER_RECORD_CACHE
+                if not wafer_exists:
+                    wafer_exists = (
+                        conn.execute(
+                            "SELECT 1 FROM wafers WHERE wafer_id = ? LIMIT 1",
+                            [wafer_id],
+                        ).fetchone()
+                        is not None
+                    )
         if rows:
             self._put_cached_wafer_routing(sig, wafer_id, rows)
-        return [dict(r) for r in rows]
+        elif wafer_exists:
+            # Existing wafer with zero routing steps: cache [] negatively while refusing to cache unknown IDs.
+            self._put_cached_wafer_routing(sig, wafer_id, rows, allow_empty=True)
+        return rows
 
     def _db_file_signature(self) -> tuple[str, int, int, int, int, int]:
         if not self.db_path.exists():
@@ -606,16 +626,56 @@ class YmsDuckDBStore:
             return []
         mat, metas = bucket
         sims = mat @ q_unit
+        n = int(sims.shape[0])
+        if n == 0:
+            return []
 
-        scored: list[tuple[float, dict[str, Any]]] = []
-        for sim_raw, meta in zip(sims.tolist(), metas):
-            if exclude_wafer_id and meta["wafer_id"] == exclude_wafer_id:
+        k = max(1, min(safe_top_k, 50))
+        finite_mask = np.isfinite(sims)
+        if bool(np.all(finite_mask)):
+            valid_indices: np.ndarray | None = None
+            valid_sims = sims
+        else:
+            valid_indices = np.flatnonzero(finite_mask)
+            if valid_indices.size == 0:
+                return []
+            valid_sims = sims[valid_indices]
+
+        m = int(valid_sims.shape[0])
+        extra = 1 if exclude_wafer_id else 0
+        need = min(m, k + extra)
+        if need < m:
+            part_pos = np.argpartition(valid_sims, -need)[-need:]
+            kth_val = float(np.min(valid_sims[part_pos]))
+            # Preserve exact deterministic tie-breaking with stable sort when multiple items share kth_val.
+            if int(np.count_nonzero(valid_sims == kth_val)) > 1:
+                cand_pos = np.flatnonzero(valid_sims >= kth_val)
+            else:
+                cand_pos = part_pos
+        else:
+            cand_pos = np.arange(m)
+
+        cand_pairs: list[tuple[float, int]] = []
+        for pos_raw in cand_pos.tolist():
+            orig_idx = int(valid_indices[pos_raw]) if valid_indices is not None else int(pos_raw)
+            if exclude_wafer_id and metas[orig_idx]["wafer_id"] == exclude_wafer_id:
                 continue
-            if not math.isfinite(sim_raw):
-                continue
-            scored.append((sim_raw, {**meta, "similarity": round(sim_raw, 4)}))
-        scored.sort(key=lambda x: x[0], reverse=True)
-        return [item for _, item in scored[: max(1, min(safe_top_k, 50))]]
+            cand_pairs.append((float(valid_sims[pos_raw]), orig_idx))
+
+        # Edge fallback: if duplicate excluded wafer_ids caused fewer than k candidates when more exist
+        if exclude_wafer_id and len(cand_pairs) < k and need < m:
+            cand_pairs = []
+            for pos_raw in range(m):
+                orig_idx = int(valid_indices[pos_raw]) if valid_indices is not None else pos_raw
+                if metas[orig_idx]["wafer_id"] == exclude_wafer_id:
+                    continue
+                cand_pairs.append((float(valid_sims[pos_raw]), orig_idx))
+
+        cand_pairs.sort(key=lambda pair: (-pair[0], pair[1]))
+        return [
+            {**metas[orig_idx], "similarity": round(sim_val, 4)}
+            for sim_val, orig_idx in cand_pairs[:k]
+        ]
 
     def get_tool_history(self, step_id: str, tool_id: str) -> list[dict[str, Any]]:
         if not isinstance(step_id, str) or not isinstance(tool_id, str):
@@ -649,7 +709,7 @@ class YmsDuckDBStore:
                 self._TOOL_HISTORY_CACHE.move_to_end(cache_key)
                 while len(self._TOOL_HISTORY_CACHE) > self._MAX_METADATA_CACHE_ENTRIES:
                     self._TOOL_HISTORY_CACHE.popitem(last=False)
-        return [dict(r) for r in rows]
+        return rows
 
 
 __all__ = ["YmsDuckDBStore", "SqlGuardError"]

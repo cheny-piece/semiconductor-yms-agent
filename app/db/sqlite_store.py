@@ -7,7 +7,7 @@ import math
 import sqlite3
 import threading
 import uuid
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -17,6 +17,10 @@ from app.utils import safe_nonneg_int as _safe_nonneg_int, sanitize_json_value
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _utc_today() -> str:
+    return datetime.now(timezone.utc).date().isoformat()
 
 
 def _safe_json_loads(
@@ -59,10 +63,16 @@ class YmsSqliteStore:
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         resolved = self.db_path.resolve()
         with self._INIT_LOCK:
-            if resolved not in self._INITIALIZED_PATHS or not self.db_path.exists() or self.db_path.stat().st_size == 0:
+            needs_init = resolved not in self._INITIALIZED_PATHS
+            if not needs_init:
+                try:
+                    needs_init = self.db_path.stat().st_size == 0
+                except OSError:
+                    needs_init = True
+            if needs_init:
+                self.db_path.parent.mkdir(parents=True, exist_ok=True)
                 self._init_schema()
                 self._INITIALIZED_PATHS.add(resolved)
 
@@ -164,8 +174,6 @@ class YmsSqliteStore:
                     ON analyses(status, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_analyses_status_updated
                     ON analyses(status, updated_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_analyses_created
-                    ON analyses(created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_analyses_created_asc
                     ON analyses(created_at ASC);
                 CREATE INDEX IF NOT EXISTS idx_analyses_vision_route
@@ -183,12 +191,12 @@ class YmsSqliteStore:
                         status,
                         created_at DESC
                     );
-                CREATE INDEX IF NOT EXISTS idx_vca_analysis_id
-                    ON verified_case_analyses(analysis_id);
                 CREATE INDEX IF NOT EXISTS idx_vca_analysis_case
                     ON verified_case_analyses(analysis_id, case_id);
                 CREATE INDEX IF NOT EXISTS idx_fdc_archive_status_updated
                     ON fdc_case_archive(status, updated_at DESC);
+                DROP INDEX IF EXISTS idx_analyses_created;
+                DROP INDEX IF EXISTS idx_vca_analysis_id;
                 """
             )
             # Idempotent schema migration for existing SQLite databases
@@ -205,18 +213,20 @@ class YmsSqliteStore:
             self._backfill_verified_case_links(conn)
 
     def _backfill_verified_case_links(self, conn: sqlite3.Connection) -> None:
-        """Idempotently backfill verified_case_analyses for legacy DBs with merged cases."""
+        """Idempotently backfill verified_case_analyses for legacy DBs with merged cases (zero N+1 queries)."""
         vc_rows = conn.execute(
             """
-            SELECT case_id, analysis_id, defect_pattern,
-                   COALESCE(root_step, '') AS root_step,
-                   COALESCE(root_tool, '') AS root_tool,
-                   COALESCE(root_chamber, '') AS root_chamber,
-                   COALESCE(NULLIF(TRIM(status), ''), 'active') AS status,
-                   created_at
-            FROM verified_cases
-            ORDER BY CASE WHEN COALESCE(NULLIF(TRIM(status), ''), 'active') = 'active' THEN 0 ELSE 1 END,
-                     created_at DESC
+            SELECT vc.case_id, vc.analysis_id, vc.defect_pattern,
+                   COALESCE(vc.root_step, '') AS root_step,
+                   COALESCE(vc.root_tool, '') AS root_tool,
+                   COALESCE(vc.root_chamber, '') AS root_chamber,
+                   COALESCE(NULLIF(TRIM(vc.status), ''), 'active') AS status,
+                   vc.created_at,
+                   a.status AS owner_analysis_status
+            FROM verified_cases vc
+            LEFT JOIN analyses a ON a.analysis_id = vc.analysis_id
+            ORDER BY CASE WHEN COALESCE(NULLIF(TRIM(vc.status), ''), 'active') = 'active' THEN 0 ELSE 1 END,
+                     vc.created_at DESC
             """
         ).fetchall()
         if not vc_rows:
@@ -232,6 +242,7 @@ class YmsSqliteStore:
 
         sig_to_case: dict[tuple[str, str, str, str], str] = {}
         aid_to_case: dict[str, str] = {}
+        owner_inserts: list[tuple[str, str, str]] = []
         for vc in vc_rows:
             cid = str(vc["case_id"])
             aid = str(vc["analysis_id"] or "").strip()
@@ -245,48 +256,55 @@ class YmsSqliteStore:
                 sig_to_case[sig] = cid
             if aid:
                 aid_to_case.setdefault(aid, cid)
-                existing_cases = existing_vca_by_aid.get(aid)
-                if existing_cases and cid not in existing_cases:
+                if existing_vca_by_aid.get(aid):
+                    # Already linked to this case (or owned by another case): skip redundant insert.
                     continue
-                ana = conn.execute(
-                    "SELECT status FROM analyses WHERE analysis_id = ?",
-                    (aid,),
-                ).fetchone()
-                if ana is None or str(ana["status"] or "") == "confirmed":
-                    conn.execute(
-                        """
-                        INSERT OR IGNORE INTO verified_case_analyses (case_id, analysis_id, linked_at)
-                        VALUES (?, ?, ?)
-                        """,
-                        (cid, aid, str(vc["created_at"] or now)),
-                    )
+                owner_status = vc["owner_analysis_status"]
+                if owner_status is None or str(owner_status) == "confirmed":
+                    owner_inserts.append((cid, aid, str(vc["created_at"] or now)))
                     existing_vca_by_aid.setdefault(aid, set()).add(cid)
 
-        already_linked_aids = set(existing_vca_by_aid.keys())
+        if owner_inserts:
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO verified_case_analyses (case_id, analysis_id, linked_at)
+                VALUES (?, ?, ?)
+                """,
+                owner_inserts,
+            )
 
-        confirmed_rows = conn.execute(
+        # Only fetch confirmed analyses that still lack any verified_case_analyses link row.
+        unlinked_confirmed = conn.execute(
             """
-            SELECT analysis_id, final_pattern, report_json, updated_at, created_at
-            FROM analyses
-            WHERE status = 'confirmed'
+            SELECT a.analysis_id, a.final_pattern, a.report_json, a.updated_at, a.created_at
+            FROM analyses a
+            WHERE a.status = 'confirmed'
+              AND NOT EXISTS (
+                  SELECT 1 FROM verified_case_analyses vca
+                  WHERE vca.analysis_id = a.analysis_id
+              )
             """
         ).fetchall()
-        for cr in confirmed_rows:
+        if not unlinked_confirmed:
+            return
+
+        sig_inserts: list[tuple[str, str, str]] = []
+        for cr in unlinked_confirmed:
             aid = str(cr["analysis_id"])
-            if aid in already_linked_aids:
-                continue
             c_rep = _safe_json_loads(cr["report_json"], dict, dict)
             c_sig = _extract_case_signature(c_rep, str(cr["final_pattern"] or ""))
             target_cid = aid_to_case.get(aid) or sig_to_case.get(c_sig)
             if target_cid:
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO verified_case_analyses (case_id, analysis_id, linked_at)
-                    VALUES (?, ?, ?)
-                    """,
-                    (target_cid, aid, str(cr["updated_at"] or cr["created_at"] or now)),
-                )
-                already_linked_aids.add(aid)
+                sig_inserts.append((target_cid, aid, str(cr["updated_at"] or cr["created_at"] or now)))
+
+        if sig_inserts:
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO verified_case_analyses (case_id, analysis_id, linked_at)
+                VALUES (?, ?, ?)
+                """,
+                sig_inserts,
+            )
 
     def _seed_missing_case_links_conn(
         self,
@@ -374,7 +392,7 @@ class YmsSqliteStore:
         if isinstance(max_limit, bool) or max_limit <= 0:
             return False
         safe_tokens = _safe_nonneg_int(tokens)
-        today = date.today().isoformat()
+        today = _utc_today()
         col = "llm_calls" if kind == "llm" else "vlm_calls"
         conn = self._connect_autocommit()
         try:
@@ -403,7 +421,7 @@ class YmsSqliteStore:
         safe_tokens = _safe_nonneg_int(tokens)
         if safe_tokens <= 0:
             return
-        today = date.today().isoformat()
+        today = _utc_today()
         with self._session() as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO daily_usage (usage_date, llm_calls, vlm_calls, total_tokens) VALUES (?, 0, 0, 0)",
@@ -1490,7 +1508,7 @@ class YmsSqliteStore:
         safe_days_limit = max(1, min(int(days_limit), 30))
         llm_limit = max(0, int(max_daily_llm_calls))
         vlm_limit = max(0, int(max_daily_vlm_calls))
-        today = date.today().isoformat()
+        today = _utc_today()
 
         with self._session() as conn:
             today_row = conn.execute(
