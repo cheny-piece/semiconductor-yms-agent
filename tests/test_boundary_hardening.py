@@ -3263,7 +3263,7 @@ def test_round70_p0_08_admin_origin_guard_and_sql_cartesian_bypass_closure(tmp_p
         with pytest.raises(SqlGuardError, match="Cartesian product guard"):
             validate_and_rewrite_sql(bad_sql)
 
-    # Positive real DuckDB queries with legitimate joins (equi, NullSafeEQ, function-wrapped, AND filters, nested OR)
+    # Positive real DuckDB queries with legitimate joins (equi, function-wrapped, AND filters, nested OR)
     ddb_path = tmp_path / "r70_sql_guard.duckdb"
     conn = duckdb.connect(str(ddb_path))
     conn.execute(
@@ -3288,7 +3288,7 @@ def test_round70_p0_08_admin_origin_guard_and_sql_cartesian_bypass_closure(tmp_p
     valid_queries = [
         "SELECT w.wafer_id, r.chamber_id FROM v_wafer_summary w JOIN v_lot_routing r ON w.wafer_id = r.wafer_id AND r.chamber_id IS NOT NULL",
         "SELECT w.wafer_id, r.chamber_id FROM v_wafer_summary w JOIN v_lot_routing r ON LOWER(w.wafer_id) = LOWER(r.wafer_id)",
-        "SELECT w.wafer_id, m.contact_res_ohm FROM v_wafer_summary w LEFT JOIN v_wat_metrics m ON w.wafer_id IS NOT DISTINCT FROM m.wafer_id",
+        "SELECT w.wafer_id, m.contact_res_ohm FROM v_wafer_summary w LEFT JOIN v_wat_metrics m ON w.wafer_id = m.wafer_id",
         "SELECT w.wafer_id, r.chamber_id FROM v_wafer_summary w JOIN v_lot_routing r ON (w.wafer_id = r.wafer_id OR w.lot_id = r.lot_id) AND r.step_id = 'ETCH_MAIN'",
         "SELECT w.wafer_id, h.avg_yield_pct FROM v_wafer_summary w JOIN v_tool_history h ON created_date = stat_date",
     ]
@@ -4202,6 +4202,302 @@ def test_round89_perspective_b_sql_join_tautology_fdc_revoke_race_sqlite_immedia
         assert isinstance(tc_item["function"]["arguments"], str)
         json.loads(tool_reply["content"], parse_constant=_reject_nan)
     assert sdb.get_analysis(done_evt["analysis_id"]) is not None
+
+
+def test_round91_p0_11_sql_lossy_unnest_bypass_json_depth_and_fdc_revoke_timeout_archive(
+    tmp_path, monkeypatch
+) -> None:
+    """Round 91 (YMS-P0-11): block zero-length/lossy/NullSafeEQ/unqualified-subquery/UNNEST SQL bypasses,
+    harden deep-nested JSON RecursionError guards in utils & /api/yms/analyses/stream, and protect
+    write-ahead FDC case archive on ambiguous DELETE timeout/5xx via upstream reconciliation."""
+    from dataclasses import replace
+
+    from app.config import get_settings
+    from app.utils import exceeds_json_nesting_depth, extract_json_object, sanitize_json_value
+
+    # 1. SQL Guard: block zero-length LEFT/RIGHT/SUBSTRING, lossy TRY_CAST/BOOL CAST/const STRFTIME,
+    #    NullSafeEQ, unqualified CTE/subquery columns, and UNNEST/LATERAL row-amplification bypasses
+    blocked_r91_sqls = [
+        # Zero-length / negative / out-of-range string slicing & lossy TRIM
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON LEFT(a.wafer_id, 0) = LEFT(b.wafer_id, 0)",
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON RIGHT(a.wafer_id, 0) = RIGHT(b.wafer_id, 0)",
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON LEFT(a.wafer_id, -2) = LEFT(b.wafer_id, -2)",
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON SUBSTRING(a.wafer_id, 1, 0) = SUBSTRING(b.wafer_id, 1, 0)",
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON SUBSTR(a.wafer_id, 1, -1) = SUBSTR(b.wafer_id, 1, -1)",
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON SUBSTRING(a.wafer_id, 0, 1) = SUBSTRING(b.wafer_id, 0, 1)",
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON SUBSTRING(a.wafer_id, 200, 5) = SUBSTRING(b.wafer_id, 200, 5)",
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON TRIM(a.wafer_id, a.wafer_id) = TRIM(b.wafer_id, b.wafer_id)",
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON TRIM(a.wafer_id, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_') = TRIM(b.wafer_id, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_')",
+        # Lossy TRY_CAST / BOOLEAN CAST / VARCHAR(0) / constant STRFTIME / coarse DATE_TRUNC
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON TRY_CAST(a.wafer_id AS INT) = TRY_CAST(b.wafer_id AS INT)",
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON COALESCE(TRY_CAST(a.wafer_id AS INT), 0) = COALESCE(TRY_CAST(b.wafer_id AS INT), 0)",
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON CAST(a.slot_no AS BOOLEAN) = CAST(b.step_seq AS BOOLEAN)",
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON a.slot_no::BOOL = b.step_seq::BOOL",
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON CAST(a.slot_no AS LOGICAL) = CAST(b.step_seq AS LOGICAL)",
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON CAST(a.slot_no AS BIT) = CAST(b.step_seq AS BIT)",
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON CAST(a.slot_no AS DECIMAL(0, 0)) = CAST(b.step_seq AS DECIMAL(0, 0))",
+        "SELECT a.wafer_id, h.avg_yield_pct FROM v_wafer_summary a JOIN v_tool_history h ON STRFTIME(CAST(a.created_date AS DATE), 'FIXED') = STRFTIME(CAST(h.stat_date AS DATE), 'FIXED')",
+        "SELECT a.wafer_id, h.avg_yield_pct FROM v_wafer_summary a JOIN v_tool_history h ON STRFTIME(CAST(a.created_date AS DATE), '%%') = STRFTIME(CAST(h.stat_date AS DATE), '%%')",
+        "SELECT a.wafer_id, h.avg_yield_pct FROM v_wafer_summary a JOIN v_tool_history h ON STRFTIME(CAST(a.created_date AS DATE), '%C') = STRFTIME(CAST(h.stat_date AS DATE), '%C')",
+        "SELECT a.wafer_id, h.avg_yield_pct FROM v_wafer_summary a JOIN v_tool_history h ON DATE_TRUNC('century', CAST(a.created_date AS DATE)) = DATE_TRUNC('century', CAST(h.stat_date AS DATE))",
+        # NullSafeEQ Cartesian explosion on nullable columns
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON a.wafer_id IS NOT DISTINCT FROM b.wafer_id",
+        "SELECT a.tool_id, b.tool_id FROM v_tool_history a JOIN v_tool_history b ON a.pm_event IS NOT DISTINCT FROM b.pm_event",
+        # Unqualified subquery / CTE column bypasses
+        "SELECT a.wafer_id FROM v_wafer_summary a JOIN (SELECT wafer_id FROM v_lot_routing) b ON a.wafer_id = lot_id",
+        "SELECT a.wafer_id FROM (SELECT wafer_id, lot_id FROM v_wafer_summary) a JOIN v_lot_routing b ON wafer_id = lot_id",
+        "SELECT b.wafer_id FROM (SELECT 1 AS k FROM v_wafer_summary) a JOIN v_lot_routing b ON step_seq = b.step_seq",
+        "WITH c AS (SELECT wafer_id, lot_id FROM v_wafer_summary) SELECT r.wafer_id FROM c JOIN v_lot_routing r ON r.wafer_id = step_seq",
+        # UNNEST / LATERAL row amplification
+        "SELECT UNNEST([1, 2, 3]) FROM v_wafer_summary",
+        "SELECT UNNEST(string_split(wafer_id, '-')) FROM v_wafer_summary",
+        "SELECT w.wafer_id, t.x FROM v_wafer_summary w JOIN UNNEST([1, 2, 3]) AS t(x) ON w.slot_no = t.x",
+        "SELECT * FROM v_wafer_summary w, LATERAL (SELECT w.wafer_id) t",
+    ]
+    for bad_sql in blocked_r91_sqls:
+        try:
+            validate_and_rewrite_sql(bad_sql)
+        except SqlGuardError:
+            continue
+        pytest.fail(f"Expected SqlGuardError for: {bad_sql}")
+
+    # Positive real DuckDB execution: valid positive-length slicing, safe STRFTIME/DATE_TRUNC,
+    # qualified subquery JOINs, and secondary IS NOT DISTINCT FROM paired with strict EQ
+    ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    benign_r91_sqls = [
+        "SELECT a.wafer_id, b.chamber_id FROM v_wafer_summary a JOIN v_lot_routing b ON LEFT(a.wafer_id, 13) = LEFT(b.wafer_id, 13) LIMIT 5",
+        "SELECT a.wafer_id, b.chamber_id FROM v_wafer_summary a JOIN v_lot_routing b ON RIGHT(a.wafer_id, 3) = RIGHT(b.wafer_id, 3) LIMIT 5",
+        "SELECT a.wafer_id, b.chamber_id FROM v_wafer_summary a JOIN v_lot_routing b ON SUBSTRING(a.wafer_id, 1, 13) = SUBSTRING(b.wafer_id, 1, 13) LIMIT 5",
+        "SELECT a.wafer_id, h.avg_yield_pct FROM v_wafer_summary a JOIN v_tool_history h ON STRFTIME(CAST(a.created_date AS DATE), '%Y-%m-%d') = STRFTIME(CAST(h.stat_date AS DATE), '%Y-%m-%d') LIMIT 5",
+        "SELECT a.wafer_id, h.avg_yield_pct FROM v_wafer_summary a JOIN v_tool_history h ON DATE_TRUNC('day', CAST(a.created_date AS DATE)) = DATE_TRUNC('day', CAST(h.stat_date AS DATE)) LIMIT 5",
+        "SELECT a.wafer_id, b.chamber_id FROM v_wafer_summary a JOIN v_lot_routing b ON TRIM(a.wafer_id, ' ') = TRIM(b.wafer_id, ' ') LIMIT 5",
+        "SELECT a.wafer_id FROM v_wafer_summary a JOIN (SELECT wafer_id FROM v_lot_routing) b ON a.wafer_id = b.wafer_id LIMIT 5",
+        "SELECT a.wafer_id, b.chamber_id FROM v_wafer_summary a JOIN v_lot_routing b ON a.wafer_id = b.wafer_id AND a.lot_id IS NOT DISTINCT FROM b.lot_id LIMIT 5",
+    ]
+    for ok_sql in benign_r91_sqls:
+        validated = validate_and_rewrite_sql(ok_sql, max_limit=10)
+        assert validated.enforced_limit == 5
+        exec_res = ddb.execute_readonly_sql(ok_sql, max_limit=10)
+        assert isinstance(exec_res["rows"], list)
+
+    # 2. Deep-nested JSON RecursionError hardening in app/utils.py and POST /api/yms/analyses/stream
+    def _reject_nan(token: str) -> None:
+        raise ValueError(f"Non-RFC8259 constant: {token}")
+
+    deep_obj_json = '{"a":' * 1500 + '1' + '}' * 1500
+    deep_arr_json = '[' * 1500 + ']' * 1500
+    flat_braces_in_str = json.dumps({"csv_text": "{" * 300 + "\n1,2\n1,1\n"})
+    assert exceeds_json_nesting_depth(deep_obj_json, max_depth=64) is True
+    assert exceeds_json_nesting_depth(deep_arr_json, max_depth=64) is True
+    assert exceeds_json_nesting_depth(flat_braces_in_str, max_depth=64) is False
+
+    assert extract_json_object(deep_obj_json) is None
+    assert extract_json_object("prefix " + "{" * 1500 + " suffix") is None
+    assert extract_json_object('```json\n{"ok": true, "k": 1}\n```') == {"ok": True, "k": 1}
+
+    # sanitize_json_value survives 2000-level nesting, circular references, and preserves legitimate shared DAG nodes
+    deep_py_list: list = [float("nan")]
+    for _ in range(2000):
+        deep_py_list = [deep_py_list]
+    sanitized_deep_list = sanitize_json_value(deep_py_list)
+    json.loads(json.dumps(sanitized_deep_list, allow_nan=False), parse_constant=_reject_nan)
+
+    deep_py_dict: dict = {"leaf": float("inf")}
+    for _ in range(2000):
+        deep_py_dict = {"n": deep_py_dict}
+    sanitized_deep_dict = sanitize_json_value(deep_py_dict)
+    json.loads(json.dumps(sanitized_deep_dict, allow_nan=False), parse_constant=_reject_nan)
+
+    cyc_dict: dict = {"name": "root", "bad": float("nan")}
+    cyc_dict["self"] = cyc_dict
+    sanitized_cyc = sanitize_json_value(cyc_dict)
+    assert sanitized_cyc["name"] == "root"
+    assert sanitized_cyc["bad"] is None
+    assert sanitized_cyc["self"] is None
+    json.loads(json.dumps(sanitized_cyc, allow_nan=False), parse_constant=_reject_nan)
+
+    shared_leaf = {"v": float("nan"), "cnt": np.int64(7)}
+    dag_obj = {"left": shared_leaf, "right": shared_leaf}
+    sanitized_dag = sanitize_json_value(dag_obj)
+    assert sanitized_dag == {"left": {"v": None, "cnt": 7}, "right": {"v": None, "cnt": 7}}
+
+    db_path = tmp_path / "r91_p0_11.db"
+    sdb = YmsSqliteStore(db_path)
+    cfg = replace(
+        get_settings(),
+        sqlite_path=db_path,
+        fdc_base_url="http://fdc.invalid:8001",
+        fdc_admin_api_key="fdc-secret-r91",
+        deepseek_api_key="",
+        vlm_api_key="",
+        vision_vlm_enabled=False,
+    )
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _c=None: sdb)
+    client = TestClient(app)
+
+    for deep_payload in (deep_obj_json.encode("utf-8"), deep_arr_json.encode("utf-8")):
+        r_deep = client.post(
+            "/api/yms/analyses/stream",
+            content=deep_payload,
+            headers={"content-type": "application/json"},
+        )
+        assert r_deep.status_code == 422
+        assert isinstance(r_deep.json().get("detail"), str) and r_deep.json()["detail"]
+
+    # Positive check: valid JSON with >64 '{' inside string literal is NOT falsely rejected for nesting depth
+    r_braces_str = client.post(
+        "/api/yms/analyses/stream",
+        content=flat_braces_in_str.encode("utf-8"),
+        headers={"content-type": "application/json"},
+    )
+    assert r_braces_str.status_code == 422
+    assert "nesting depth" not in r_braces_str.json()["detail"].lower()
+
+    # 3. hub_fdc_revoke_case ambiguous timeout/5xx reconciliation protects write-ahead archive from accidental deletion
+    remote_chunks: dict[str, dict] = {
+        "case-r91-deleted-timeout": {
+            "chunk_id": "case-r91-deleted-timeout",
+            "title": "超时但上游已删案例",
+            "subsystem": "vacuum_pressure",
+            "text": "Vat Valve 卡滞导致腔室压漂。",
+        },
+        "case-r91-unknown-timeout": {
+            "chunk_id": "case-r91-unknown-timeout",
+            "title": "超时且核验不可达案例",
+            "subsystem": "rf_match",
+            "text": "RF 匹配器反射功率飙升。",
+        },
+        "case-r91-still-present": {
+            "chunk_id": "case-r91-still-present",
+            "title": "超时但上游仍在案例",
+            "subsystem": "helium_chuck",
+            "text": "He 背冷压力抖动。",
+        },
+        "case-r91-connect-err": {
+            "chunk_id": "case-r91-connect-err",
+            "title": "建连失败案例",
+            "subsystem": "tcp_rf",
+            "text": "TCP 功率波动。",
+        },
+        "case-r91-504-unknown": {
+            "chunk_id": "case-r91-504-unknown",
+            "title": "504 且核验失败案例",
+            "subsystem": "optical_oes",
+            "text": "OES 终点漂移。",
+        },
+    }
+    delete_behavior = {"mode": "normal"}
+    get_fail_after_delete = {"fail_next_get": False}
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload=None, text: str = "") -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text
+            self.headers = {"content-type": "application/json"}
+            self.content = (
+                json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                if payload is not None
+                else text.encode("utf-8")
+            )
+
+        def json(self):
+            return self._payload
+
+    class _TimeoutReconcileFdcClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url: str, **kwargs):
+            if get_fail_after_delete["fail_next_get"]:
+                get_fail_after_delete["fail_next_get"] = False
+                raise httpx.ReadTimeout("reconcile probe timed out")
+            return _FakeResp(200, list(remote_chunks.values()))
+
+        async def delete(self, url: str, headers=None, **kwargs):
+            cid = url.rsplit("/", 1)[-1]
+            mode = delete_behavior["mode"]
+            if mode == "delete_then_timeout":
+                remote_chunks.pop(cid, None)
+                raise httpx.ReadTimeout("upstream deleted then response timed out")
+            if mode == "timeout_and_probe_timeout":
+                remote_chunks.pop(cid, None)
+                get_fail_after_delete["fail_next_get"] = True
+                raise httpx.ReadTimeout("upstream timed out and stayed unreachable")
+            if mode == "timeout_still_present":
+                raise httpx.ReadTimeout("upstream timed out before deleting")
+            if mode == "connect_error":
+                raise httpx.ConnectError("connection refused")
+            if mode == "504_and_probe_timeout":
+                remote_chunks.pop(cid, None)
+                get_fail_after_delete["fail_next_get"] = True
+                return _FakeResp(504, text="gateway timeout")
+            remote_chunks.pop(cid, None)
+            return _FakeResp(200, {"deleted": cid})
+
+        async def post(self, url: str, headers=None, json=None, **kwargs):
+            if isinstance(json, dict) and json.get("chunk_id"):
+                remote_chunks[json["chunk_id"]] = {
+                    "chunk_id": json["chunk_id"],
+                    "title": json.get("title", ""),
+                    "subsystem": json.get("subsystem", "vacuum_pressure"),
+                    "text": json.get("body", ""),
+                }
+            return _FakeResp(201, {"created": True})
+
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", _TimeoutReconcileFdcClient)
+
+    # Case A: DELETE timed out AFTER upstream deleted -> reconciliation detects absent -> succeeds & keeps archive -> restore works
+    delete_behavior["mode"] = "delete_then_timeout"
+    r_a = client.post("/api/hub/fdc/cases/case-r91-deleted-timeout/revoke", json={"reason": "超时核验测试"})
+    assert r_a.status_code == 200
+    assert r_a.json()["case"]["chunk_id"] == "case-r91-deleted-timeout"
+    arch_a = sdb.get_archived_fdc_case("case-r91-deleted-timeout")
+    assert arch_a is not None and arch_a["status"] == "revoked" and "Vat Valve" in arch_a["body"]
+    # Write -> Read-Back closed loop: restore recovers the case cleanly
+    assert client.post("/api/hub/fdc/cases/case-r91-deleted-timeout/restore").status_code == 200
+    assert "case-r91-deleted-timeout" in remote_chunks
+    assert sdb.get_archived_fdc_case("case-r91-deleted-timeout")["status"] == "active"
+
+    # Case B: DELETE timed out AND reconcile probe also timed out -> 502 while PRESERVING write-ahead archive (zero data loss)
+    delete_behavior["mode"] = "timeout_and_probe_timeout"
+    r_b = client.post("/api/hub/fdc/cases/case-r91-unknown-timeout/revoke", json={"reason": "双重超时保归档"})
+    assert r_b.status_code == 502
+    assert "保留本地归档" in r_b.json()["detail"]
+    arch_b = sdb.get_archived_fdc_case("case-r91-unknown-timeout")
+    assert arch_b is not None and arch_b["status"] == "revoked" and "RF 匹配器" in arch_b["body"]
+    # Recoverable via restore once upstream comes back
+    assert client.post("/api/hub/fdc/cases/case-r91-unknown-timeout/restore").status_code == 200
+    assert "case-r91-unknown-timeout" in remote_chunks
+
+    # Case C: DELETE timed out BUT reconcile probe verifies chunk still exists upstream -> 502 & safely rolls back archive
+    delete_behavior["mode"] = "timeout_still_present"
+    r_c = client.post("/api/hub/fdc/cases/case-r91-still-present/revoke", json={"reason": "未删回滚"})
+    assert r_c.status_code == 502
+    assert sdb.get_archived_fdc_case("case-r91-still-present") is None
+    assert "case-r91-still-present" in remote_chunks
+
+    # Case D: ConnectError (never reached upstream) -> 502 & safely rolls back archive
+    delete_behavior["mode"] = "connect_error"
+    r_d = client.post("/api/hub/fdc/cases/case-r91-connect-err/revoke", json={"reason": "建连失败回滚"})
+    assert r_d.status_code == 502
+    assert sdb.get_archived_fdc_case("case-r91-connect-err") is None
+    assert "case-r91-connect-err" in remote_chunks
+
+    # Case E: HTTP 504 with unreachable reconcile probe -> 504 while PRESERVING write-ahead archive
+    delete_behavior["mode"] = "504_and_probe_timeout"
+    r_e = client.post("/api/hub/fdc/cases/case-r91-504-unknown/revoke", json={"reason": "504 保归档"})
+    assert r_e.status_code == 504
+    arch_e = sdb.get_archived_fdc_case("case-r91-504-unknown")
+    assert arch_e is not None and arch_e["status"] == "revoked" and "OES" in arch_e["body"]
+
 
 
 

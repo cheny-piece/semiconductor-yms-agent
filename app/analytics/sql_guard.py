@@ -63,6 +63,12 @@ ALLOWED_VIEW_COLUMNS: dict[str, frozenset[str]] = {
 
 ALLOWED_VIEWS: frozenset[str] = frozenset(ALLOWED_VIEW_COLUMNS.keys())
 
+_EXTRA_FORBIDDEN_NODES = tuple(
+    cls
+    for name in ("Unnest", "Explode", "ExplodeOuter", "Posexplode", "Lateral")
+    if (cls := getattr(exp, name, None)) is not None
+)
+
 FORBIDDEN_NODES = (
     exp.Drop,
     exp.Delete,
@@ -79,6 +85,7 @@ FORBIDDEN_NODES = (
     exp.Commit,
     exp.Rollback,
     exp.LoadData,
+    *_EXTRA_FORBIDDEN_NODES,
 )
 
 FORBIDDEN_FUNCTIONS: frozenset[str] = frozenset(
@@ -140,6 +147,13 @@ FORBIDDEN_FUNCTIONS: frozenset[str] = frozenset(
         "current_database",
         "current_schema",
         "current_schemas",
+        "unnest",
+        "explode",
+        "explode_outer",
+        "posexplode",
+        "flatten",
+        "list_duplicate",
+        "array_duplicate",
     }
 )
 
@@ -178,6 +192,11 @@ FORBIDDEN_FUNC_CLASSES: frozenset[str] = frozenset(
         "printf",
         "format",
         "space",
+        "unnest",
+        "explode",
+        "explodeouter",
+        "posexplode",
+        "flatten",
     }
 )
 
@@ -318,51 +337,97 @@ def _side_table_possibilities(
             can_prior = True
 
         if unq_names:
-            if rhs_base_view in ALLOWED_VIEW_COLUMNS:
-                if any(name in ALLOWED_VIEW_COLUMNS[rhs_base_view] for name in unq_names):
+            # Never conservatively assume unqualified columns belong to an opaque CTE/subquery:
+            # require explicit alias qualification whenever either side involves a non-base-view source.
+            has_known_rhs = rhs_base_view in ALLOWED_VIEW_COLUMNS
+            has_known_prior = bool(prior_views) and all(v in ALLOWED_VIEW_COLUMNS for v in prior_views.values())
+            if has_known_rhs and has_known_prior:
+                rhs_cols = ALLOWED_VIEW_COLUMNS[rhs_base_view]  # type: ignore[index]
+                prior_cols: set[str] = set()
+                for v in prior_views.values():  # type: ignore[union-attr]
+                    if v in ALLOWED_VIEW_COLUMNS:
+                        prior_cols.update(ALLOWED_VIEW_COLUMNS[v])
+                if any(name in rhs_cols and name not in prior_cols for name in unq_names):
                     can_rhs = True
-            else:
-                # Joined CTE/subquery with unknown output columns: allow unqualified reference conservatively
-                can_rhs = True
-
-            if prior_views:
-                has_unknown_prior = any(v is None for v in prior_views.values())
-                if has_unknown_prior:
+                if any(name in prior_cols and name not in rhs_cols for name in unq_names):
                     can_prior = True
-                else:
-                    prior_cols: set[str] = set()
-                    for v in prior_views.values():
-                        if v in ALLOWED_VIEW_COLUMNS:
-                            prior_cols.update(ALLOWED_VIEW_COLUMNS[v])
-                    if any(name in prior_cols for name in unq_names):
-                        can_prior = True
-            else:
-                can_prior = True
 
     return can_rhs, can_prior
 
 
-_SINGLE_ARG_KEY_TRANSFORMS = (
-    exp.Cast,
-    exp.TryCast,
+_SIMPLE_SINGLE_ARG_KEY_TRANSFORMS = (
     exp.Lower,
     exp.Upper,
-    exp.Trim,
-    exp.Substring,
-    exp.Left,
-    exp.Right,
     exp.Date,
     exp.Year,
     exp.Month,
     exp.Day,
 )
 
-_TEMPORAL_KEY_TRANSFORMS = (
-    exp.DateTrunc,
-    exp.TimeToStr,
-    exp.StrToTime,
-    exp.StrToDate,
+_ALLOWED_CAST_BASE_TYPES: frozenset[str] = frozenset(
+    {
+        "VARCHAR",
+        "TEXT",
+        "CHAR",
+        "NCHAR",
+        "NVARCHAR",
+        "BPCHAR",
+        "STRING",
+        "TINYINT",
+        "SMALLINT",
+        "INT",
+        "INTEGER",
+        "BIGINT",
+        "HUGEINT",
+        "UTINYINT",
+        "USMALLINT",
+        "UINT",
+        "UINTEGER",
+        "UBIGINT",
+        "UHUGEINT",
+        "INT1",
+        "INT2",
+        "INT4",
+        "INT8",
+        "INT128",
+        "FLOAT",
+        "DOUBLE",
+        "REAL",
+        "DECIMAL",
+        "NUMERIC",
+        "DATE",
+        "TIME",
+        "TIMETZ",
+        "TIMESTAMP",
+        "TIMESTAMPNTZ",
+        "TIMESTAMPTZ",
+        "TIMESTAMPLTZ",
+        "TIMESTAMP_S",
+        "TIMESTAMP_MS",
+        "TIMESTAMP_NS",
+        "DATETIME",
+        "UUID",
+    }
 )
+
+_ALLOWED_DATE_TRUNC_UNITS: frozenset[str] = frozenset(
+    {
+        "year",
+        "quarter",
+        "month",
+        "week",
+        "day",
+        "hour",
+        "minute",
+        "second",
+        "millisecond",
+        "microsecond",
+    }
+)
+
+# Require at least one real date/time directive (excluding constant text, %%, %C century, %p AM/PM, %n/%t)
+_VALID_STRFTIME_SPEC_CHARS: frozenset[str] = frozenset("YymdHjIMSFTsWUVGgxXcBbhkelufzZ")
+_STRFTIME_FLAGS: frozenset[str] = frozenset("-_0^#")
 
 
 def _is_scalar_key_literal(expr: exp.Expression) -> bool:
@@ -374,26 +439,156 @@ def _is_scalar_key_literal(expr: exp.Expression) -> bool:
     return False
 
 
+def _extract_int_literal(expr: exp.Expression | None) -> int | None:
+    if not isinstance(expr, exp.Expression):
+        return None
+    node = _unwrap_parens(expr)
+    sign = 1
+    if isinstance(node, exp.Neg) and isinstance(node.this, exp.Expression):
+        sign = -1
+        node = _unwrap_parens(node.this)
+    if isinstance(node, exp.Literal) and node.is_int:
+        try:
+            return sign * int(node.this)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _extract_positive_int_literal(expr: exp.Expression | None) -> int | None:
+    val = _extract_int_literal(expr)
+    return val if (val is not None and val >= 1) else None
+
+
+def _extract_string_literal(expr: exp.Expression | None) -> str | None:
+    if not isinstance(expr, exp.Expression):
+        return None
+    node = _unwrap_parens(expr)
+    if isinstance(node, exp.Literal) and node.is_string:
+        return str(node.this)
+    return None
+
+
+def _extract_unit_name(expr: exp.Expression | None) -> str | None:
+    literal = _extract_string_literal(expr)
+    if literal is not None:
+        return literal.strip().lower()
+    if isinstance(expr, exp.Expression):
+        node = _unwrap_parens(expr)
+        if isinstance(node, exp.Var) and node.name:
+            return str(node.name).strip().lower()
+    return None
+
+
+def _is_valid_strftime_format(expr: exp.Expression | None) -> bool:
+    fmt = _extract_string_literal(expr)
+    if not fmt:
+        return False
+    i = 0
+    n = len(fmt)
+    while i < n:
+        if fmt[i] == "%":
+            i += 1
+            if i < n and fmt[i] == "%":
+                i += 1
+                continue
+            if i < n and fmt[i] in _STRFTIME_FLAGS:
+                i += 1
+            if i < n and fmt[i] in _VALID_STRFTIME_SPEC_CHARS:
+                return True
+        else:
+            i += 1
+    return False
+
+
+def _is_safe_join_cast_type(target_type: exp.Expression | None) -> bool:
+    if not isinstance(target_type, exp.DataType):
+        return False
+    raw_type = target_type.this
+    type_name = str(raw_type.name if hasattr(raw_type, "name") else raw_type or "").strip().upper()
+    if type_name not in _ALLOWED_CAST_BASE_TYPES:
+        return False
+    # Reject lossy zero-length / negative-length types such as VARCHAR(0), CHAR(0), DECIMAL(0, 0)
+    for idx, param in enumerate(target_type.expressions):
+        val_expr: exp.Expression | None = param if isinstance(param, exp.Expression) else None
+        while isinstance(val_expr, exp.Expression) and not isinstance(val_expr, (exp.Literal, exp.Neg)):
+            inner = val_expr.this
+            if not isinstance(inner, exp.Expression):
+                break
+            val_expr = inner
+        dim = _extract_int_literal(val_expr)
+        if dim is not None:
+            if dim < 0:
+                return False
+            if idx == 0 and dim == 0:
+                return False
+    return True
+
+
 def _is_valid_join_key_operand(expr: exp.Expression) -> bool:
-    """Return True iff expr is a real column or safe deterministic scalar key transform (never a predicate/CASE/zero-fold)."""
+    """Return True iff expr is a real column or safe deterministic scalar key transform (never lossy/constant-folded)."""
     node = _unwrap_parens(expr)
     if isinstance(node, exp.Column):
         return True
-    if isinstance(node, _SINGLE_ARG_KEY_TRANSFORMS):
+    if isinstance(node, _SIMPLE_SINGLE_ARG_KEY_TRANSFORMS):
         return isinstance(node.this, exp.Expression) and _is_valid_join_key_operand(node.this)
-    if isinstance(node, _TEMPORAL_KEY_TRANSFORMS):
-        primary_candidates = [
-            arg for arg in (node.this, node.expression) if isinstance(arg, exp.Expression)
-        ]
-        if not primary_candidates:
+    if isinstance(node, exp.TryCast):
+        # TRY_CAST silently maps unparseable values to NULL, allowing COALESCE(TRY_CAST(...), 0) Cartesian folding.
+        return False
+    if isinstance(node, exp.Cast):
+        if bool(node.args.get("safe")):
             return False
-        has_valid_key = False
-        for arg in primary_candidates:
-            if _is_valid_join_key_operand(arg):
-                has_valid_key = True
-            elif not _is_scalar_key_literal(arg):
+        return (
+            isinstance(node.this, exp.Expression)
+            and _is_valid_join_key_operand(node.this)
+            and _is_safe_join_cast_type(node.to)
+        )
+    if isinstance(node, exp.Trim):
+        if not isinstance(node.this, exp.Expression) or not _is_valid_join_key_operand(node.this):
+            return False
+        if node.expression is not None:
+            chars = _extract_string_literal(node.expression)
+            if chars is None or len(chars) > 4:
                 return False
-        return has_valid_key
+        return True
+    if isinstance(node, (exp.Left, exp.Right)):
+        return (
+            isinstance(node.this, exp.Expression)
+            and _is_valid_join_key_operand(node.this)
+            and _extract_positive_int_literal(node.expression) is not None
+        )
+    if isinstance(node, exp.Substring):
+        if not isinstance(node.this, exp.Expression) or not _is_valid_join_key_operand(node.this):
+            return False
+        start_val = _extract_int_literal(node.args.get("start"))
+        if start_val is None or start_val == 0 or abs(start_val) > 64:
+            return False
+        length_arg = node.args.get("length")
+        if length_arg is not None and _extract_positive_int_literal(length_arg) is None:
+            return False
+        return True
+    if isinstance(node, exp.TimeToStr):
+        this_arg = node.this
+        fmt_arg = node.args.get("format") or node.expression
+        if not isinstance(this_arg, exp.Expression) or not isinstance(fmt_arg, exp.Expression):
+            return False
+        if _is_valid_join_key_operand(this_arg) and _is_valid_strftime_format(fmt_arg):
+            return True
+        if _is_valid_join_key_operand(fmt_arg) and _is_valid_strftime_format(this_arg):
+            return True
+        return False
+    if isinstance(node, (exp.DateTrunc, exp.TimestampTrunc)):
+        unit_str = _extract_unit_name(node.args.get("unit"))
+        if not unit_str or unit_str not in _ALLOWED_DATE_TRUNC_UNITS:
+            return False
+        return isinstance(node.this, exp.Expression) and _is_valid_join_key_operand(node.this)
+    if isinstance(node, (exp.StrToTime, exp.StrToDate)):
+        if not isinstance(node.this, exp.Expression) or not _is_valid_join_key_operand(node.this):
+            return False
+        fmt_arg = node.args.get("format") or node.expression
+        if fmt_arg is not None and not _is_valid_strftime_format(fmt_arg):
+            return False
+        return True
     if isinstance(node, exp.Coalesce):
         # First argument must itself be a real key operand; leading constant literal like COALESCE('x', col)
         # short-circuits to a constant and collapses the JOIN into a Cartesian product.
@@ -457,7 +652,8 @@ def _is_cross_table_join_predicate(
             )
             for d in disjuncts
         )
-    if not isinstance(node, (exp.EQ, exp.NullSafeEQ)):
+    # Reject NullSafeEQ (IS NOT DISTINCT FROM / <=>) as a primary JOIN equality because NULL=NULL pairs explode sparse columns
+    if not isinstance(node, exp.EQ):
         return False
     if not isinstance(node.left, exp.Expression) or not isinstance(node.right, exp.Expression):
         return False

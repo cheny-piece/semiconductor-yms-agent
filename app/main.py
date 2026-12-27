@@ -39,6 +39,7 @@ from app.hub.fdc_client import query_fdc_equipment_async
 from app.hub.registry import get_hub_agents_status
 from app.utils import (
     CUSTOM_UPLOAD_LOT_ID,
+    exceeds_json_nesting_depth,
     normalize_lot_id,
     safe_nonneg_int,
     sanitize_json_value,
@@ -336,8 +337,14 @@ async def analyze_wafer_stream(request: Request) -> StreamingResponse:
         label="/api/yms/analyses/stream",
     )
     try:
-        payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raw_text = raw_body.decode("utf-8") if raw_body else ""
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status_code=422, detail="Invalid JSON request body.") from exc
+    if raw_text and exceeds_json_nesting_depth(raw_text, max_depth=64):
+        raise HTTPException(status_code=422, detail="JSON request body exceeds maximum nesting depth.")
+    try:
+        payload = json.loads(raw_text) if raw_text else {}
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise HTTPException(status_code=422, detail="Invalid JSON request body.") from exc
     if not isinstance(payload, dict):
         raise HTTPException(status_code=422, detail="Request body must be a JSON object.")
@@ -383,7 +390,7 @@ async def analyze_wafer_stream(request: Request) -> StreamingResponse:
             detail="晶圆图不含有效 Die（全为 0 或矩阵为空），请检查上传的 CSV 数据。",
         )
 
-    del raw_body, payload, req
+    del raw_body, raw_text, payload, req
     return StreamingResponse(
         _make_yms_stream_generator(
             wafer_map=wafer_map,
@@ -740,6 +747,25 @@ def _assert_same_origin_for_mutation(request: Request, cfg: Any) -> None:
 _assert_same_origin_for_admin_mutation = _assert_same_origin_for_mutation
 
 
+async def _probe_fdc_chunk_presence(
+    client: Any,
+    base: str,
+    chunk_id: str,
+) -> Literal["present", "absent", "unknown"]:
+    """Re-query upstream FDC chunks after an ambiguous DELETE failure to verify whether chunk_id still exists."""
+    try:
+        resp = await client.get(f"{base}/api/knowledge/chunks")
+        if resp.status_code != 200:
+            return "unknown"
+        chunks = resp.json()
+        if not isinstance(chunks, list):
+            return "unknown"
+        exists = any(isinstance(c, dict) and str(c.get("chunk_id")) == chunk_id for c in chunks)
+        return "present" if exists else "absent"
+    except Exception:
+        return "unknown"
+
+
 @app.post("/api/hub/fdc/cases/{chunk_id}/revoke")
 async def hub_fdc_revoke_case(chunk_id: str, req: CaseRevokeRequest, request: Request) -> dict[str, Any]:
     cfg = get_settings()
@@ -788,19 +814,55 @@ async def hub_fdc_revoke_case(chunk_id: str, req: CaseRevokeRequest, request: Re
                 del_headers = {"X-API-Key": cfg.fdc_admin_api_key} if cfg.fdc_admin_api_key else {}
                 try:
                     del_resp = await client.delete(f"{base}/api/knowledge/chunks/{chunk_id}", headers=del_headers)
-                except Exception as exc:
+                except (
+                    httpx.ConnectError,
+                    httpx.ConnectTimeout,
+                    httpx.UnsupportedProtocol,
+                    httpx.InvalidURL,
+                ) as exc:
+                    # Request never reached upstream: safe to roll back write-ahead archive.
                     try:
                         await asyncio.to_thread(sdb.rollback_fdc_case_archive, chunk_id, prev_archived)
                     except Exception:
                         pass
                     raise HTTPException(status_code=502, detail=f"FDC 案例作废失败：{exc}") from exc
+                except Exception as exc:
+                    # Ambiguous transport failure (e.g. ReadTimeout / RemoteProtocolError): upstream may have deleted it.
+                    reconcile_state = await _probe_fdc_chunk_presence(client, base, chunk_id)
+                    if reconcile_state == "present":
+                        try:
+                            await asyncio.to_thread(sdb.rollback_fdc_case_archive, chunk_id, prev_archived)
+                        except Exception:
+                            pass
+                        raise HTTPException(status_code=502, detail=f"FDC 案例作废失败：{exc}") from exc
+                    if reconcile_state == "absent":
+                        return {"case": archived}
+                    raise HTTPException(
+                        status_code=502,
+                        detail=(
+                            f"FDC 案例作废结果未知（上游通信中断：{type(exc).__name__}），"
+                            "为防止案例永久丢失已保留本地归档快照，请刷新核对或按需恢复。"
+                        ),
+                    ) from exc
 
                 if del_resp.status_code not in (200, 204):
+                    err_status = del_resp.status_code if 400 <= del_resp.status_code < 600 else 502
+                    if 500 <= del_resp.status_code < 600:
+                        reconcile_state = await _probe_fdc_chunk_presence(client, base, chunk_id)
+                        if reconcile_state == "absent":
+                            return {"case": archived}
+                        if reconcile_state == "unknown":
+                            raise HTTPException(
+                                status_code=err_status,
+                                detail=(
+                                    f"FDC 索引摘除返回 HTTP {del_resp.status_code} 且核验不可达，"
+                                    "为防止案例永久丢失已保留本地归档快照，请刷新核对或按需恢复。"
+                                ),
+                            )
                     try:
                         await asyncio.to_thread(sdb.rollback_fdc_case_archive, chunk_id, prev_archived)
                     except Exception:
                         pass
-                    err_status = del_resp.status_code if 400 <= del_resp.status_code < 600 else 502
                     raise HTTPException(
                         status_code=err_status,
                         detail=f"FDC 索引摘除失败：{del_resp.text[:200]}",
