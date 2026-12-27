@@ -13,7 +13,8 @@
   a:focus-visible,
   input:focus-visible,
   select:focus-visible,
-  textarea:focus-visible {
+  textarea:focus-visible,
+  summary:focus-visible {
     @apply outline-none ring-2 ring-indigo-500/80 ring-offset-1 ring-offset-white dark:ring-offset-slate-900;
   }
 }

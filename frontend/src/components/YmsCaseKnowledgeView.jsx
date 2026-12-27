@@ -754,7 +754,7 @@ export default function YmsCaseKnowledgeView({
                 }
               }}
               placeholder="输入缺陷模式或工艺关键词（如 Edge-Ring 聚焦环 Scratch）"
-              className="flex-1 min-w-0 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400"
+              className="flex-1 min-w-0 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
             />
             <button
               type="button"
@@ -790,8 +790,8 @@ export default function YmsCaseKnowledgeView({
                       : "bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800"
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-slate-800 dark:text-slate-100">{h.title}</span>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="min-w-0 break-words font-semibold text-slate-800 dark:text-slate-100">{h.title}</span>
                     <span
                       className={`font-mono text-[10px] px-1.5 py-0.5 rounded shrink-0 ${
                         h.source === "verified_case_memory"
@@ -884,7 +884,7 @@ export default function YmsCaseKnowledgeView({
               setCaseFilter(e.target.value);
             }}
             placeholder="按案例号 / 缺陷模式 / 机台筛选..."
-            className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400"
+            className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
           />
 
           {casesError && (
@@ -1011,7 +1011,7 @@ export default function YmsCaseKnowledgeView({
                       </div>
                     </div>
 
-                    <p className={`mt-1.5 leading-relaxed ${isRevoked ? "line-through text-slate-500 dark:text-slate-400" : "text-slate-700 dark:text-slate-300"} ${isExpanded ? "" : "line-clamp-3"}`}>
+                    <p className={`mt-1.5 leading-relaxed ${isRevoked ? "line-through text-slate-600 dark:text-slate-400" : "text-slate-700 dark:text-slate-300"} ${isExpanded ? "" : "line-clamp-3"}`}>
                       {c.summary}
                     </p>
 
@@ -1074,7 +1074,7 @@ export default function YmsCaseKnowledgeView({
                             }
                           }}
                           placeholder="输入作废原因（保留审计留痕 · Esc 取消）"
-                          className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[200px] bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 rounded px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400"
+                          className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[200px] bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 rounded px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                         />
                         <button
                           type="button"
@@ -1541,23 +1541,23 @@ export default function YmsCaseKnowledgeView({
                       type="button"
                       aria-expanded={isExpanded}
                       onClick={() => setExpandedAnalysisId(isExpanded ? null : a.analysis_id)}
-                      className="w-full p-2 flex items-center justify-between gap-2 text-left hover:bg-slate-100/70 dark:hover:bg-slate-900/60 rounded-lg"
+                      className="w-full p-2 flex flex-wrap sm:flex-nowrap items-start sm:items-center justify-between gap-x-2 gap-y-1.5 text-left hover:bg-slate-100/70 dark:hover:bg-slate-900/60 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                     >
-                      <div className="min-w-0 flex items-center gap-1.5">
+                      <div className="min-w-0 flex-1 flex items-center gap-1.5">
                         {isExpanded ? (
-                          <ChevronDown className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+                          <ChevronDown className="w-3.5 h-3.5 text-slate-600 dark:text-slate-400 shrink-0" />
                         ) : (
-                          <ChevronRight className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+                          <ChevronRight className="w-3.5 h-3.5 text-slate-600 dark:text-slate-400 shrink-0" />
                         )}
-                        <div className="truncate">
-                          <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">{a.wafer_id}</span>
-                          <span className="ml-1.5 text-slate-600 dark:text-slate-400">{a.final_pattern}</span>
-                          <span className="ml-2 font-mono text-[10px] text-slate-600 dark:text-slate-400">
+                        <div className="min-w-0 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                          <span className="font-mono font-semibold text-slate-800 dark:text-slate-200 break-all">{a.wafer_id}</span>
+                          <span className="text-slate-600 dark:text-slate-400">{a.final_pattern}</span>
+                          <span className="font-mono text-[10px] text-slate-600 dark:text-slate-400">
                             {formatLocalTime(a.created_at)}
                           </span>
                         </div>
                       </div>
-                      <div className="flex items-center gap-1 shrink-0">
+                      <div className="flex flex-wrap items-center gap-1 pl-5 sm:pl-0 sm:shrink-0">
                         {isHistoryPinned && (
                           <span className="px-1.5 py-0.5 rounded bg-purple-100 text-purple-700 dark:bg-purple-500/20 dark:text-purple-300 text-[10px] font-medium">
                             历史定位
@@ -1725,7 +1725,7 @@ export default function YmsCaseKnowledgeView({
                               aria-label="选择驳回原因"
                               value={rejectReason}
                               onChange={(e) => setRejectReason(e.target.value)}
-                              className="w-full sm:w-auto max-w-full bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 rounded px-2 py-1 text-[11px] text-slate-900 dark:text-slate-100"
+                              className="w-full sm:w-auto max-w-full bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 rounded px-2 py-1 text-[11px] text-slate-900 dark:text-slate-100 focus:outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                             >
                               {REJECT_REASONS.map((r) => (
                                 <option key={r} value={r}>

@@ -1,5 +1,5 @@
 export const FOCUSABLE_SELECTOR =
-  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 
 /**
  * Compute the next focus target inside a modal dialog/drawer when Tab or Shift+Tab is pressed.
@@ -35,4 +35,27 @@ export function getNextFocusTrapIndex(focusableCount, activeIndex, shiftKey = fa
  */
 export function shouldHandleChildEscape({ active = false, hasTarget = false, modalBlocked = false } = {}) {
   return Boolean(active && hasTarget && !modalBlocked);
+}
+
+/**
+ * Resolve where keyboard focus should land after closing the mobile navigation drawer.
+ * - "navigate" (user picked a view inside the drawer): hand off focus to the updated view heading.
+ * - "dismiss" (Esc / backdrop / close button): restore focus to the mobile menu trigger button.
+ */
+export function resolveMobileDrawerCloseFocusTarget(reason) {
+  if (reason === "navigate") return "heading";
+  if (reason === "dismiss" || reason === true) return "trigger";
+  return "none";
+}
+
+/**
+ * Provide an explicit accessible name for desktop icon-only navigation buttons when the sidebar
+ * is collapsed, while letting the visible label + badge speak naturally when expanded.
+ */
+export function getNavItemAccessibleLabel(item, sidebarOpen) {
+  if (sidebarOpen || !item || typeof item !== "object") return undefined;
+  const label = typeof item.label === "string" ? item.label.trim() : "";
+  if (!label) return undefined;
+  const badge = typeof item.badge === "string" ? item.badge.trim() : "";
+  return badge ? `${label}（${badge}）` : label;
 }

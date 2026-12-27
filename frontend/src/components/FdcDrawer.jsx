@@ -30,8 +30,8 @@ function MiniSparkline({ name, points }) {
 
   return (
     <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-      <div className="flex items-center justify-between text-[11px] mb-1">
-        <span className="font-mono font-bold text-slate-800 dark:text-slate-100">{name}</span>
+      <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] mb-1">
+        <span className="font-mono font-bold text-slate-800 dark:text-slate-100 break-all">{name}</span>
         <span className="text-slate-600 dark:text-slate-400">红=异常 · 绿带=±2σ基线</span>
       </div>
       <svg
@@ -199,7 +199,7 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+        <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4 text-xs">
           {loading && (
             <div className="p-6 text-center text-slate-600 dark:text-slate-400 animate-pulse">
               正在实时调用 FDC 服务（:8001）拉取传感器波形与因果拓扑...
@@ -212,12 +212,12 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
               aria-live="assertive"
               className="p-3 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-300 dark:border-red-500/40 text-red-700 dark:text-red-200 flex flex-wrap items-center justify-between gap-2"
             >
-              <span>查询失败：{err}</span>
+              <span className="min-w-0 break-words">查询失败：{err}</span>
               <button
                 type="button"
                 disabled={loading}
                 onClick={() => setRetryTick((t) => t + 1)}
-                className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 text-[11px] font-medium hover:bg-red-100 dark:hover:bg-red-900/40 disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
+                className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 text-[11px] font-medium hover:bg-red-100 dark:hover:bg-red-900/40 disabled:opacity-50 disabled:cursor-not-allowed shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
               >
                 重新查询
               </button>
@@ -236,7 +236,7 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
                     type="button"
                     disabled={loading}
                     onClick={() => setRetryTick((t) => t + 1)}
-                    className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 text-[11px] font-medium hover:bg-amber-100 dark:hover:bg-amber-900/40 disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
+                    className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 text-[11px] font-medium hover:bg-amber-100 dark:hover:bg-amber-900/40 disabled:opacity-50 disabled:cursor-not-allowed shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                   >
                     重新查询
                   </button>
@@ -280,22 +280,22 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
               </div>
 
               <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1.5">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
-                    <Activity className="w-3.5 h-3.5 text-red-500" />
+                    <Activity className="w-3.5 h-3.5 text-red-500 shrink-0" />
                     设备型号与首要异常子系统
                   </span>
-                  <span className="px-2 py-0.5 rounded bg-red-100 text-red-800 dark:bg-red-500/20 dark:text-red-300 font-medium">
+                  <span className="px-2 py-0.5 rounded bg-red-100 text-red-800 dark:bg-red-500/20 dark:text-red-300 font-medium shrink-0">
                     {SUBSYSTEM_ZH[data.primary_subsystem] || data.primary_subsystem || "刻蚀子系统"}
                   </span>
                 </div>
-                <div className="text-slate-600 dark:text-slate-400">
+                <div className="text-slate-600 dark:text-slate-400 break-words leading-relaxed">
                   {data.machine_model} · Top 异常通道：
                   <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 ml-1">
                     {data.top_variable || "-"}
                   </span>
                   {data.pca?.t2 != null && (
-                    <span className="ml-2 font-mono text-[11px] text-indigo-600 dark:text-indigo-300">
+                    <span className="ml-2 inline-block font-mono text-[11px] text-indigo-600 dark:text-indigo-300">
                       (PCA T²={formatFiniteNumber(data.pca.t2, 1)} / SPE={formatFiniteNumber(data.pca.spe, 1)})
                     </span>
                   )}
@@ -322,14 +322,14 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
                   </div>
                   <div className="space-y-1.5">
                     {data.root_cause_sensors.map((s, i) => (
-                      <div key={i} className="p-2.5 rounded-lg bg-red-50/70 dark:bg-red-950/20 border border-red-200 dark:border-red-500/30 flex items-center justify-between">
-                        <div>
-                          <span className="font-mono font-bold text-red-800 dark:text-red-300">{s.variable}</span>
+                      <div key={i} className="p-2.5 rounded-lg bg-red-50/70 dark:bg-red-950/20 border border-red-200 dark:border-red-500/30 flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                          <span className="font-mono font-bold text-red-800 dark:text-red-300 break-all">{s.variable}</span>
                           {s.subsystem && (
-                            <span className="ml-2 text-slate-600 dark:text-slate-300">{SUBSYSTEM_ZH[s.subsystem] || s.subsystem}</span>
+                            <span className="text-slate-600 dark:text-slate-300">{SUBSYSTEM_ZH[s.subsystem] || s.subsystem}</span>
                           )}
                         </div>
-                        <div className="flex items-center gap-2 font-mono text-[11px]">
+                        <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] shrink-0">
                           {(s.shape_label || s.shape) && (
                             <span className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200">
                               {s.shape_label || SHAPE_ZH[s.shape] || s.shape}
@@ -373,7 +373,7 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
                         className="p-2.5 rounded-lg bg-indigo-50/60 dark:bg-indigo-950/25 border border-indigo-200 dark:border-indigo-500/30 space-y-1.5"
                       >
                         <div className="flex flex-wrap items-start justify-between gap-1.5">
-                          <span className="font-semibold text-slate-900 dark:text-slate-100 leading-snug">
+                          <span className="min-w-0 break-words font-semibold text-slate-900 dark:text-slate-100 leading-snug">
                             {c.title}
                           </span>
                           <div className="flex flex-wrap items-center gap-1 shrink-0">
@@ -393,7 +393,7 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
                           </div>
                         </div>
                         {c.summary && (
-                          <p className="text-[11px] leading-relaxed text-slate-700 dark:text-slate-300">
+                          <p className="text-[11px] leading-relaxed text-slate-700 dark:text-slate-300 break-words">
                             {c.summary}
                           </p>
                         )}
@@ -418,14 +418,16 @@ export default function FdcDrawer({ target, onClose, onOpenFullFdc }) {
               onClose();
               onOpenFullFdc(fdcWaferId);
             }}
-            className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+            className="max-w-full px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
           >
-            <ExternalLink className="w-3.5 h-3.5" />
-            {canOpenWithWafer
-              ? `带 ${fdcWaferId} 切入完整 FDC 工作台`
-              : loading
-              ? "正在匹配关联 FDC 晶圆..."
-              : "当前无关联 FDC 晶圆"}
+            <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+            <span className="break-words text-left">
+              {canOpenWithWafer
+                ? `带 ${fdcWaferId} 切入完整 FDC 工作台`
+                : loading
+                ? "正在匹配关联 FDC 晶圆..."
+                : "当前无关联 FDC 晶圆"}
+            </span>
           </button>
         </div>
       </div>

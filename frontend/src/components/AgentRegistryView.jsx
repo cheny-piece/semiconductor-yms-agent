@@ -359,7 +359,7 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
             <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2">
-              <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-400">
+              <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-600 dark:text-slate-400">
                 <span className="flex items-center gap-1">
                   <Cpu className="w-3.5 h-3.5 text-indigo-500" />
                   当日 LLM / VLM 调用余量
@@ -475,7 +475,7 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
                 <div
                   role="list"
                   aria-label={`最近 ${recentTrend.length} 次分析延迟趋势柱状图，最大耗时 ${maxLatencyMs} 毫秒`}
-                  className="h-24 flex items-stretch gap-1.5 pt-1"
+                  className="h-24 flex items-stretch gap-1 sm:gap-1.5 pt-1"
                 >
                   {recentTrend.map((item) => {
                     const latencyMs = Number(item.latency_ms) || 0;
@@ -526,7 +526,7 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
                 <div
                   role="status"
                   aria-live="polite"
-                  className="mt-2 pt-1.5 border-t border-slate-200/80 dark:border-slate-800 text-[10px] font-mono text-slate-600 dark:text-slate-300 truncate"
+                  className="mt-2 pt-1.5 border-t border-slate-200/80 dark:border-slate-800 text-[10px] font-mono text-slate-600 dark:text-slate-300 break-words leading-relaxed"
                 >
                   {activeLatencyItem
                     ? `${activeLatencyIsPinned ? "[已锁定] " : ""}${activeLatencyItem.wafer_id || activeLatencyItem.analysis_id} · ${ROUTE_LABEL_ZH[activeLatencyItem.vision_route] || activeLatencyItem.vision_route} · ${Number(activeLatencyItem.latency_ms) || 0} ms · ${Number(activeLatencyItem.total_tokens) || 0} tok`
@@ -536,7 +536,7 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
 
               <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex flex-col justify-between gap-2">
                 <div>
-                  <div className="flex items-center justify-between gap-2 mb-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                     <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
                       最近 {recentTrend.length} 次 Token 消耗趋势
                     </span>
@@ -547,7 +547,7 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
                   <div
                     role="list"
                     aria-label={`最近 ${recentTrend.length} 次 Token 消耗趋势柱状图，最高 ${maxTokens} tokens`}
-                    className="h-20 flex items-stretch gap-1.5 pt-1"
+                    className="h-20 flex items-stretch gap-1 sm:gap-1.5 pt-1"
                   >
                     {recentTrend.map((item) => {
                       const tok = Number(item.total_tokens) || 0;
@@ -596,7 +596,7 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
                   <div
                     role="status"
                     aria-live="polite"
-                    className="mt-2 pt-1.5 border-t border-slate-200/80 dark:border-slate-800 text-[10px] font-mono text-slate-600 dark:text-slate-300 truncate"
+                    className="mt-2 pt-1.5 border-t border-slate-200/80 dark:border-slate-800 text-[10px] font-mono text-slate-600 dark:text-slate-300 break-words leading-relaxed"
                   >
                     {activeTokenItem
                       ? `${activeTokenIsPinned ? "[已锁定] " : ""}${activeTokenItem.wafer_id || activeTokenItem.analysis_id} · ${Number(activeTokenItem.total_tokens) || 0} tokens · ¥${Number(activeTokenItem.estimated_cost_cny || 0).toFixed(4)}`

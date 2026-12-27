@@ -42,7 +42,12 @@ import { readHttpError } from "./utils/httpError.js";
 import { persistTheme, readStoredTheme } from "./utils/theme.js";
 import { readSseStream } from "./utils/sse.js";
 import { resolveNextTabIndex } from "./utils/tablistNav.js";
-import { FOCUSABLE_SELECTOR, getNextFocusTrapIndex } from "./utils/focusTrap.js";
+import {
+  FOCUSABLE_SELECTOR,
+  getNavItemAccessibleLabel,
+  getNextFocusTrapIndex,
+  resolveMobileDrawerCloseFocusTarget,
+} from "./utils/focusTrap.js";
 import { extractSimilarWaferMatches, formatToolCallSummary } from "./utils/toolCallSummary.js";
 import { shouldHoldPendingWafer } from "./utils/analysisLocate.js";
 import { resolveNextSelectedWaferId } from "./utils/analysisLocate.js";
@@ -282,6 +287,7 @@ export default function App() {
 
   const fileInputRef = useRef(null);
   const mobileMenuBtnRef = useRef(null);
+  const viewHeadingRef = useRef(null);
   const asideDrawerRef = useRef(null);
   const asideToggleBtnRef = useRef(null);
   const ymsTabRefs = useRef([]);
@@ -340,13 +346,24 @@ export default function App() {
   const mobileDrawerOpen = isMobileViewport && sidebarOpen;
   const modalOverlayOpen = Boolean(fdcDrawerTarget || mobileDrawerOpen);
 
-  const closeMobileDrawer = (restoreFocus = false) => {
+  const closeMobileDrawer = (focusReason = false) => {
     setSidebarOpen(false);
-    if (restoreFocus) {
+    const targetKind =
+      focusReason === "heading" || focusReason === "trigger"
+        ? focusReason
+        : resolveMobileDrawerCloseFocusTarget(focusReason);
+    if (targetKind !== "none") {
       window.setTimeout(() => {
-        const btn = mobileMenuBtnRef.current;
-        if (btn && btn.isConnected && btn.getClientRects().length > 0) {
-          btn.focus({ preventScroll: true });
+        const primaryEl = targetKind === "heading" ? viewHeadingRef.current : mobileMenuBtnRef.current;
+        const fallbackEl = targetKind === "heading" ? mobileMenuBtnRef.current : null;
+        const focusEl =
+          primaryEl && primaryEl.isConnected && primaryEl.getClientRects().length > 0
+            ? primaryEl
+            : fallbackEl && fallbackEl.isConnected && fallbackEl.getClientRects().length > 0
+            ? fallbackEl
+            : null;
+        if (focusEl && typeof focusEl.focus === "function") {
+          focusEl.focus({ preventScroll: true });
         }
       }, 0);
     }
@@ -1242,25 +1259,27 @@ export default function App() {
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeView === item.id;
+            const collapsedAriaLabel = getNavItemAccessibleLabel(item, sidebarOpen);
             return (
               <button
                 type="button"
                 key={item.id}
                 onClick={() => {
                   setActiveView(item.id);
-                  if (typeof window !== "undefined" && window.innerWidth < 768) {
-                    setSidebarOpen(false);
+                  if (isMobileViewport || (typeof window !== "undefined" && window.innerWidth < 768)) {
+                    closeMobileDrawer(resolveMobileDrawerCloseFocusTarget("navigate"));
                   }
                 }}
-                title={item.label}
+                title={item.badge ? `${item.label}（${item.badge}）` : item.label}
+                aria-label={collapsedAriaLabel}
                 aria-current={active ? "page" : undefined}
-                className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                className={`w-full flex items-center ${sidebarOpen ? "" : "md:justify-center"} gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
                   active
                     ? "bg-indigo-50 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-200"
                     : "text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
                 }`}
               >
-                <Icon className="w-4 h-4 shrink-0" />
+                <Icon aria-hidden="true" className="w-4 h-4 shrink-0" />
                 {sidebarOpen && (
                   <>
                     <span className="flex-1 text-left truncate">{item.label}</span>
@@ -1280,12 +1299,12 @@ export default function App() {
           <button
             type="button"
             onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-            className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+            className={`w-full flex items-center ${sidebarOpen ? "" : "md:justify-center"} gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500`}
             title="切换亮色/暗色主题"
             aria-label={isDark ? "切换亮色主题" : "切换暗色主题"}
             aria-pressed={isDark}
           >
-            {isDark ? <Sun className="w-4 h-4 text-amber-400 shrink-0" /> : <Moon className="w-4 h-4 text-indigo-600 shrink-0" />}
+            {isDark ? <Sun aria-hidden="true" className="w-4 h-4 text-amber-400 shrink-0" /> : <Moon aria-hidden="true" className="w-4 h-4 text-indigo-600 shrink-0" />}
             {sidebarOpen && <span>{isDark ? "切换亮色" : "切换暗色"}</span>}
           </button>
         </div>
@@ -1305,7 +1324,11 @@ export default function App() {
             >
               <PanelLeftOpen className="w-4 h-4" />
             </button>
-            <h1 className="text-sm font-bold tracking-tight text-slate-900 dark:text-slate-100 truncate">
+            <h1
+              ref={viewHeadingRef}
+              tabIndex={-1}
+              className="text-sm font-bold tracking-tight text-slate-900 dark:text-slate-100 truncate focus:outline-none"
+            >
               {activeView === "yms"
                 ? "晶圆良率归因 Agent 工作台 (YMS)"
                 : activeView === "fdc"

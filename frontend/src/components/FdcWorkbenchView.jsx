@@ -125,9 +125,9 @@ function WaveformCard({ name, points, isDark, highlight }) {
         highlight ? "border-indigo-500 ring-2 ring-indigo-500/20" : "border-slate-200 dark:border-slate-800"
       }`}
     >
-      <div className="flex items-center justify-between mb-1.5">
-        <span className="text-xs font-bold font-mono text-slate-800 dark:text-slate-100">{name}</span>
-        <span className="text-[10px] text-slate-500 dark:text-slate-400">红=当前 · 绿虚=基线 (±2σ)</span>
+      <div className="flex flex-wrap items-center justify-between gap-1 mb-1.5">
+        <span className="text-xs font-bold font-mono text-slate-800 dark:text-slate-100 break-all">{name}</span>
+        <span className="text-[10px] text-slate-600 dark:text-slate-400">红=当前 · 绿虚=基线 (±2σ)</span>
       </div>
       <svg
         viewBox={`0 0 ${W} ${H}`}
@@ -146,16 +146,16 @@ function WaveformCard({ name, points, isDark, highlight }) {
         <path d={bandPath} fill={isDark ? "rgba(16,185,129,0.16)" : "rgba(16,185,129,0.18)"} />
         <path d={refPath} fill="none" stroke="#10b981" strokeWidth="1.3" strokeDasharray="4 3" />
         <path d={valPath} fill="none" stroke="#ef4444" strokeWidth="1.8" />
-        <text x={pad.l - 4} y={pad.t + 8} textAnchor="end" fontSize="9" fill={isDark ? "#94a3b8" : "#64748b"}>
+        <text x={pad.l - 4} y={pad.t + 8} textAnchor="end" fontSize="9" fill={isDark ? "#94a3b8" : "#475569"}>
           {fmtAxis(maxY, spanY)}
         </text>
-        <text x={pad.l - 4} y={H - pad.b} textAnchor="end" fontSize="9" fill={isDark ? "#94a3b8" : "#64748b"}>
+        <text x={pad.l - 4} y={H - pad.b} textAnchor="end" fontSize="9" fill={isDark ? "#94a3b8" : "#475569"}>
           {fmtAxis(minY, spanY)}
         </text>
-        <text x={pad.l} y={H - 5} fontSize="9" fill={isDark ? "#94a3b8" : "#64748b"}>
+        <text x={pad.l} y={H - 5} fontSize="9" fill={isDark ? "#94a3b8" : "#475569"}>
           t={Number(sorted[0].time ?? 0).toFixed(0)}s
         </text>
-        <text x={W - pad.r} y={H - 5} textAnchor="end" fontSize="9" fill={isDark ? "#94a3b8" : "#64748b"}>
+        <text x={W - pad.r} y={H - 5} textAnchor="end" fontSize="9" fill={isDark ? "#94a3b8" : "#475569"}>
           t={Number(sorted[sorted.length - 1].time ?? sorted.length).toFixed(0)}s
         </text>
       </svg>
@@ -1373,7 +1373,7 @@ export default function FdcWorkbenchView({
                     }
                   }}
                   placeholder="输入故障现象或传感器名（如 Pressure Vat Valve RF Match）"
-                  className="flex-1 min-w-0 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500"
+                  className="flex-1 min-w-0 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                 />
                 <button
                   type="button"
@@ -1471,7 +1471,7 @@ export default function FdcWorkbenchView({
                 value={fdcCaseFilter}
                 onChange={(e) => setFdcCaseFilter(e.target.value)}
                 placeholder="按案例号 / 晶圆号 / 子系统筛选..."
-                className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500"
+                className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
               />
 
               {fdcCaseMsg.text && (
@@ -1500,7 +1500,7 @@ export default function FdcWorkbenchView({
               )}
 
               {filteredFdcCases.length === 0 ? (
-                <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400 border border-dashed border-slate-300 dark:border-slate-700 rounded-lg">
+                <div className="p-6 text-center text-xs text-slate-600 dark:text-slate-400 border border-dashed border-slate-300 dark:border-slate-700 rounded-lg">
                   {fdcCaseFilter.trim()
                     ? `没有匹配「${fdcCaseFilter.trim()}」的案例，请清空筛选词查看全部。`
                     : fdcCaseTab === "active"
@@ -1583,7 +1583,7 @@ export default function FdcWorkbenchView({
                             )}
                           </div>
                         </div>
-                        <p className={`mt-1.5 whitespace-pre-wrap leading-relaxed ${isRevoked ? "line-through text-slate-500 dark:text-slate-400" : "text-slate-600 dark:text-slate-400"} ${isExpanded ? "" : "line-clamp-3"}`}>
+                        <p className={`mt-1.5 whitespace-pre-wrap leading-relaxed ${isRevoked ? "line-through text-slate-600 dark:text-slate-400" : "text-slate-600 dark:text-slate-400"} ${isExpanded ? "" : "line-clamp-3"}`}>
                           {cleanMdText(bodyText) || "（该案例无正文内容）"}
                         </p>
                         {isRevoked && c.revoked_reason && (
@@ -1620,7 +1620,7 @@ export default function FdcWorkbenchView({
                                 }
                               }}
                               placeholder="输入作废原因（将保留归档快照并从索引摘除 · Esc 取消）"
-                              className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[200px] bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 rounded px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500"
+                              className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[200px] bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 rounded px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                             />
                             <button
                               type="button"
@@ -1643,7 +1643,7 @@ export default function FdcWorkbenchView({
                     );
                   })}
                   {filteredFdcCases.length > 12 && (
-                    <div className="pt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                    <div className="pt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-400">
                       <span>
                         {showAllFdcCases
                           ? `已展示全部 ${filteredFdcCases.length} 条案例`
@@ -1740,25 +1740,25 @@ export default function FdcWorkbenchView({
                 </h3>
                 <div className="grid grid-cols-2 gap-2.5 text-xs">
                   <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-500/30">
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">故障检出率</div>
+                    <div className="text-[11px] text-slate-600 dark:text-slate-400">故障检出率</div>
                     <div className="text-base font-bold text-emerald-700 dark:text-emerald-300 mt-0.5">
                       {auditSummary.fault_detections || "18/21"}
                     </div>
                   </div>
                   <div className="p-2.5 rounded-lg bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-500/30">
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">子系统定位准确</div>
+                    <div className="text-[11px] text-slate-600 dark:text-slate-400">子系统定位准确</div>
                     <div className="text-base font-bold text-sky-700 dark:text-sky-300 mt-0.5">
                       {auditSummary.detected_subsystem_localization || "18/18"}
                     </div>
                   </div>
                   <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">滑窗正常误报</div>
+                    <div className="text-[11px] text-slate-600 dark:text-slate-400">滑窗正常误报</div>
                     <div className="text-base font-bold text-slate-900 dark:text-slate-100 mt-0.5">
                       {auditSummary.moving_ref_normal_false_positives || "8/108"}
                     </div>
                   </div>
                   <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">算法版本</div>
+                    <div className="text-[11px] text-slate-600 dark:text-slate-400">算法版本</div>
                     <div className="text-xs font-mono font-bold text-indigo-600 dark:text-indigo-300 mt-1 truncate">
                       {auditSummary.method_version || "lam9600-v2"}
                     </div>
@@ -1786,7 +1786,7 @@ export default function FdcWorkbenchView({
                 name="fdc-wafer-select"
                 value={selectedWafer}
                 onChange={(e) => setSelectedWafer(e.target.value)}
-                className="min-w-0 max-w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+                className="min-w-0 max-w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus-visible:ring-indigo-500"
               >
                 {uploadedWafer && !alarms.some((a) => a.wafer_id === uploadedWafer.wafer_id) && (
                   <option value={uploadedWafer.wafer_id}>
@@ -1902,25 +1902,25 @@ export default function FdcWorkbenchView({
             <section className="lg:col-span-6 flex flex-col gap-4">
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 shadow-sm">
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400">健康指数</div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400">健康指数</div>
                   <div className="text-xl font-bold text-red-600 dark:text-red-400 mt-0.5">
                     {formatFiniteNumber(det.health_index, 1)}
                   </div>
                 </div>
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 shadow-sm">
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400">最大 |Z|</div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400">最大 |Z|</div>
                   <div className="text-xl font-bold text-amber-600 dark:text-amber-400 mt-0.5">
                     {formatZScore(det.max_abs_z, 2)}
                   </div>
                 </div>
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 shadow-sm">
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400">PCA T²</div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400">PCA T²</div>
                   <div className="text-xl font-bold text-sky-600 dark:text-sky-400 mt-0.5">
                     {formatFiniteNumber(mv.t2, 1)}
                   </div>
                 </div>
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 shadow-sm">
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400">PCA SPE</div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400">PCA SPE</div>
                   <div className="text-xl font-bold text-purple-600 dark:text-purple-400 mt-0.5">
                     {formatFiniteNumber(mv.spe, 1)}
                   </div>
@@ -1983,12 +1983,12 @@ export default function FdcWorkbenchView({
                               {mm.rfm.is_anomaly ? "超限异常" : "正常"} · {formatZScore(mm.rfm.top5_rms_z, 2)}
                             </span>
                           ) : (
-                            <span className="text-[10px] text-slate-500 dark:text-slate-400">无数据</span>
+                            <span className="text-[10px] text-slate-600 dark:text-slate-400">无数据</span>
                           )}
                         </div>
                         {mm.rfm ? (
                           <>
-                            <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-slate-500 dark:text-slate-400">
+                            <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-slate-600 dark:text-slate-400">
                               <span>阈值 2.8σ · 瞬态峰值 {formatZScore(mm.rfm.temporal?.temporal_peak_z, 1)}</span>
                               {mm.rfm.temporal?.transient_flag && (
                                 <span className="px-1.5 py-0.5 rounded bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-300 font-semibold">
@@ -2007,7 +2007,7 @@ export default function FdcWorkbenchView({
                                       <span className="text-slate-700 dark:text-slate-200 truncate max-w-[70%]" title={ch.channel}>
                                         {ch.channel}
                                       </span>
-                                      <span className={absZ >= 2.8 ? "text-red-600 dark:text-red-400 font-semibold" : "text-slate-500 dark:text-slate-400"}>
+                                      <span className={absZ >= 2.8 ? "text-red-600 dark:text-red-400 font-semibold" : "text-slate-600 dark:text-slate-400"}>
                                         {formatZScore(ch?.z_score, 2)}
                                       </span>
                                     </div>
@@ -2023,7 +2023,7 @@ export default function FdcWorkbenchView({
                             </div>
                           </>
                         ) : (
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400 py-2">该片晶圆未匹配到 RFM 谐波记录</div>
+                          <div className="text-[11px] text-slate-600 dark:text-slate-400 py-2">该片晶圆未匹配到 RFM 谐波记录</div>
                         )}
                       </div>
 
@@ -2045,12 +2045,12 @@ export default function FdcWorkbenchView({
                               {mm.oes.is_anomaly ? "超限异常" : "正常"} · {formatZScore(mm.oes.top5_rms_z, 2)}
                             </span>
                           ) : (
-                            <span className="text-[10px] text-slate-500 dark:text-slate-400">无数据</span>
+                            <span className="text-[10px] text-slate-600 dark:text-slate-400">无数据</span>
                           )}
                         </div>
                         {mm.oes ? (
                           <>
-                            <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-slate-500 dark:text-slate-400">
+                            <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-slate-600 dark:text-slate-400">
                               <span>
                                 阈值 3.6σ · 光强斜率 {formatFiniteNumber(mm.oes.temporal?.total_intensity_slope, 1)}
                               </span>
@@ -2076,7 +2076,7 @@ export default function FdcWorkbenchView({
                                           </span>
                                         )}
                                       </span>
-                                      <span className={absZ >= 3.6 ? "text-red-600 dark:text-red-400 font-semibold shrink-0 ml-1" : "text-slate-500 dark:text-slate-400 shrink-0 ml-1"}>
+                                      <span className={absZ >= 3.6 ? "text-red-600 dark:text-red-400 font-semibold shrink-0 ml-1" : "text-slate-600 dark:text-slate-400 shrink-0 ml-1"}>
                                         {formatZScore(ch?.z_score, 2)}
                                       </span>
                                     </div>
@@ -2092,7 +2092,7 @@ export default function FdcWorkbenchView({
                             </div>
                           </>
                         ) : (
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400 py-2">该片晶圆未匹配到 OES 光谱记录</div>
+                          <div className="text-[11px] text-slate-600 dark:text-slate-400 py-2">该片晶圆未匹配到 OES 光谱记录</div>
                         )}
                       </div>
                     </div>
@@ -2116,7 +2116,7 @@ export default function FdcWorkbenchView({
                     aria-label="切换查看任意 18 通道"
                     value={selectedChannelVar}
                     onChange={(e) => inspectChannel(e.target.value)}
-                    className="max-w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-2 py-0.5 text-[11px] text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+                    className="max-w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-2 py-0.5 text-[11px] text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus-visible:ring-indigo-500"
                   >
                     <option value="">切换查看任意 18 通道...</option>
                     {(detail?.all_signals || []).map((s) => (
@@ -2145,7 +2145,7 @@ export default function FdcWorkbenchView({
                     ))}
                   </div>
                 ) : (
-                  <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-dashed border-slate-300 dark:border-slate-800 text-center text-xs text-slate-500 dark:text-slate-400">
+                  <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-dashed border-slate-300 dark:border-slate-800 text-center text-xs text-slate-600 dark:text-slate-400">
                     {loading || detailLoading ? "正在加载 FDC 传感器通道波形..." : "暂无可渲染的 SVID 传感器波形，请选择告警晶圆或上传 CSV。"}
                   </div>
                 )}
@@ -2157,7 +2157,7 @@ export default function FdcWorkbenchView({
                   物理因果拓扑 & Top 贡献传感器（点击传感器看波形）
                 </h3>
                 <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <span className="text-slate-500 dark:text-slate-400">上游根因：</span>
+                  <span className="text-slate-600 dark:text-slate-400">上游根因：</span>
                   {(causal.likely_upstream_roots || []).length > 0 ? (
                     causal.likely_upstream_roots.map((r) => (
                       <span key={r} className="px-2 py-0.5 rounded-full bg-red-100 text-red-800 border border-red-300 dark:bg-red-500/20 dark:text-red-300 font-semibold">
@@ -2165,11 +2165,11 @@ export default function FdcWorkbenchView({
                       </span>
                     ))
                   ) : (
-                    <span className="text-[11px] text-slate-500 dark:text-slate-400">当前晶圆无显著上游异常子系统</span>
+                    <span className="text-[11px] text-slate-600 dark:text-slate-400">当前晶圆无显著上游异常子系统</span>
                   )}
                   {(causal.likely_downstream_symptoms || []).length > 0 && (
                     <>
-                      <span className="text-slate-500 dark:text-slate-400 ml-2">下游伴随：</span>
+                      <span className="text-slate-600 dark:text-slate-400 ml-2">下游伴随：</span>
                       {causal.likely_downstream_symptoms.map((s, i) => {
                         const sub = typeof s === "string" ? s : s.subsystem;
                         return (
@@ -2209,7 +2209,7 @@ export default function FdcWorkbenchView({
                     })}
                   </div>
                 ) : (
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400">暂无 Top 贡献传感器列表</div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400">暂无 Top 贡献传感器列表</div>
                 )}
               </div>
             </section>
@@ -2241,7 +2241,7 @@ export default function FdcWorkbenchView({
                         runSseAnalysis();
                       }
                     }}
-                    className="flex-1 min-w-0 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+                    className="flex-1 min-w-0 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus-visible:ring-indigo-500"
                     placeholder="输入想让 FDC Agent 重点排查的问题..."
                   />
                   <button
@@ -2390,7 +2390,7 @@ export default function FdcWorkbenchView({
                             }
                           }}
                           placeholder="例如：更换部件后需要跑几片控片？"
-                          className="flex-1 min-w-0 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+                          className="flex-1 min-w-0 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus-visible:ring-indigo-500"
                         />
                         <button
                           type="button"
@@ -2434,7 +2434,7 @@ export default function FdcWorkbenchView({
                           aria-label="EE 复核依据"
                           value={reviewNote}
                           onChange={(e) => setReviewNote(e.target.value)}
-                          className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[180px] bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+                          className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[180px] bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus-visible:ring-indigo-500"
                           placeholder="EE 复核依据..."
                         />
                         <button
@@ -2524,9 +2524,9 @@ export default function FdcWorkbenchView({
                   <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
                     {toolTrace.map((t, i) => (
                       <details key={i} className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs">
-                        <summary className="cursor-pointer font-mono font-semibold text-sky-700 dark:text-sky-300 flex items-center justify-between gap-2">
-                          <span>#{i + 1} · {t.tool || t.name || "tool_call"}</span>
-                          <span className="text-[10px] font-sans font-normal text-slate-500 dark:text-slate-400">
+                        <summary className="cursor-pointer rounded font-mono font-semibold text-sky-700 dark:text-sky-300 flex flex-wrap items-center justify-between gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500">
+                          <span className="break-all">#{i + 1} · {t.tool || t.name || "tool_call"}</span>
+                          <span className="text-[10px] font-sans font-normal text-slate-600 dark:text-slate-400">
                             {t.elapsed_ms != null ? `${t.elapsed_ms}ms · ` : ""}点击展开参数/返回
                           </span>
                         </summary>

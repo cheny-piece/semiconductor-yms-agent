@@ -170,7 +170,7 @@ export default function WaferMapCanvas({ waferMap, title, isDark }) {
             {title || "晶圆缺陷热力图 (Wafer Map)"}
           </h3>
           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
-            <p aria-live="polite" role="status">
+            <p id="wafer-map-die-status" aria-live="polite" role="status">
               {hoverInfo
                 ? `Die (${hoverInfo.x}, ${hoverInfo.y}) · ${STATUS_LABEL[hoverInfo.status] ?? STATUS_LABEL[0]}`
                 : selectedDie
@@ -231,8 +231,10 @@ export default function WaferMapCanvas({ waferMap, title, isDark }) {
             <canvas
               ref={canvasRef}
               tabIndex={0}
-              role="img"
+              role="application"
               aria-roledescription="晶圆热力图坐标检查器"
+              aria-describedby="wafer-map-die-status"
+              aria-keyshortcuts="ArrowUp ArrowDown ArrowLeft ArrowRight Home End Escape"
               aria-label={`晶圆缺陷热力图 (${dims.cols}×${dims.rows})，点击或使用方向键检查单颗 Die 坐标，按 Esc 取消锁定`}
               onMouseMove={handleMouseMove}
               onMouseLeave={() => setHoverInfo(null)}

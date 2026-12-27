@@ -5066,6 +5066,214 @@ def test_round93_p1_34_inline_review_closure_reload_wafer_guard_csv_rollback_and
     assert after_stale_patch["linked_case_id"] == case_b
 
 
+def test_round94_p1_35_wafer_a11y_role_mobile_drawer_focus_narrow_layout_and_fdc_contrast_focus(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import re
+
+    # 1. Happy path + boundary + negative: Node verification of collapsed-nav aria-label & mobile drawer focus handoff
+    assert (
+        _run_focus_trap_helper(
+            "getNavItemAccessibleLabel",
+            [{"id": "yms", "label": "YMS 良率归因", "badge": "在线"}, False],
+        )
+        == "YMS 良率归因（在线）"
+    )
+    assert (
+        _run_focus_trap_helper(
+            "getNavItemAccessibleLabel",
+            [{"id": "registry", "label": "Agent 注册中心", "badge": ""}, False],
+        )
+        == "Agent 注册中心"
+    )
+    # Expanded sidebar lets visible text + badge speak naturally (returns undefined -> serialized absent)
+    node = _find_node()
+    if node:
+        util_url = (FRONTEND_SRC / "utils" / "focusTrap.js").resolve().as_uri()
+        probe = subprocess.run(
+            [
+                node,
+                "--input-type=module",
+                "-e",
+                f"import {{ FOCUSABLE_SELECTOR, getNavItemAccessibleLabel }} from '{util_url}';"
+                "console.log(JSON.stringify({"
+                "expandedIsUndef: getNavItemAccessibleLabel({ label: 'YMS', badge: '在线' }, true) === undefined,"
+                "emptyLabelIsUndef: getNavItemAccessibleLabel({ label: '   ', badge: '在线' }, false) === undefined,"
+                "nullItemIsUndef: getNavItemAccessibleLabel(null, false) === undefined,"
+                "hasSummary: FOCUSABLE_SELECTOR.includes('summary')"
+                "}));",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        probe_data = json.loads(probe.stdout.strip())
+        assert probe_data == {
+            "expandedIsUndef": True,
+            "emptyLabelIsUndef": True,
+            "nullItemIsUndef": True,
+            "hasSummary": True,
+        }
+
+    assert _run_focus_trap_helper("resolveMobileDrawerCloseFocusTarget", ["navigate"]) == "heading"
+    assert _run_focus_trap_helper("resolveMobileDrawerCloseFocusTarget", ["dismiss"]) == "trigger"
+    assert _run_focus_trap_helper("resolveMobileDrawerCloseFocusTarget", [True]) == "trigger"
+    for no_focus in (False, None, "", "unknown"):
+        assert _run_focus_trap_helper("resolveMobileDrawerCloseFocusTarget", [no_focus]) == "none"
+
+    # WCAG 2.1 AA contrast math for upgraded light-mode SVG axis (#475569) & placeholder (#64748b vs legacy #94a3b8)
+    for bg in ("#ffffff", "#f8fafc"):
+        assert _wcag_contrast_ratio("#475569", bg) >= 7.0
+        assert _wcag_contrast_ratio("#64748b", bg) >= 4.5
+        assert _wcag_contrast_ratio("#94a3b8", bg) < 3.0
+
+    # 2. WaferMapCanvas: interactive canvas uses role="application" (NOT role="img" which intercepts arrow keys)
+    wafer_canvas = (FRONTEND_SRC / "components" / "WaferMapCanvas.jsx").read_text(encoding="utf-8")
+    canvas_tags = _extract_jsx_opening_tags(wafer_canvas, ("canvas",))
+    interactive_canvas = [tag for _, tag in canvas_tags if "ref={canvasRef}" in tag]
+    assert len(interactive_canvas) == 1
+    assert 'role="application"' in interactive_canvas[0]
+    assert 'role="img"' not in interactive_canvas[0]
+    assert 'aria-describedby="wafer-map-die-status"' in interactive_canvas[0]
+    assert 'aria-keyshortcuts="ArrowUp ArrowDown ArrowLeft ArrowRight Home End Escape"' in interactive_canvas[0]
+    assert 'id="wafer-map-die-status"' in wafer_canvas
+
+    # 3. App.jsx: collapsed desktop nav aria-label & mobile drawer close focus handoff to view heading
+    app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
+    for token in (
+        "getNavItemAccessibleLabel",
+        "resolveMobileDrawerCloseFocusTarget",
+        "const viewHeadingRef = useRef(null);",
+        "const collapsedAriaLabel = getNavItemAccessibleLabel(item, sidebarOpen);",
+        "aria-label={collapsedAriaLabel}",
+        'closeMobileDrawer(resolveMobileDrawerCloseFocusTarget("navigate"))',
+        "ref={viewHeadingRef}",
+        "tabIndex={-1}",
+    ):
+        assert token in app_jsx
+    # Raw setSidebarOpen(false) on mobile nav click without focus handoff must be gone
+    nav_idx = app_jsx.index('id="fab-primary-nav"')
+    nav_end = app_jsx.index("</nav>", nav_idx)
+    nav_block = app_jsx[nav_idx:nav_end]
+    assert "setSidebarOpen(false)" not in nav_block
+
+    # 4. 390px narrow-screen non-truncation / wrapping contracts across AgentRegistryView, YmsCaseKnowledgeView, FdcDrawer
+    registry_view = (FRONTEND_SRC / "components" / "AgentRegistryView.jsx").read_text(encoding="utf-8")
+    kb_view = (FRONTEND_SRC / "components" / "YmsCaseKnowledgeView.jsx").read_text(encoding="utf-8")
+    fdc_drawer = (FRONTEND_SRC / "components" / "FdcDrawer.jsx").read_text(encoding="utf-8")
+    fdc_view = (FRONTEND_SRC / "components" / "FdcWorkbenchView.jsx").read_text(encoding="utf-8")
+    index_css = (FRONTEND_SRC / "index.css").read_text(encoding="utf-8")
+
+    # Both AgentRegistryView trend readout status bars must wrap (break-words) instead of single-line truncate
+    assert registry_view.count("text-slate-600 dark:text-slate-300 break-words leading-relaxed") == 2
+    assert "text-slate-600 dark:text-slate-300 truncate" not in registry_view
+    assert "gap-1 sm:gap-1.5 pt-1" in registry_view
+
+    # YmsCaseKnowledgeView audit row button must wrap gracefully on 390px instead of crushing wafer_id
+    assert "flex flex-wrap sm:flex-nowrap items-start sm:items-center justify-between gap-x-2 gap-y-1.5" in kb_view
+    assert "flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5" in kb_view
+    assert "flex flex-wrap items-center gap-1 pl-5 sm:pl-0 sm:shrink-0" in kb_view
+
+    # FdcDrawer narrow-screen wrapping across sparkline header, subsystem row, root_cause_sensors, related_cases & body padding
+    for token in (
+        "flex flex-wrap items-center justify-between gap-1 text-[11px] mb-1",
+        "flex-1 overflow-y-auto p-4 sm:p-5 space-y-4 text-xs",
+        "flex flex-wrap items-center justify-between gap-2",
+        "min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5",
+        "flex flex-wrap items-center gap-2 font-mono text-[11px] shrink-0",
+        "min-w-0 break-words font-semibold text-slate-900 dark:text-slate-100 leading-snug",
+    ):
+        assert token in fdc_drawer
+    assert 'className="flex items-center justify-between"' not in fdc_drawer
+    assert 'className="flex items-center justify-between text-[11px] mb-1"' not in fdc_drawer
+
+    # 5. Platform-wide WCAG AA contrast & focus-visible rings (including summary:focus-visible & all FDC/KB inputs)
+    assert "summary:focus-visible" in index_css
+    assert 'fill={isDark ? "#94a3b8" : "#475569"}' in fdc_view
+    assert 'fill={isDark ? "#94a3b8" : "#64748b"}' not in fdc_view
+
+    light_slate500_re = re.compile(r"(?<![a-z]:)text-slate-500\b")
+    light_slate400_re = re.compile(r"(?<![a-z]:)text-slate-400\b")
+    light_placeholder400_re = re.compile(r"(?<!dark:)placeholder:text-slate-400\b")
+    for name, src in (
+        ("FdcWorkbenchView.jsx", fdc_view),
+        ("YmsCaseKnowledgeView.jsx", kb_view),
+        ("FdcDrawer.jsx", fdc_drawer),
+        ("AgentRegistryView.jsx", registry_view),
+        ("WaferMapCanvas.jsx", wafer_canvas),
+        ("App.jsx", app_jsx),
+    ):
+        assert not light_slate500_re.search(src), f"Residual light text-slate-500 in {name}"
+        assert not light_slate400_re.search(src), f"Residual light text-slate-400 in {name}"
+        assert "dark:text-slate-500" not in src, f"Residual dark:text-slate-500 in {name}"
+        assert not light_placeholder400_re.search(src), f"Residual light placeholder:text-slate-400 in {name}"
+        assert "dark:placeholder:text-slate-500" not in src, f"Residual dark:placeholder:text-slate-500 in {name}"
+
+    # Every visible <input>, <select>, and <summary> in FdcWorkbenchView & YmsCaseKnowledgeView must have focus-visible:ring-
+    for name, src in (("FdcWorkbenchView.jsx", fdc_view), ("YmsCaseKnowledgeView.jsx", kb_view)):
+        controls = _extract_jsx_opening_tags(src, ("input", "select", "summary"))
+        visible_controls = [(ln, tag) for ln, tag in controls if 'type="file"' not in tag]
+        assert len(visible_controls) >= 4
+        missing_ring = [
+            (ln, tag[:120].replace("\n", " "))
+            for ln, tag in visible_controls
+            if "focus-visible:ring-" not in tag
+        ]
+        assert not missing_ring, f"Visible form/summary controls missing focus-visible ring in {name}: {missing_ring}"
+
+    # 6. Write -> Read-Back closed loop: confirm long-ID analysis -> read back analyses & observability trend -> nav badge label
+    db_path = tmp_path / "round94_p1_35.db"
+    sdb = YmsSqliteStore(db_path)
+    sdb.save_analysis(
+        analysis_id="YMS-R94-A11Y-001",
+        wafer_id="LOT-202612-05-W01-COMPOSITE",
+        lot_id="LOT-202612-05",
+        vision_route="vlm_reviewed",
+        final_pattern="Edge-Ring+Scratch",
+        yield_pct=71.2,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring+Scratch",
+            "executive_summary": "Round 94 无障碍与 390px 窄屏适配写后读闭环验证",
+            "root_cause_hypotheses": [
+                {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}
+            ],
+            "eight_d_draft": {"d5_corrective_actions": ["核查聚焦环与机械手校准"]},
+            "cited_evidence_ids": ["ONNX-01", "VLM-01", "STAT-01"],
+        },
+        trace=[],
+        usage={"llm_calls": 1, "vlm_calls": 1, "total_tokens": 1480, "total_latency_ms": 920},
+    )
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    client = TestClient(app)
+
+    conf = client.post("/api/yms/analyses/YMS-R94-A11Y-001/review", json={"decision": "confirmed"})
+    assert conf.status_code == 200
+    cid = conf.json()["case_id"]
+    assert cid
+
+    analyses_back = client.get("/api/yms/analyses?limit=20").json()
+    matched_row = next(a for a in analyses_back["analyses"] if a["analysis_id"] == "YMS-R94-A11Y-001")
+    assert matched_row["wafer_id"] == "LOT-202612-05-W01-COMPOSITE"
+    assert matched_row["final_pattern"] == "Edge-Ring+Scratch"
+    assert matched_row["linked_case_id"] == cid
+
+    obs_back = client.get("/api/hub/observability").json()
+    trend_row = next(t for t in obs_back["recent_trend"] if t["analysis_id"] == "YMS-R94-A11Y-001")
+    assert trend_row["latency_ms"] == 920
+    assert trend_row["total_tokens"] == 1480
+
+    # Verify live nav badge formatted into collapsed sidebar accessible name
+    nav_label = _run_focus_trap_helper(
+        "getNavItemAccessibleLabel",
+        [{"id": "registry", "label": "Agent 注册中心", "badge": "2/4"}, False],
+    )
+    assert nav_label == "Agent 注册中心（2/4）"
+
+
+
 
 
 
