@@ -169,7 +169,7 @@ export default function WaferMapCanvas({ waferMap, title, isDark }) {
           <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
             {title || "晶圆缺陷热力图 (Wafer Map)"}
           </h3>
-          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
             <p aria-live="polite" role="status">
               {hoverInfo
                 ? `Die (${hoverInfo.x}, ${hoverInfo.y}) · ${STATUS_LABEL[hoverInfo.status] ?? STATUS_LABEL[0]}`
@@ -193,7 +193,7 @@ export default function WaferMapCanvas({ waferMap, title, isDark }) {
             type="button"
             disabled={zoom <= 0.75}
             onClick={() => setZoom((z) => Math.max(0.75, +(z - 0.25).toFixed(2)))}
-            className="p-1.5 rounded bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 disabled:opacity-40 disabled:cursor-not-allowed"
+            className="p-1.5 rounded bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
             title="缩小"
             aria-label="缩小晶圆图"
           >
@@ -203,7 +203,7 @@ export default function WaferMapCanvas({ waferMap, title, isDark }) {
             type="button"
             disabled={zoom === 1}
             onClick={() => setZoom(1)}
-            className="p-1.5 rounded bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 disabled:opacity-40 disabled:cursor-not-allowed"
+            className="p-1.5 rounded bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
             title="重置缩放"
             aria-label="重置晶圆图缩放"
           >
@@ -213,7 +213,7 @@ export default function WaferMapCanvas({ waferMap, title, isDark }) {
             type="button"
             disabled={zoom >= 2}
             onClick={() => setZoom((z) => Math.min(2, +(z + 0.25).toFixed(2)))}
-            className="p-1.5 rounded bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 disabled:opacity-40 disabled:cursor-not-allowed"
+            className="p-1.5 rounded bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
             title="放大"
             aria-label="放大晶圆图"
           >
@@ -247,7 +247,7 @@ export default function WaferMapCanvas({ waferMap, title, isDark }) {
             />
           </div>
         ) : (
-          <div className="h-64 m-auto flex items-center justify-center text-xs text-slate-500 dark:text-slate-400">
+          <div className="h-64 m-auto flex items-center justify-center text-xs text-slate-600 dark:text-slate-400">
             请选择晶圆或上传 CSV 晶圆坐标
           </div>
         )}

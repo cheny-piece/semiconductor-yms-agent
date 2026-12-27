@@ -4355,6 +4355,178 @@ def test_round82_p1_32_replay_pending_wafer_review_sync_and_fdc_related_cases(
     assert client_after_reject["auditSummary"]["rejected_count"] == server_after_reject["summary"]["rejected_count"] == 1
 
 
+def _extract_jsx_opening_tags(src: str, tag_names: tuple[str, ...]) -> list[tuple[int, str]]:
+    """Extract brace- and quote-aware JSX opening tags (<button ...>, <a ...>) with 1-based line numbers."""
+    import re
+
+    pattern = re.compile(rf"<(?:{'|'.join(tag_names)})(?=[\s>])")
+    tags: list[tuple[int, str]] = []
+    n = len(src)
+    for m in pattern.finditer(src):
+        start = m.start()
+        i = m.end()
+        brace_depth = 0
+        quote: str | None = None
+        while i < n:
+            ch = src[i]
+            if quote is not None:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == quote:
+                    quote = None
+            else:
+                if ch in ('"', "'", "`"):
+                    quote = ch
+                elif ch == "{":
+                    brace_depth += 1
+                elif ch == "}":
+                    brace_depth = max(0, brace_depth - 1)
+                elif ch == ">" and brace_depth == 0:
+                    line_no = src.count("\n", 0, start) + 1
+                    tags.append((line_no, src[start : i + 1]))
+                    break
+            i += 1
+    return tags
+
+
+def _wcag_contrast_ratio(hex_fg: str, hex_bg: str) -> float:
+    def _rel_lum(hex_color: str) -> float:
+        h = hex_color.lstrip("#")
+        channels = [int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4)]
+        lin = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+        return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+    l1, l2 = sorted((_rel_lum(hex_fg), _rel_lum(hex_bg)), reverse=True)
+    return (l1 + 0.05) / (l2 + 0.05)
+
+
+def test_round85_p2_21_wcag_aa_contrast_and_focus_visible_rings(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import re
+
+    # 1. Happy path + mathematical WCAG 2.1 AA contrast verification (>= 4.5:1 normal text)
+    # Upgraded tokens: text-slate-600 (#475569) on white (#ffffff) / slate-50 (#f8fafc) / slate-100 (#f1f5f9),
+    # and dark:text-slate-400 (#94a3b8) on slate-900 (#0f172a) / slate-950 (#020617).
+    for bg in ("#ffffff", "#f8fafc", "#f1f5f9"):
+        assert _wcag_contrast_ratio("#475569", bg) >= 6.5
+    for bg in ("#0f172a", "#020617"):
+        assert _wcag_contrast_ratio("#94a3b8", bg) >= 6.5
+    # Document why legacy tokens failed or were borderline under WCAG AA 4.5:1
+    assert _wcag_contrast_ratio("#64748b", "#f1f5f9") < 4.5
+    assert _wcag_contrast_ratio("#64748b", "#f8fafc") < 4.6
+    assert _wcag_contrast_ratio("#94a3b8", "#f8fafc") < 3.0
+    assert _wcag_contrast_ratio("#64748b", "#020617") < 4.5
+
+    # 2. Negative & regression guards: ZERO residual light text-slate-500 / text-slate-400 or low-contrast placeholder
+    target_files = {
+        "AgentRegistryView.jsx": (FRONTEND_SRC / "components" / "AgentRegistryView.jsx").read_text(encoding="utf-8"),
+        "WaferMapCanvas.jsx": (FRONTEND_SRC / "components" / "WaferMapCanvas.jsx").read_text(encoding="utf-8"),
+        "App.jsx": (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8"),
+    }
+    light_slate500_re = re.compile(r"(?<![a-z]:)text-slate-500\b")
+    light_slate400_re = re.compile(r"(?<![a-z]:)text-slate-400\b")
+    light_placeholder400_re = re.compile(r"(?<!dark:)placeholder:text-slate-400\b")
+
+    for name, src in target_files.items():
+        assert not light_slate500_re.search(src), f"Residual light text-slate-500 in {name}"
+        assert not light_slate400_re.search(src), f"Residual light text-slate-400 in {name}"
+        assert "dark:text-slate-500" not in src, f"Residual dark:text-slate-500 in {name}"
+        assert not light_placeholder400_re.search(src), f"Residual light placeholder:text-slate-400 in {name}"
+        assert "dark:placeholder:text-slate-500" not in src, f"Residual dark:placeholder:text-slate-500 in {name}"
+
+    # Verify AgentRegistryView upgraded all metadata/observability/benchmark text to WCAG AA pairing
+    assert target_files["AgentRegistryView.jsx"].count("text-slate-600 dark:text-slate-400") >= 27
+
+    # 3. Exhaustive focus-visible ring audit across 100% of <button> and <a> elements in all 3 target components
+    min_expected_controls = {
+        "AgentRegistryView.jsx": 7,
+        "WaferMapCanvas.jsx": 4,
+        "App.jsx": 20,
+    }
+    for name, src in target_files.items():
+        controls = _extract_jsx_opening_tags(src, ("button", "a"))
+        assert len(controls) >= min_expected_controls[name], (
+            f"Expected at least {min_expected_controls[name]} interactive <button>/<a> controls in {name}, "
+            f"found {len(controls)}"
+        )
+        missing_focus = [
+            (line_no, tag[:120].replace("\n", " "))
+            for line_no, tag in controls
+            if "focus-visible:outline-none" not in tag or "focus-visible:ring-2" not in tag
+        ]
+        assert not missing_focus, f"Interactive controls missing focus-visible ring in {name}: {missing_focus}"
+
+    # Verify WaferMapCanvas zoom buttons & canvas keyboard inspector all carry focus-visible rings
+    wafer_src = target_files["WaferMapCanvas.jsx"]
+    for label in ('aria-label="缩小晶圆图"', 'aria-label="重置晶圆图缩放"', 'aria-label="放大晶圆图"'):
+        assert label in wafer_src
+    assert 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500' in wafer_src
+
+    # Verify App.jsx form controls (checkbox, selects, followup input) also expose explicit focus-visible ring
+    app_src = target_files["App.jsx"]
+    form_tags = _extract_jsx_opening_tags(app_src, ("input", "select"))
+    for control_id in (
+        'id="yms-lot-select"',
+        'id="yms-wafer-select"',
+        'id="yms-force-deep"',
+        'id="yms-followup-input"',
+        'id="yms-reject-reason"',
+    ):
+        matched = [tag for _, tag in form_tags if control_id in tag]
+        assert len(matched) == 1, f"Expected single form control {control_id}, found {len(matched)}"
+        assert "focus-visible:ring-" in matched[0], f"Control {control_id} missing focus-visible ring"
+
+    # 4. Boundary/empty state & Write -> Read-Back closed loop for AgentRegistryView observability + case count contract
+    db_path = tmp_path / "round85_p2_21.db"
+    sdb = YmsSqliteStore(db_path)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    client = TestClient(app)
+
+    empty_obs = client.get("/api/hub/observability")
+    assert empty_obs.status_code == 200
+    empty_payload = empty_obs.json()
+    assert empty_payload["routing_and_hitl"]["total_analyses"] == 0
+    assert empty_payload["recent_trend"] == []
+
+    sdb.save_analysis(
+        analysis_id="YMS-R85-001",
+        wafer_id="LOT-202612-01-W01",
+        lot_id="LOT-202612-01",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=77.9,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "Round 85 对比度与键盘焦点环回归闭环验证",
+            "root_cause_hypotheses": [
+                {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}
+            ],
+            "eight_d_draft": {"d5_corrective_actions": ["核查聚焦环磨损与边缘刻蚀速率"]},
+            "cited_evidence_ids": ["ONNX-01", "STAT-01"],
+        },
+        trace=[],
+        usage={"llm_calls": 1, "vlm_calls": 0, "total_tokens": 180, "total_latency_ms": 145},
+    )
+    confirm_resp = client.post("/api/yms/analyses/YMS-R85-001/review", json={"decision": "confirmed"})
+    assert confirm_resp.status_code == 200
+    cid = confirm_resp.json()["case_id"]
+    assert cid
+
+    after_obs = client.get("/api/hub/observability").json()
+    assert after_obs["routing_and_hitl"]["total_analyses"] == 1
+    assert after_obs["routing_and_hitl"]["confirmed_count"] == 1
+    assert any(item["analysis_id"] == "YMS-R85-001" for item in after_obs["recent_trend"])
+
+    cases_after = client.get("/api/yms/cases?status=all").json()
+    assert cases_after["active_count"] == 1
+    assert any(c["case_id"] == cid for c in cases_after["cases"])
+
+
+
 
 
 

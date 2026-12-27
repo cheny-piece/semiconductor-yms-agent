@@ -187,7 +187,7 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
             <Blocks className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
             Fab AI Agent 注册中心（{hub?.schema_version || "a2a-fab-v1"}）
           </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+          <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
             基于外置配置 <code className="font-mono px-1 py-0.5 rounded bg-slate-200 dark:bg-slate-800">config/agent_registry.json</code> 的可插拔领域 Agent 底座，新增半导体 Agent 只需注册标准 AgentCard 即可接入平台。
           </p>
         </div>
@@ -195,7 +195,7 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
           type="button"
           onClick={handleRefreshAll}
           disabled={loading || obsLoading || benchLoading}
-          className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-200 font-medium flex items-center gap-1.5 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed"
+          className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-200 font-medium flex items-center gap-1.5 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${loading || obsLoading || benchLoading ? "animate-spin" : ""}`} />
           刷新实时探活
@@ -216,7 +216,7 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
             type="button"
             onClick={() => onRefresh?.()}
             disabled={loading}
-            className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 text-[11px] font-medium hover:bg-red-100 dark:hover:bg-red-900/40 disabled:opacity-50 disabled:cursor-not-allowed"
+            className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 text-[11px] font-medium hover:bg-red-100 dark:hover:bg-red-900/40 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
           >
             重试
           </button>
@@ -227,7 +227,7 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
         <div
           role="status"
           aria-live="polite"
-          className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-dashed border-slate-300 dark:border-slate-700 text-center text-xs text-slate-500 dark:text-slate-400"
+          className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-dashed border-slate-300 dark:border-slate-700 text-center text-xs text-slate-600 dark:text-slate-400"
         >
           {loading ? "正在探测已注册 Agent 实时在线状态..." : "暂未加载到已注册的 Agent 卡片，请点击右上角「刷新实时探活」重试。"}
         </div>
@@ -254,7 +254,7 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
                     <div className="text-sm font-bold text-slate-900 dark:text-slate-100">{ag.name}</div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    <div className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
                       面向角色：{ag.role} · 环节：{ag.stage}
                     </div>
                   </div>
@@ -281,7 +281,7 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
               </div>
 
               <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                <span className="font-mono text-[11px] text-slate-600 dark:text-slate-400 flex items-center gap-1">
                   <Server className="w-3 h-3" />
                   id: {ag.id}
                 </span>
@@ -289,7 +289,7 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
                   <button
                     type="button"
                     onClick={() => onSelectAgent?.(action.view)}
-                    className={`px-3 py-1 rounded-lg text-white font-semibold ${
+                    className={`px-3 py-1 rounded-lg text-white font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 focus-visible:ring-offset-white dark:focus-visible:ring-offset-slate-900 ${
                       action.view === "fdc"
                         ? "bg-sky-600 hover:bg-sky-500"
                         : "bg-indigo-600 hover:bg-indigo-500"
@@ -303,14 +303,14 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
                     href={action.href}
                     target="_blank"
                     rel="noreferrer"
-                    className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold inline-flex items-center gap-1"
+                    className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold inline-flex items-center gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 focus-visible:ring-offset-white dark:focus-visible:ring-offset-slate-900"
                   >
                     <ExternalLink className="w-3 h-3" />
                     {action.label}
                   </a>
                 )}
                 {(action.kind === "pluggable" || action.kind === "status") && (
-                  <span className="text-[11px] text-slate-500 dark:text-slate-400">{action.label}</span>
+                  <span className="text-[11px] text-slate-600 dark:text-slate-400">{action.label}</span>
                 )}
               </div>
             </div>
@@ -333,7 +333,7 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
             type="button"
             onClick={fetchObservability}
             disabled={obsLoading}
-            className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 text-[11px] font-medium hover:bg-red-100 dark:hover:bg-red-900/40 disabled:opacity-50 disabled:cursor-not-allowed"
+            className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 text-[11px] font-medium hover:bg-red-100 dark:hover:bg-red-900/40 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
           >
             重试
           </button>
@@ -348,7 +348,7 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
               <Activity className="w-4 h-4 text-indigo-500" />
               在线运行可观测性（{quota.usage_date}）
             </h3>
-            <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+            <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600 dark:text-slate-400">
               <span>累计分析 {routing.total_analyses} 次</span>
               <span>·</span>
               <span>待复核 {routing.pending_count}</span>
@@ -359,7 +359,7 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
             <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2">
-              <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+              <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-400">
                 <span className="flex items-center gap-1">
                   <Cpu className="w-3.5 h-3.5 text-indigo-500" />
                   当日 LLM / VLM 调用余量
@@ -409,50 +409,50 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
             </div>
 
             <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex flex-col justify-between">
-              <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1">
+              <div className="text-[11px] text-slate-600 dark:text-slate-400 flex items-center gap-1">
                 <Zap className="w-3.5 h-3.5 text-emerald-500" />
                 0-Token 快路径占比
               </div>
               <div className="text-2xl font-bold text-emerald-600 dark:text-emerald-400 mt-1">
                 {routing.fast_pass_rate_pct}%
               </div>
-              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+              <div className="text-[11px] text-slate-600 dark:text-slate-400 mt-1">
                 放行 {routing.fast_pass_count}/{routing.total_analyses} 次
                 {perf?.fast_pass_avg_latency_ms != null ? ` · 均耗 ${perf.fast_pass_avg_latency_ms}ms` : ""}
               </div>
             </div>
 
             <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex flex-col justify-between">
-              <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1">
+              <div className="text-[11px] text-slate-600 dark:text-slate-400 flex items-center gap-1">
                 <CheckCircle2 className="w-3.5 h-3.5 text-purple-500" />
                 VLM 路由率 & 人工确认率
               </div>
               <div className="flex items-baseline gap-3 mt-1">
                 <div>
                   <span className="text-lg font-bold text-purple-600 dark:text-purple-400">{routing.vlm_routed_rate_pct}%</span>
-                  <span className="text-[10px] text-slate-500 dark:text-slate-400 ml-1">VLM 实调</span>
+                  <span className="text-[10px] text-slate-600 dark:text-slate-400 ml-1">VLM 实调</span>
                 </div>
                 <div>
                   <span className="text-lg font-bold text-sky-600 dark:text-sky-400">
                     {routing.confirmation_rate_pct != null ? `${routing.confirmation_rate_pct}%` : "暂无"}
                   </span>
-                  <span className="text-[10px] text-slate-500 dark:text-slate-400 ml-1">确认率</span>
+                  <span className="text-[10px] text-slate-600 dark:text-slate-400 ml-1">确认率</span>
                 </div>
               </div>
-              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+              <div className="text-[11px] text-slate-600 dark:text-slate-400 mt-1">
                 VLM {routing.vlm_reviewed_count} 次（触发 {routing.vlm_triggered_count}） · 确认 {routing.confirmed_count}/{routing.reviewed_count}
               </div>
             </div>
 
             <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex flex-col justify-between">
-              <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1">
+              <div className="text-[11px] text-slate-600 dark:text-slate-400 flex items-center gap-1">
                 <Gauge className="w-3.5 h-3.5 text-amber-500" />
                 端到端延迟与今日 Token
               </div>
               <div className="text-2xl font-bold text-amber-600 dark:text-amber-400 mt-1">
                 {perf?.avg_latency_ms != null ? `${perf.avg_latency_ms} ms` : "--"}
               </div>
-              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+              <div className="text-[11px] text-slate-600 dark:text-slate-400 mt-1">
                 P95 {perf?.p95_latency_ms != null ? `${perf.p95_latency_ms} ms` : "--"} · 今日 {Number(quota.today_tokens || 0).toLocaleString()} tok
               </div>
             </div>
@@ -465,7 +465,7 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
                   <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
                     最近 {recentTrend.length} 次分析延迟趋势 (ms)
                   </span>
-                  <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-500 dark:text-slate-400">
+                  <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-600 dark:text-slate-400">
                     <span className="inline-flex items-center gap-1"><span className="w-2 h-2 rounded-sm bg-emerald-500" />快路径</span>
                     <span className="inline-flex items-center gap-1"><span className="w-2 h-2 rounded-sm bg-sky-500" />ONNX</span>
                     <span className="inline-flex items-center gap-1"><span className="w-2 h-2 rounded-sm bg-purple-500" />VLM</span>
@@ -618,7 +618,7 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
               </div>
             </div>
           ) : (
-            <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-dashed border-slate-200 dark:border-slate-800 text-center text-xs text-slate-500 dark:text-slate-400">
+            <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-dashed border-slate-200 dark:border-slate-800 text-center text-xs text-slate-600 dark:text-slate-400">
               暂无在线分析轨迹记录，运行一次 YMS 归因后将自动呈现延迟与 Token 趋势。
             </div>
           )}
@@ -639,7 +639,7 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
             type="button"
             onClick={fetchBenchmarks}
             disabled={benchLoading}
-            className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 text-[11px] font-medium hover:bg-red-100 dark:hover:bg-red-900/40 disabled:opacity-50 disabled:cursor-not-allowed"
+            className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-red-300 dark:border-red-700 text-[11px] font-medium hover:bg-red-100 dark:hover:bg-red-900/40 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
           >
             重试
           </button>
@@ -656,44 +656,44 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
             {bench.vision && (
               <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">L1 大小模型视觉协同</div>
+                <div className="text-[11px] text-slate-600 dark:text-slate-400">L1 大小模型视觉协同</div>
                 <div className="text-lg font-bold text-indigo-600 dark:text-indigo-400 mt-0.5">
                   省 {bench.vision.hybrid_onnx_plus_vlm?.vlm_call_reduction_pct}% 调用
                 </div>
-                <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
+                <div className="text-[10px] text-slate-600 dark:text-slate-400 mt-0.5">
                   ONNX P50 {bench.vision.onnx_only?.p50_latency_ms}ms · 降延迟 {bench.vision.hybrid_onnx_plus_vlm?.latency_reduction_vs_pure_vlm_pct}%
                 </div>
               </div>
             )}
             {bench.commonality && (
               <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">L2 30 批次共性归因</div>
+                <div className="text-[11px] text-slate-600 dark:text-slate-400">L2 30 批次共性归因</div>
                 <div className="text-lg font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">
                   Top-1 {(Number(bench.commonality.top1_hit_rate || 0) * 100).toFixed(0)}%
                 </div>
-                <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
+                <div className="text-[10px] text-slate-600 dark:text-slate-400 mt-0.5">
                   P95 延迟 {bench.commonality.p95_latency_ms}ms
                 </div>
               </div>
             )}
             {bench.sql && (
               <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">L3 SQL 安全护栏</div>
+                <div className="text-[11px] text-slate-600 dark:text-slate-400">L3 SQL 安全护栏</div>
                 <div className="text-lg font-bold text-sky-600 dark:text-sky-400 mt-0.5">
                   {(Number(bench.sql.security_guard?.block_rate || 0) * 100).toFixed(0)}% 拦截
                 </div>
-                <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
+                <div className="text-[10px] text-slate-600 dark:text-slate-400 mt-0.5">
                   {bench.sql.security_guard?.blocked_cases ?? 0}/{bench.sql.security_guard?.total_adversarial_cases ?? 0} 恶意注入零泄露 · {((bench.sql.live_text2sql?.valid_execution_rate ?? 0) * 100).toFixed(0)}% 合法执行
                 </div>
               </div>
             )}
             {bench.e2e && (
               <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">L4 端到端防幻觉</div>
+                <div className="text-[11px] text-slate-600 dark:text-slate-400">L4 端到端防幻觉</div>
                 <div className="text-lg font-bold text-purple-600 dark:text-purple-400 mt-0.5">
                   {(Number(bench.e2e.zero_hallucination_rate || 0) * 100).toFixed(0)}% 零幻觉
                 </div>
-                <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
+                <div className="text-[10px] text-slate-600 dark:text-slate-400 mt-0.5">
                   根因命中 {(Number(bench.e2e.root_cause_hit_rate || 0) * 100).toFixed(0)}% · 快路径 {(
                     (bench.e2e.details || []).find((d) => d.vision_route === "onnx_fast_pass")?.latency_ms ?? 1.5
                   )}ms
@@ -702,11 +702,11 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
             )}
             {bench.load_test && (
               <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">8 并发压测</div>
+                <div className="text-[11px] text-slate-600 dark:text-slate-400">8 并发压测</div>
                 <div className="text-lg font-bold text-amber-600 dark:text-amber-400 mt-0.5">
                   {bench.load_test.qps} QPS
                 </div>
-                <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
+                <div className="text-[10px] text-slate-600 dark:text-slate-400 mt-0.5">
                   错误率 {(Number(bench.load_test.error_rate || 0) * 100).toFixed(1)}% · P95 {bench.load_test.p95_ms}ms
                 </div>
               </div>

@@ -136,7 +136,7 @@ function ToolCallCard({ tc }) {
           Step {tc.step} · {tc.tool}
         </button>
         <div className="flex items-center gap-1.5">
-          {tc.elapsed_ms != null && <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono">{tc.elapsed_ms}ms</span>}
+          {tc.elapsed_ms != null && <span className="text-[10px] text-slate-600 dark:text-slate-400 font-mono">{tc.elapsed_ms}ms</span>}
           {res.evidence_id && (
             <span
               className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-medium ${
@@ -1294,7 +1294,7 @@ export default function App() {
                 href={fdcUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium flex items-center gap-1"
+                className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium flex items-center gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
               >
                 <ExternalLink className="w-3 h-3" />
                 原版 FDC (:8001)
@@ -1348,7 +1348,7 @@ export default function App() {
                   if (nextTab === "kb_cases") refreshCases();
                   ymsTabRefs.current[nextIdx]?.focus();
                 }}
-                className={`px-3 py-1 rounded-lg text-xs font-semibold transition ${
+                className={`px-3 py-1 rounded-lg text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 focus-visible:ring-offset-white dark:focus-visible:ring-offset-slate-900 ${
                   ymsSubTab === "diagnose"
                     ? "bg-indigo-600 text-white"
                     : "text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
@@ -1379,7 +1379,7 @@ export default function App() {
                   if (nextTab === "kb_cases") refreshCases();
                   ymsTabRefs.current[nextIdx]?.focus();
                 }}
-                className={`px-3 py-1 rounded-lg text-xs font-semibold transition ${
+                className={`px-3 py-1 rounded-lg text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 focus-visible:ring-offset-white dark:focus-visible:ring-offset-slate-900 ${
                   ymsSubTab === "kb_cases"
                     ? "bg-indigo-600 text-white"
                     : "text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
@@ -1402,7 +1402,7 @@ export default function App() {
                     onClick={() => handleQuickDemo(demo)}
                     disabled={running}
                     title={demo.desc}
-                    className={`px-3 py-1 rounded-full border text-xs font-medium transition disabled:opacity-50 disabled:cursor-not-allowed ${demo.accent}`}
+                    className={`px-3 py-1 rounded-full border text-xs font-medium transition disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${demo.accent}`}
                   >
                     {demo.label}
                   </button>
@@ -1455,7 +1455,7 @@ export default function App() {
                 name="yms-lot-select"
                 value={selectedLot}
                 onChange={(e) => handleLotChange(e.target.value)}
-                className="min-w-0 max-w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+                className="min-w-0 max-w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus-visible:ring-indigo-500"
               >
                 {lots.map((l) => (
                   <option key={l.lot_id} value={l.lot_id}>
@@ -1474,7 +1474,7 @@ export default function App() {
                 name="yms-wafer-select"
                 value={selectedWaferId}
                 onChange={(e) => handleWaferChange(e.target.value)}
-                className="min-w-0 max-w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+                className="min-w-0 max-w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus-visible:ring-indigo-500"
               >
                 {wafers.map((w) => (
                   <option key={w.wafer_id} value={w.wafer_id}>
@@ -1492,7 +1492,7 @@ export default function App() {
                 type="checkbox"
                 checked={forceDeep}
                 onChange={(e) => setForceDeep(e.target.checked)}
-                className="rounded accent-indigo-600"
+                className="rounded accent-indigo-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
               />
               强制深度
             </label>
@@ -1501,7 +1501,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={cancelYmsStream}
-                className="px-3.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm"
+                className="px-3.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 focus-visible:ring-offset-white dark:focus-visible:ring-offset-slate-900"
               >
                 <Square className="w-3 h-3" />
                 中止分析
@@ -1511,7 +1511,7 @@ export default function App() {
                 type="button"
                 onClick={handleAnalyzeSelected}
                 disabled={!selectedWaferId}
-                className="px-3.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm"
+                className="px-3.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 focus-visible:ring-offset-white dark:focus-visible:ring-offset-slate-900"
               >
                 <Play className="w-3.5 h-3.5" />
                 开始归因
@@ -1522,7 +1522,7 @@ export default function App() {
               type="button"
               onClick={() => fileInputRef.current?.click()}
               disabled={running}
-              className="px-3 py-1 rounded-lg bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed border border-slate-300 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1.5"
+              className="px-3 py-1 rounded-lg bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed border border-slate-300 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
             >
               <Upload className="w-3.5 h-3.5" />
               上传晶圆图 CSV
@@ -1547,7 +1547,7 @@ export default function App() {
                 }
               }}
               disabled={!waferDetail?.wafer_map}
-              className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed border border-slate-300 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 flex items-center gap-1"
+              className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed border border-slate-300 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 flex items-center gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
               title="导出当前晶圆图为标准 CSV 样例"
             >
               <Download className="w-3.5 h-3.5" />
@@ -1567,7 +1567,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setCatalogReloadTick((t) => t + 1)}
-                  className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 text-[11px] font-medium hover:bg-amber-100 dark:hover:bg-amber-900/40"
+                  className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 text-[11px] font-medium hover:bg-amber-100 dark:hover:bg-amber-900/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                 >
                   重新加载
                 </button>
@@ -1582,19 +1582,19 @@ export default function App() {
 
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3">
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 shadow-sm">
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400">实测良率</div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400">实测良率</div>
                   <div className="text-xl font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">
                     {classifyData?.feature_summary?.yield_pct ?? waferDetail?.yield_pct ?? "--"}%
                   </div>
                 </div>
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 shadow-sm">
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400">ONNX 耗时</div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400">ONNX 耗时</div>
                   <div className="text-xl font-bold text-sky-600 dark:text-sky-400 mt-0.5">
                     {classifyData ? `${classifyData.inference_ms} ms` : "--"}
                   </div>
                 </div>
                 <div className="col-span-2 sm:col-span-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 shadow-sm">
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400">ONNX Top-1</div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400">ONNX Top-1</div>
                   <div
                     title={classifyData ? `${classifyData.top1_label} (${(classifyData.top1_prob * 100).toFixed(1)}%)` : undefined}
                     className="text-sm font-bold text-slate-900 dark:text-slate-100 mt-1 truncate"
@@ -1672,7 +1672,7 @@ export default function App() {
                   </h3>
                   <div className="overflow-x-auto">
                     <table className="w-full text-xs text-left">
-                      <thead className="text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                      <thead className="text-slate-600 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
                         <tr>
                           <th className="py-1.5">ID</th>
                           <th>机台 / 腔室</th>
@@ -1740,12 +1740,12 @@ export default function App() {
                                   <button
                                     type="button"
                                     onClick={() => setFdcDrawerTarget(s)}
-                                    className="px-1.5 py-0.5 rounded bg-indigo-100 hover:bg-indigo-200 text-indigo-800 dark:bg-indigo-500/20 dark:hover:bg-indigo-500/35 dark:text-indigo-200 text-[10px] font-medium"
+                                    className="px-1.5 py-0.5 rounded bg-indigo-100 hover:bg-indigo-200 text-indigo-800 dark:bg-indigo-500/20 dark:hover:bg-indigo-500/35 dark:text-indigo-200 text-[10px] font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                                   >
                                     波形
                                   </button>
                                 ) : (
-                                  <span className="text-[10px] text-slate-500 dark:text-slate-400">未接入</span>
+                                  <span className="text-[10px] text-slate-600 dark:text-slate-400">未接入</span>
                                 )}
                               </td>
                             </tr>
@@ -1801,7 +1801,7 @@ export default function App() {
                       href={`/api/yms/analyses/${encodeURIComponent(doneData.analysis_id)}/report.md`}
                       target="_blank"
                       rel="noreferrer"
-                      className="px-3 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-200 flex items-center gap-1.5 font-medium"
+                      className="px-3 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-200 flex items-center gap-1.5 font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                     >
                       <Download className="w-3.5 h-3.5" />
                       导出 8D 报告
@@ -1814,7 +1814,7 @@ export default function App() {
 
                   {(report.root_cause_hypotheses || []).length > 0 && (
                     <div>
-                      <h4 className="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-2">
+                      <h4 className="text-xs font-semibold text-slate-600 dark:text-slate-400 uppercase tracking-wider mb-2">
                         根因假设与跨系统联动
                       </h4>
                       <div className="space-y-2">
@@ -1841,7 +1841,7 @@ export default function App() {
                                   <button
                                     type="button"
                                     onClick={() => setFdcDrawerTarget(h)}
-                                    className="px-2 py-0.5 rounded-md bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-medium flex items-center gap-1"
+                                    className="px-2 py-0.5 rounded-md bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-medium flex items-center gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 focus-visible:ring-offset-white dark:focus-visible:ring-offset-slate-900"
                                   >
                                     <Link2 className="w-3 h-3" />
                                     FDC 波形证据
@@ -1902,13 +1902,13 @@ export default function App() {
                             }
                           }}
                           placeholder="例如：更换聚焦环前能否先临时调整边缘工艺参数过渡？"
-                          className="flex-1 min-w-0 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+                          className="flex-1 min-w-0 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus-visible:ring-indigo-500"
                         />
                         <button
                           type="button"
                           onClick={handleYmsFollowup}
                           disabled={ymsFollowupBusy || !ymsFollowupInput.trim()}
-                          className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 dark:bg-indigo-600 dark:hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-medium shrink-0"
+                          className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 dark:bg-indigo-600 dark:hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-medium shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 focus-visible:ring-offset-white dark:focus-visible:ring-offset-slate-900"
                         >
                           {ymsFollowupBusy ? "追问中..." : "追问"}
                         </button>
@@ -1916,7 +1916,7 @@ export default function App() {
                     </div>
                   )}
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-400">
                     <div className="flex flex-wrap items-center gap-1">
                       <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                       <span>已校验引用:</span>
@@ -1947,7 +1947,7 @@ export default function App() {
                           type="button"
                           onClick={() => handleReview("confirmed")}
                           disabled={reviewBusy || reviewStatus === "confirmed"}
-                          className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center gap-1"
+                          className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 focus-visible:ring-offset-white dark:focus-visible:ring-offset-slate-900"
                         >
                           <CheckCircle2 className="w-3.5 h-3.5" />
                           {reviewBusy ? "提交中..." : "确认归因并沉淀案例"}
@@ -1959,7 +1959,7 @@ export default function App() {
                           aria-controls="yms-workbench-reject-panel"
                           onClick={() => setShowRejectBox((v) => !v)}
                           disabled={reviewBusy || reviewStatus === "rejected"}
-                          className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-800 hover:bg-red-50 dark:hover:bg-red-900/60 disabled:opacity-50 disabled:cursor-not-allowed border border-slate-300 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1"
+                          className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-800 hover:bg-red-50 dark:hover:bg-red-900/60 disabled:opacity-50 disabled:cursor-not-allowed border border-slate-300 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                         >
                           <XCircle className="w-3.5 h-3.5" />
                           驳回
@@ -1988,7 +1988,7 @@ export default function App() {
                                 setYmsSubTab("kb_cases");
                                 refreshCases();
                               }}
-                              className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-600 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 shrink-0"
+                              className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-600 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                             >
                               前往案例库查看 {reviewFeedback.caseId}
                             </button>
@@ -2009,7 +2009,7 @@ export default function App() {
                             aria-label="选择驳回原因"
                             value={rejectReason}
                             onChange={(e) => setRejectReason(e.target.value)}
-                            className="w-full sm:w-auto max-w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+                            className="w-full sm:w-auto max-w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus-visible:ring-indigo-500"
                           >
                             <option value="视觉误判">视觉误判</option>
                             <option value="共性归因偏差">共性归因偏差</option>
@@ -2020,14 +2020,14 @@ export default function App() {
                             type="button"
                             disabled={reviewBusy}
                             onClick={() => handleReview("rejected")}
-                            className="px-3 py-1 rounded bg-red-600 hover:bg-red-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold"
+                            className="px-3 py-1 rounded bg-red-600 hover:bg-red-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 focus-visible:ring-offset-white dark:focus-visible:ring-offset-slate-900"
                           >
                             提交驳回标注
                           </button>
                           <button
                             type="button"
                             onClick={() => closeWorkbenchRejectBox(true)}
-                            className="px-2 py-1 rounded text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800"
+                            className="px-2 py-1 rounded text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                           >
                             取消
                           </button>
