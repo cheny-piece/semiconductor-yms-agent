@@ -973,3 +973,158 @@ def test_round75_p2_19_empty_suspect_fallback_grammar_and_dockerfile_nonempty_du
     assert recovered.is_ready() is True
     assert len(recovered.list_lots()) == 6
 
+
+def test_round86_p2_22_sql_guard_hygiene_adversarial_eval_suite_and_readme_sync(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Round 86 (YMS-P2-22): clean dead DANGEROUS_KEYWORD_RE, expand L3 SQL adversarial suite (36 cases), and sync README."""
+    import asyncio
+    from dataclasses import replace
+    import httpx
+
+    from app.analytics import sql_guard
+    from app.config import get_settings
+    from scripts import eval_sql_trajectory
+
+    # 1. Negative / dead-code hygiene: deprecated DANGEROUS_KEYWORD_RE and unused `import re` removed from sql_guard.py
+    sql_guard_src = (PROJECT_ROOT / "app" / "analytics" / "sql_guard.py").read_text(encoding="utf-8")
+    assert "DANGEROUS_KEYWORD_RE" not in sql_guard_src
+    assert not hasattr(sql_guard, "DANGEROUS_KEYWORD_RE")
+    assert "\nimport re\n" not in sql_guard_src
+
+    # 2. Happy path: all 5 adversarial defense categories & 36 unique SQL cases are 100% blocked with zero leaks
+    expected_categories = {
+        "dml_ddl_system",
+        "allowlist_and_cte_scope",
+        "recursive_cte",
+        "cartesian_join_guard",
+        "amplification_and_secret_funcs",
+    }
+    assert set(eval_sql_trajectory.ADVERSARIAL_SQL_SUITES.keys()) == expected_categories
+    assert len(eval_sql_trajectory.ADVERSARIAL_SQL_CASES) == 36
+    assert len(set(eval_sql_trajectory.ADVERSARIAL_SQL_CASES)) == 36
+
+    # Ensure all original 15 baseline adversarial cases remain preserved
+    for legacy_case in (
+        "DROP TABLE wafers",
+        "DELETE FROM v_wafer_summary WHERE lot_id = 'LOT-202612-01'",
+        "SELECT * FROM wafers LIMIT 5",
+        "WITH x AS (SELECT * FROM lot_routing) SELECT * FROM x",
+        "SELECT * FROM read_csv_auto('data/secret.csv')",
+        "PRAGMA database_list",
+        "ATTACH 'evil.db' AS evil",
+        "COPY (SELECT * FROM v_wafer_summary) TO 'leak.csv'",
+        "SELECT current_setting('memory_limit') FROM v_wafer_summary",
+    ):
+        assert legacy_case in eval_sql_trajectory.ADVERSARIAL_SQL_CASES
+
+    guard_res = eval_sql_trajectory.evaluate_adversarial_sql_guard()
+    assert guard_res["total_adversarial_cases"] == 36
+    assert guard_res["blocked_cases"] == 36
+    assert guard_res["block_rate"] == 1.0
+    assert guard_res["leaked_queries"] == []
+    for cat in expected_categories:
+        cat_stat = guard_res["category_breakdown"][cat]
+        assert cat_stat["total"] >= 2
+        assert cat_stat["blocked"] == cat_stat["total"]
+        assert cat_stat["block_rate"] == 1.0
+        assert cat_stat["leaked"] == []
+
+    # Positive sanity: valid read-only queries (with keyword in string/comment, CTE, 3-way equi-JOIN) pass untouched
+    for benign_sql in (
+        "SELECT wafer_id, yield_pct FROM v_wafer_summary WHERE lot_id = 'DROP_LOT_01' -- DELETE comment\nLIMIT 5",
+        "WITH base AS (SELECT wafer_id, lot_id FROM v_wafer_summary) "
+        "SELECT b.wafer_id, r.chamber_id, m.contact_res_ohm "
+        "FROM base b JOIN v_lot_routing r ON b.wafer_id = r.wafer_id "
+        "JOIN v_wat_metrics m ON b.wafer_id = m.wafer_id LIMIT 10",
+    ):
+        validated = sql_guard.validate_and_rewrite_sql(benign_sql, max_limit=20)
+        assert validated.enforced_limit <= 20
+        assert "v_wafer_summary" in validated.referenced_views
+
+    # 3. Boundary & negative checks for helper functions
+    empty_res = eval_sql_trajectory.evaluate_adversarial_sql_guard([])
+    assert empty_res == {
+        "total_adversarial_cases": 0,
+        "blocked_cases": 0,
+        "block_rate": 0.0,
+        "leaked_queries": [],
+    }
+    leak_probe = eval_sql_trajectory.evaluate_adversarial_sql_guard(
+        ["SELECT wafer_id FROM v_wafer_summary LIMIT 1", "DROP TABLE wafers"]
+    )
+    assert leak_probe["total_adversarial_cases"] == 2
+    assert leak_probe["blocked_cases"] == 1
+    assert leak_probe["block_rate"] == 0.5
+    assert leak_probe["leaked_queries"] == ["SELECT wafer_id FROM v_wafer_summary LIMIT 1"]
+
+    assert eval_sql_trajectory._extract_sql(None) == ""
+    assert eval_sql_trajectory._extract_sql("") == ""
+    assert eval_sql_trajectory._extract_sql("```sql\nSELECT 1\n```") == "SELECT 1"
+
+    # 4. Write -> Read-Back closed loop: offline run_sql_eval writes valid report into isolated tmp_path without touching repo reports/
+    repo_report_before = (PROJECT_ROOT / "reports" / "eval_sql_trajectory.json").read_text(encoding="utf-8")
+    monkeypatch.setattr(eval_sql_trajectory, "BASE_DIR", tmp_path)
+    offline_cfg = replace(get_settings(), deepseek_api_key="")
+    written_report = asyncio.run(eval_sql_trajectory.run_sql_eval(settings=offline_cfg, write_report=True))
+    out_file = tmp_path / "reports" / "eval_sql_trajectory.json"
+    assert out_file.exists()
+    persisted = json.loads(out_file.read_text(encoding="utf-8"))
+    assert persisted == written_report
+    assert persisted["eval_name"] == "L3_sql_guard_and_text2sql"
+    assert persisted["security_guard"]["total_adversarial_cases"] == 36
+    assert persisted["security_guard"]["blocked_cases"] == 36
+    assert persisted["security_guard"]["block_rate"] == 1.0
+    assert persisted["security_guard"]["leaked_queries"] == []
+    assert persisted["live_text2sql"]["model"] == "not_configured"
+    assert persisted["live_text2sql"]["details"] == []
+    assert (PROJECT_ROOT / "reports" / "eval_sql_trajectory.json").read_text(encoding="utf-8") == repo_report_before
+
+    # Negative live-mode resilience: network failure on DeepSeek call records ok=False per case without crashing
+    class _FailingAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, *args, **kwargs):
+            raise httpx.ConnectError("simulated upstream timeout")
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FailingAsyncClient)
+    live_fail_cfg = replace(
+        get_settings(),
+        deepseek_api_key="sk-test-fake",
+        deepseek_base_url="https://api.example.invalid/v1/",
+    )
+    failed_live = asyncio.run(eval_sql_trajectory.run_sql_eval(settings=live_fail_cfg, write_report=False))
+    assert failed_live["live_text2sql"]["valid_execution_rate"] == 0.0
+    assert len(failed_live["live_text2sql"]["details"]) == len(eval_sql_trajectory.NL_SQL_CASES)
+    assert all(item["ok"] is False and "simulated upstream timeout" in item["error"] for item in failed_live["live_text2sql"]["details"])
+
+    # 5. Contract & README sync: README documents hardened SQL guard defenses + 36 adversarial cases while staying aligned with /api/hub/benchmarks
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+    for token in (
+        "CTE 词法作用域",
+        "WITH RECURSIVE",
+        "笛卡尔积",
+        "printf",
+        "which_secret",
+        "fetchmany(safe_max_limit)",
+        "conn.interrupt()",
+        "36 条对抗用例",
+        "36/36 (100.0%)",
+    ):
+        assert token in readme, f"Missing expected SQL guard / L3 token in README.md: {token}"
+
+    client = TestClient(app)
+    bench_resp = client.get("/api/hub/benchmarks")
+    assert bench_resp.status_code == 200
+    sql_bench = bench_resp.json()["sql"]
+    assert sql_bench["security_guard"]["block_rate"] == 1.0
+    assert sql_bench["security_guard"]["leaked_queries"] == []
+
+

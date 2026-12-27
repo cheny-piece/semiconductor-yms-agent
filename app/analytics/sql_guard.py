@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 
 import sqlglot
@@ -216,11 +215,6 @@ DANGEROUS_KEYWORDS: frozenset[str] = frozenset(
         "TRUNCATE",
         "MERGE",
     }
-)
-
-DANGEROUS_KEYWORD_RE = re.compile(
-    r"\b(" + "|".join(sorted(DANGEROUS_KEYWORDS)) + r")\b",
-    re.IGNORECASE,
 )
 
 

@@ -23,7 +23,7 @@ flowchart LR
 
 1. **大小模型协同视觉路由（ONNX + VLM）**：基于 28 维晶圆空间特征（径向环密度、方位扇区熵、连通域主轴长宽比、4 方向划痕投影、复合缺陷指标）训练并导出 **7.1 MB（7,308.8 KB）** CPU ONNX 模型（8,942 片真实 WM-811K 训练 / 1,773 片测试 `Macro-F1 = 0.9222`；消融集 `P50 = 1.67 ms`）；正常晶圆走 **0-Token 快路径（`1.5 ms`）**，仅将 **35.2%** 低置信度/复合缺陷样本路由至 VLM 复核（较纯 VLM 降本 **64.8%**）。
 2. **确定性 MES 共性归因引擎（BH-FDR + 复合双腔室去掩蔽）**：对批次全量 `(step_id, tool_id, chamber_id)` 构建 2×2 列联表运行 **Fisher 精确检验**，并引入 **Benjamini-Hochberg FDR** 多重检验校正与**复合双腔室残差去掩蔽/良率差去稀释**，输出带 `STAT-01..`、`p_value_fdr` 与 `composite_adjusted` 标记的 Top-K 嫌疑机台矩阵。
-3. **受控只读 Text-to-SQL（DuckDB + `sqlglot` AST 护栏）**：Agent 自主写 SQL 跨视图下钻 WAT 电性参数与机台 PM 历史；所有查询经 `sqlglot` AST 强校验（仅允许单条 `SELECT` 访问 4 个白名单视图，拦截全部写/DDL/系统语句、`generate_series`/`range` 序列函数与 DuckDB 文件读取函数，自动限制默认上限 `LIMIT <= 50`（Agent 工具下钻收紧至 `LIMIT <= 20`）与 `memory_limit='256MB'`）。
+3. **受控只读 Text-to-SQL（DuckDB + `sqlglot` AST 护栏）**：Agent 自主写 SQL 跨视图下钻 WAT 电性参数与机台 PM 历史；所有查询经 DuckDB 词法 Token 扫描（不误伤字符串/注释）与 `sqlglot` AST 多层校验——仅允许单条 `SELECT` 访问 4 个白名单视图并执行 CTE 词法作用域校验（严禁跨 `UNION`/子查询或前向/自引用遮蔽基表）；拦截全部写/DDL/系统语句、`WITH RECURSIVE` 递归 CTE、跨库/文件字面量扫描、隐式逗号/`CROSS`/`NATURAL`/多表链式未关联右表与 `COALESCE` 笛卡尔积，以及 `generate_series`/`range`/`repeat`/`lpad`/`list_resize`/`printf`/`format`/`space`/`which_secret`/`read_*`/`duckdb_*` 等放大与密钥探测函数；执行层强制 `LIMIT <= 50`（Agent 工具下钻收紧至 `LIMIT <= 20`）、`fetchmany(safe_max_limit)` 有界拉取、`memory_limit='256MB'` 与 `conn.interrupt()` 硬超时中断。
 4. **证据链 + 实体落地双校验 & 有界自修复**：后端强校验 JSON Schema、所有 `evidence_ids` 真实性与 `(step_id, tool_id, chamber_id)` 实体落地性；校验失败触发最多 1 次有界 Reflection 自修复，彻底失败或无 API Key / 触发日熔断时自动降级为确定性规则报告。
 5. **YMS ↔ FDC 跨系统协同与在线可观测性**：基于 [`config/agent_registry.json`](config/agent_registry.json) `fdc_equipment_bridge` 动态映射刻蚀探针（如 `ETCH-02`→`l31`、`ETCH-03`→`l29`），按腔室精准匹配传感器告警并零开销拦截非刻蚀工序误调用；支持 8D 报告自动内嵌 `FDC-01` 上游根因传感器与 PCA `T²/SPE` 摘要，并在注册中心通过 `/api/hub/observability` 实时监控当日 LLM/VLM 原子配额余量、0-Token 快路径占比、VLM 路由率、人工确认率及延迟/Token 趋势。
 6. **HITL 闭环、Bad Case 回放飞轮与 8D 导出**：支持亮/暗双主题、交互式高分屏 Canvas 晶圆图、`CUSTOM_UPLOAD` 晶圆矩阵快照持久化回看、多轮追问（Markdown 加粗安全渲染）与一键导出 Markdown 8D 报告；人工确认案例回流 `Case Memory`，驳回记录通过 `/api/yms/analyses/bad-cases.jsonl` 与 `/api/yms/analyses/bad-cases/replay` 驱动离线回放评测，并自动将 `PITFALL-*` 避坑警示注入后续 RAG 检索。
@@ -50,8 +50,8 @@ ONNX 小模型基于 **8,942 片真实 WM-811K 训练晶圆**（`train.pkl`）�
 - 查询延迟：**`P50 = 22.01 ms`**，**`P95 = 22.93 ms`**
 
 ### L3. SQL 安全护栏与实时 Text-to-SQL 评测（`python -m scripts.eval_sql_trajectory`）
-- 15 条恶意 SQL 注入/越权绕过对抗（`DROP`/`DELETE`/`ATTACH`/`PRAGMA`/`read_csv_auto`/CTE 偷查原表/`COPY TO`）：**`15/15 (100.0%)` 拦截，零泄露**
-- DeepSeek (`deepseek-chat`) 实时自然语言生成 DuckDB SQL：**`6/6 (100.0%)` 合法执行通过**，**`5/6 (83.3%)` 非空结果率**（其中 `Q2` 合法执行返回 0 行），平均耗时 `644.7 ms`
+- 历史实测基线快照（`reports/eval_sql_trajectory.json`）：15 条恶意 SQL 注入/越权绕过对抗（`DROP`/`DELETE`/`ATTACH`/`PRAGMA`/`read_csv_auto`/CTE 偷查原表/`COPY TO`）实现 **`15/15 (100.0%)` 拦截，零泄露**；DeepSeek (`deepseek-chat`) 实时自然语言生成 DuckDB SQL 达成 **`6/6 (100.0%)` 合法执行通过**、**`5/6 (83.3%)` 非空结果率**（其中 `Q2` 合法执行返回 0 行），平均耗时 `644.7 ms`
+- 扩展对抗评测集（`scripts/eval_sql_trajectory.py` 现行 **36 条对抗用例**，5 大防线）：在保留原 15 条基础上，已扩展覆盖 **CTE 词法作用域越权**、**`WITH RECURSIVE` 递归 CTE**、**多表链式/同表/`COALESCE` 笛卡尔积** 以及 **`generate_series`/`repeat`/`list_resize`/`printf`/`format`/`space`/`which_secret`** 等放大与密钥探测函数，pytest 回归 **`36/36 (100.0%)` 拦截，零泄露**（配置 `DEEPSEEK_API_KEY` 后可重跑 `python -m scripts.eval_sql_trajectory` 刷新完整 L3 快照）
 
 ### L4. 端到端归因回归与并发压测（`eval_e2e.py` & `load_test.py`）
 - 6 场景端到端回归（4 类单缺陷 + 复合缺陷 VLM 路由 + 正常 0-Token 快路径）：
