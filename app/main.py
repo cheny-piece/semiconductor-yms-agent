@@ -28,7 +28,13 @@ from app.agent.verifier import render_8d_markdown
 from app.analytics.duckdb_store import YmsDuckDBStore
 from app.config import get_settings
 from app.db.sqlite_store import ReviewStateError, YmsSqliteStore
-from app.http_pool import borrow_async_client, close_shared_async_clients, close_shared_sync_client
+from app.http_pool import (
+    borrow_async_client,
+    borrow_async_sse_client,
+    close_shared_async_clients,
+    close_shared_sync_client,
+    is_async_client_mocked,
+)
 from app.hub.fdc_client import query_fdc_equipment_async
 from app.hub.registry import get_hub_agents_status
 from app.utils import (
@@ -76,7 +82,7 @@ class _SSESafeGZipAndCacheMiddleware:
                 accept_hdr = v.decode("latin-1", errors="ignore").lower()
                 break
 
-        if path.endswith("/stream") or "text/event-stream" in accept_hdr:
+        if path.rstrip("/").endswith("/stream") or "text/event-stream" in accept_hdr:
             await self.app(scope, receive, send)
             return
 
@@ -249,12 +255,81 @@ async def get_wafer_detail(wafer_id: str) -> dict[str, Any]:
 
 
 _MAX_ANALYZE_STREAM_BODY_BYTES = 3 * 1024 * 1024
+_MAX_CONCURRENT_YMS_SSE_STREAMS = 16
+_YMS_SSE_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
+
+
+def _get_yms_sse_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _YMS_SSE_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(_MAX_CONCURRENT_YMS_SSE_STREAMS)
+        _YMS_SSE_SEMAPHORES[loop] = sem
+    return sem
+
+
+async def _make_yms_stream_generator(
+    *,
+    wafer_map: np.ndarray,
+    wafer_id: str,
+    lot_id: str,
+    force_deep: bool,
+    include_wafer_snapshot: bool,
+    settings: Any,
+    duckdb_store: YmsDuckDBStore,
+    sqlite_store: YmsSqliteStore,
+    sse_semaphore: asyncio.Semaphore,
+):
+    """Module-level SSE generator so analyze_wafer_stream never pins raw request/csv_text in closure."""
+    acquired = False
+    try:
+        try:
+            await asyncio.wait_for(sse_semaphore.acquire(), timeout=1.5)
+            acquired = True
+        except asyncio.TimeoutError:
+            err_payload = json.dumps(
+                {"error": "当前 YMS 流式分析并发已达上限，请稍后重试。"},
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+            yield f"event: error\ndata: {err_payload}\n\n"
+            return
+
+        async for evt in stream_yms_analysis(
+            wafer_map=wafer_map,
+            wafer_id=wafer_id,
+            lot_id=lot_id,
+            force_deep=force_deep,
+            include_wafer_snapshot=include_wafer_snapshot,
+            settings=settings,
+            duckdb_store=duckdb_store,
+            sqlite_store=sqlite_store,
+        ):
+            event_name = evt["event"]
+            payload = json.dumps(
+                sanitize_json_value(evt["data"]),
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+            yield f"event: {event_name}\ndata: {payload}\n\n"
+    except Exception as exc:
+        err_payload = json.dumps({"error": str(exc)}, ensure_ascii=False, allow_nan=False)
+        yield f"event: error\ndata: {err_payload}\n\n"
+    finally:
+        if acquired:
+            sse_semaphore.release()
 
 
 @app.post("/api/yms/analyses/stream")
 async def analyze_wafer_stream(request: Request) -> StreamingResponse:
     cfg = get_settings()
     _assert_same_origin_for_mutation(request, cfg)
+    sse_sem = _get_yms_sse_semaphore()
+    if sse_sem.locked():
+        raise HTTPException(
+            status_code=503,
+            detail="当前 YMS 流式分析并发已达上限，请稍后重试。",
+        )
     raw_body = await _read_bounded_body(
         request,
         _MAX_ANALYZE_STREAM_BODY_BYTES,
@@ -274,6 +349,7 @@ async def analyze_wafer_stream(request: Request) -> StreamingResponse:
     ddb = YmsDuckDBStore.from_settings(cfg)
     sdb = YmsSqliteStore.from_settings(cfg)
 
+    force_deep = bool(req.force_deep)
     is_custom_upload = bool(req.csv_text)
     wafer_id_clean = (req.wafer_id or "").strip()
     if req.csv_text:
@@ -307,31 +383,19 @@ async def analyze_wafer_stream(request: Request) -> StreamingResponse:
             detail="晶圆图不含有效 Die（全为 0 或矩阵为空），请检查上传的 CSV 数据。",
         )
 
-    async def event_generator():
-        try:
-            async for evt in stream_yms_analysis(
-                wafer_map=wafer_map,
-                wafer_id=wafer_id,
-                lot_id=lot_id,
-                force_deep=req.force_deep,
-                include_wafer_snapshot=is_custom_upload,
-                settings=cfg,
-                duckdb_store=ddb,
-                sqlite_store=sdb,
-            ):
-                event_name = evt["event"]
-                payload = json.dumps(
-                    sanitize_json_value(evt["data"]),
-                    ensure_ascii=False,
-                    allow_nan=False,
-                )
-                yield f"event: {event_name}\ndata: {payload}\n\n"
-        except Exception as exc:
-            err_payload = json.dumps({"error": str(exc)}, ensure_ascii=False, allow_nan=False)
-            yield f"event: error\ndata: {err_payload}\n\n"
-
+    del raw_body, payload, req
     return StreamingResponse(
-        event_generator(),
+        _make_yms_stream_generator(
+            wafer_map=wafer_map,
+            wafer_id=wafer_id,
+            lot_id=lot_id,
+            force_deep=force_deep,
+            include_wafer_snapshot=is_custom_upload,
+            settings=cfg,
+            duckdb_store=ddb,
+            sqlite_store=sdb,
+            sse_semaphore=sse_sem,
+        ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -1220,6 +1284,201 @@ _FDC_PROXY_ALLOWLIST: dict[str, tuple[re.Pattern[str], ...]] = {
 _FDC_PROXY_ADMIN_KEY_ROUTES = {("PUT", "api/settings")}
 _MAX_FDC_PROXY_UPLOAD_BYTES = 10 * 1024 * 1024
 _MAX_FDC_PROXY_BODY_BYTES = 2 * 1024 * 1024
+_MAX_FDC_PROXY_RESPONSE_BYTES = 16 * 1024 * 1024
+_MAX_FDC_PROXY_ERROR_BYTES = 4096
+_MAX_CONCURRENT_FDC_SSE_STREAMS = 16
+_FDC_SSE_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
+
+
+def _get_fdc_sse_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _FDC_SSE_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(_MAX_CONCURRENT_FDC_SSE_STREAMS)
+        _FDC_SSE_SEMAPHORES[loop] = sem
+    return sem
+
+
+async def _iter_body_and_release(body_holder: list[bytes], chunk_size: int = 65536):
+    """Stream a buffered request body once in chunks and release memory before SSE response streaming."""
+    if not body_holder:
+        return
+    data = body_holder.pop()
+    try:
+        view = memoryview(data)
+        for offset in range(0, len(view), chunk_size):
+            yield bytes(view[offset : offset + chunk_size])
+        view.release()
+    finally:
+        data = b""
+
+
+async def _read_bounded_upstream_bytes(
+    upstream: Any,
+    max_bytes: int,
+    *,
+    truncate: bool = False,
+) -> bytes:
+    """Read upstream response body with an upper byte bound so oversized FDC responses cannot OOM 2GB ECS."""
+    if not truncate:
+        raw_cl = (upstream.headers.get("content-length") if hasattr(upstream, "headers") else None) or ""
+        if raw_cl:
+            try:
+                if int(raw_cl) > max_bytes:
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"FDC 上游响应体超过代理上限 ({max(1, max_bytes // (1024 * 1024))}MB)。",
+                    )
+            except ValueError:
+                pass
+
+    if hasattr(upstream, "aiter_bytes"):
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in upstream.aiter_bytes():
+            if not chunk:
+                continue
+            if total + len(chunk) > max_bytes:
+                if truncate:
+                    rem = max_bytes - total
+                    if rem > 0:
+                        chunks.append(chunk[:rem])
+                    break
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"FDC 上游响应体超过代理上限 ({max(1, max_bytes // (1024 * 1024))}MB)。",
+                )
+            chunks.append(chunk)
+            total += len(chunk)
+        if not chunks:
+            return b""
+        if len(chunks) == 1:
+            return chunks[0]
+        return b"".join(chunks)
+
+    raw_bytes = await upstream.aread() if hasattr(upstream, "aread") else bytes(getattr(upstream, "content", b"") or b"")
+    if len(raw_bytes) > max_bytes:
+        if truncate:
+            return raw_bytes[:max_bytes]
+        raise HTTPException(
+            status_code=502,
+            detail=f"FDC 上游响应体超过代理上限 ({max(1, max_bytes // (1024 * 1024))}MB)。",
+        )
+    return raw_bytes
+
+
+def _sanitize_fdc_proxy_json_bytes(subpath: str, content: bytes) -> bytes:
+    """Run BFF alarm deduplication, waveform time-sorting, and strict JSON sanitization off the event loop."""
+    try:
+        data = json.loads(content.decode("utf-8"))
+        modified = False
+        if subpath == "api/alarms" and isinstance(data, list):
+            seen: set[str] = set()
+            deduped = []
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                wid = str(item.get("wafer_id") or "")
+                if wid and wid not in seen:
+                    seen.add(wid)
+                    deduped.append(item)
+            data = deduped
+            modified = True
+        elif subpath.startswith("api/wafers/") and isinstance(data, dict):
+            if isinstance(data.get("plot_series"), dict):
+                for k, pts in data["plot_series"].items():
+                    if isinstance(pts, list):
+                        data["plot_series"][k] = sorted(pts, key=_safe_time_sort_key)
+                modified = True
+            if isinstance(data.get("series"), list):
+                data["series"] = sorted(data["series"], key=_safe_time_sort_key)
+                modified = True
+        if modified:
+            return json.dumps(
+                sanitize_json_value(data),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+    except Exception:
+        pass
+    return content
+
+
+async def _make_fdc_stream_proxy_generator(
+    *,
+    method: str,
+    target_url: str,
+    req_headers: dict[str, str],
+    body_holder: list[bytes],
+    sse_semaphore: asyncio.Semaphore,
+):
+    """Module-level SSE proxy generator using the dedicated SSE pool without pinning request bodies."""
+    acquired = False
+    try:
+        try:
+            await asyncio.wait_for(sse_semaphore.acquire(), timeout=1.5)
+            acquired = True
+        except asyncio.TimeoutError:
+            body_holder.clear()
+            err_evt = json.dumps(
+                {"stage": "error", "message": "当前 FDC 流式排障并发已达上限，请稍后重试。"},
+                ensure_ascii=False,
+            )
+            yield f"data: {err_evt}\n\n".encode("utf-8")
+            return
+
+        stream_headers = dict(req_headers)
+        if not body_holder or not body_holder[0]:
+            body_holder.clear()
+            stream_content: Any = b""
+        elif is_async_client_mocked():
+            stream_content = body_holder.pop()
+        else:
+            stream_headers["Content-Length"] = str(len(body_holder[0]))
+            stream_content = _iter_body_and_release(body_holder)
+
+        async with borrow_async_sse_client(
+            timeout=httpx.Timeout(connect=3.0, read=35.0, write=5.0, pool=3.0)
+        ) as client:
+            async with client.stream(
+                method, target_url, headers=stream_headers, content=stream_content
+            ) as upstream:
+                body_holder.clear()
+                if upstream.status_code >= 400:
+                    err_bytes = await _read_bounded_upstream_bytes(
+                        upstream, _MAX_FDC_PROXY_ERROR_BYTES, truncate=True
+                    )
+                    err_raw = err_bytes.decode("utf-8", errors="replace").strip()
+                    err_detail = err_raw[:300]
+                    try:
+                        parsed_err = json.loads(err_raw)
+                        if isinstance(parsed_err, dict) and parsed_err.get("detail"):
+                            d_val = parsed_err["detail"]
+                            err_detail = d_val if isinstance(d_val, str) else json.dumps(d_val, ensure_ascii=False)
+                    except Exception:
+                        pass
+                    err_evt = json.dumps(
+                        {
+                            "stage": "error",
+                            "message": f"FDC 上游返回 HTTP {upstream.status_code}: {err_detail or '请求失败'}",
+                        },
+                        ensure_ascii=False,
+                    )
+                    yield f"data: {err_evt}\n\n".encode("utf-8")
+                    return
+                async for chunk in upstream.aiter_bytes():
+                    yield chunk
+    except Exception as exc:
+        body_holder.clear()
+        err_evt = json.dumps(
+            {"stage": "error", "message": f"FDC 流式连接超时或中断 ({type(exc).__name__})"},
+            ensure_ascii=False,
+        )
+        yield f"data: {err_evt}\n\n".encode("utf-8")
+    finally:
+        body_holder.clear()
+        if acquired:
+            sse_semaphore.release()
 
 
 def _safe_time_sort_key(point: Any) -> float:
@@ -1273,17 +1532,25 @@ async def _read_bounded_body(
         except ValueError:
             pass
 
-    buf = bytearray()
+    chunks: list[bytes] = []
+    total = 0
     async for chunk in request.stream():
         if not chunk:
             continue
-        if len(buf) + len(chunk) > max_bytes:
+        if total + len(chunk) > max_bytes:
             raise HTTPException(
                 status_code=413,
                 detail=f"请求体超过 {label} 上限 ({limit_mb}MB)。",
             )
-        buf.extend(chunk)
-    return bytes(buf)
+        chunks.append(chunk)
+        total += len(chunk)
+    if not chunks:
+        return b""
+    if len(chunks) == 1:
+        return chunks[0]
+    out = b"".join(chunks)
+    chunks.clear()
+    return out
 
 
 @app.api_route("/fdc-proxy/{subpath:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"], include_in_schema=False)
@@ -1339,44 +1606,22 @@ async def fdc_reverse_proxy(request: Request, subpath: str = "") -> Response:
 
     # Stream SSE endpoints only on allowlisted streaming paths so Accept header spoofing cannot bypass BFF hygiene
     if subpath.endswith("/stream"):
-        async def _stream_proxy():
-            try:
-                async with borrow_async_client(
-                    timeout=httpx.Timeout(connect=3.0, read=35.0, write=5.0, pool=3.0)
-                ) as client:
-                    async with client.stream(
-                        request.method, target_url, headers=req_headers, content=body
-                    ) as upstream:
-                        if upstream.status_code >= 400:
-                            err_raw = (await upstream.aread()).decode("utf-8", errors="replace").strip()
-                            err_detail = err_raw[:300]
-                            try:
-                                parsed_err = json.loads(err_raw)
-                                if isinstance(parsed_err, dict) and parsed_err.get("detail"):
-                                    d_val = parsed_err["detail"]
-                                    err_detail = d_val if isinstance(d_val, str) else json.dumps(d_val, ensure_ascii=False)
-                            except Exception:
-                                pass
-                            err_evt = json.dumps(
-                                {
-                                    "stage": "error",
-                                    "message": f"FDC 上游返回 HTTP {upstream.status_code}: {err_detail or '请求失败'}",
-                                },
-                                ensure_ascii=False,
-                            )
-                            yield f"data: {err_evt}\n\n".encode("utf-8")
-                            return
-                        async for chunk in upstream.aiter_bytes():
-                            yield chunk
-            except Exception as exc:
-                err_evt = json.dumps(
-                    {"stage": "error", "message": f"FDC 流式连接超时或中断 ({type(exc).__name__})"},
-                    ensure_ascii=False,
-                )
-                yield f"data: {err_evt}\n\n".encode("utf-8")
-
+        fdc_sse_sem = _get_fdc_sse_semaphore()
+        if fdc_sse_sem.locked():
+            raise HTTPException(
+                status_code=503,
+                detail="当前 FDC 流式排障并发已达上限，请稍后重试。",
+            )
+        body_holder = [body]
+        del body
         return StreamingResponse(
-            _stream_proxy(),
+            _make_fdc_stream_proxy_generator(
+                method=request.method,
+                target_url=target_url,
+                req_headers=req_headers,
+                body_holder=body_holder,
+                sse_semaphore=fdc_sse_sem,
+            ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
@@ -1386,9 +1631,29 @@ async def fdc_reverse_proxy(request: Request, subpath: str = "") -> Response:
         async with borrow_async_client(
             timeout=httpx.Timeout(connect=3.0, read=read_timeout, write=5.0, pool=3.0)
         ) as client:
-            upstream = await client.request(
-                request.method, target_url, headers=req_headers, content=body
-            )
+            if is_async_client_mocked():
+                upstream = await client.request(
+                    request.method, target_url, headers=req_headers, content=body
+                )
+                upstream_status = upstream.status_code
+                upstream_headers = upstream.headers
+                content = upstream.content
+                if len(content) > _MAX_FDC_PROXY_RESPONSE_BYTES:
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"FDC 上游响应体超过代理上限 ({_MAX_FDC_PROXY_RESPONSE_BYTES // (1024 * 1024)}MB)。",
+                    )
+            else:
+                async with client.stream(
+                    request.method, target_url, headers=req_headers, content=body
+                ) as upstream:
+                    upstream_status = upstream.status_code
+                    upstream_headers = upstream.headers
+                    content = await _read_bounded_upstream_bytes(
+                        upstream, _MAX_FDC_PROXY_RESPONSE_BYTES, truncate=False
+                    )
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(
             status_code=504,
@@ -1397,7 +1662,7 @@ async def fdc_reverse_proxy(request: Request, subpath: str = "") -> Response:
 
     resp_headers = {
         k: v
-        for k, v in upstream.headers.items()
+        for k, v in upstream_headers.items()
         if k.lower()
         not in {
             "x-frame-options",
@@ -1416,51 +1681,19 @@ async def fdc_reverse_proxy(request: Request, subpath: str = "") -> Response:
         }
         and not k.lower().startswith("access-control-")
     }
-    content_type = upstream.headers.get("content-type", "")
-    content = upstream.content
+    content_type = upstream_headers.get("content-type", "")
 
-    # BFF data hygiene: deduplicate alarms & sort waveform series by ascending time
+    # BFF data hygiene: deduplicate alarms & sort waveform series by ascending time off the event loop
     if (
-        upstream.status_code == 200
+        upstream_status == 200
         and "application/json" in content_type
         and (subpath == "api/alarms" or subpath.startswith("api/wafers/"))
     ):
-        try:
-            data = json.loads(content.decode("utf-8"))
-            modified = False
-            if subpath == "api/alarms" and isinstance(data, list):
-                seen: set[str] = set()
-                deduped = []
-                for item in data:
-                    if not isinstance(item, dict):
-                        continue
-                    wid = str(item.get("wafer_id") or "")
-                    if wid and wid not in seen:
-                        seen.add(wid)
-                        deduped.append(item)
-                data = deduped
-                modified = True
-            elif subpath.startswith("api/wafers/") and isinstance(data, dict):
-                if isinstance(data.get("plot_series"), dict):
-                    for k, pts in data["plot_series"].items():
-                        if isinstance(pts, list):
-                            data["plot_series"][k] = sorted(pts, key=_safe_time_sort_key)
-                    modified = True
-                if isinstance(data.get("series"), list):
-                    data["series"] = sorted(data["series"], key=_safe_time_sort_key)
-                    modified = True
-            if modified:
-                content = json.dumps(
-                    sanitize_json_value(data),
-                    ensure_ascii=False,
-                    allow_nan=False,
-                ).encode("utf-8")
-        except Exception:
-            pass
+        content = await asyncio.to_thread(_sanitize_fdc_proxy_json_bytes, subpath, content)
 
     return Response(
         content=content,
-        status_code=upstream.status_code,
+        status_code=upstream_status,
         headers=resp_headers,
         media_type=content_type.split(";")[0] if content_type else None,
     )

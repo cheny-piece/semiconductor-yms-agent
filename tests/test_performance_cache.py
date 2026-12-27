@@ -1777,3 +1777,320 @@ def test_round84_p2_20_sqlite_union_all_signature_index_and_duckdb_fetchmany(
     # Negative: invalid timeout_sec still rejected by SqlGuardError before opening connection
     with pytest.raises(SqlGuardError):
         mock_ddb.execute_readonly_sql("SELECT wafer_id FROM v_wafer_summary", timeout_sec=0)
+
+
+def test_round90_p0_10_stateless_http_pool_sse_isolation_bounded_proxy_and_thread_offload(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Round 90 P0-10: stateless CookieJar, dedicated SSE pool, trailing-slash GZip bypass, bounded proxy & thread offload."""
+    import asyncio
+    import inspect
+    import threading
+    from types import SimpleNamespace
+    import httpx
+    from app import http_pool
+
+    # 1. Stateless _NoOpCookieJar + separate standard vs SSE async pools + clean close
+    async def _verify_pools() -> None:
+        await http_pool.close_shared_async_clients()
+        async with http_pool.borrow_async_client(timeout=5.0) as std_view:
+            async with http_pool.borrow_async_sse_client(timeout=10.0) as sse_view:
+                assert std_view._client is not sse_view._client
+                assert isinstance(std_view._client.cookies.jar, http_pool._NoOpCookieJar)
+                assert isinstance(sse_view._client.cookies.jar, http_pool._NoOpCookieJar)
+
+                # Attach MockTransport to verify Set-Cookie is NEVER stored or replayed across requests
+                seen_cookie_headers: list[str | None] = []
+
+                def _cookie_handler(req: httpx.Request) -> httpx.Response:
+                    seen_cookie_headers.append(req.headers.get("cookie"))
+                    return httpx.Response(
+                        200,
+                        headers={"Set-Cookie": f"sid=secret-{len(seen_cookie_headers)}; Path=/; HttpOnly"},
+                        json={"ok": True},
+                    )
+
+                std_client = httpx.AsyncClient(
+                    transport=httpx.MockTransport(_cookie_handler),
+                    cookies=http_pool._NoOpCookieJar(),
+                )
+                try:
+                    r1 = await std_client.get("https://upstream.local/a")
+                    r2 = await std_client.get("https://upstream.local/b")
+                    assert r1.status_code == 200 and r2.status_code == 200
+                    assert seen_cookie_headers == [None, None]
+                    assert len(std_client.cookies) == 0
+                    std_client.cookies.set("manual", "val")
+                    assert len(std_client.cookies) == 0
+                finally:
+                    await std_client.aclose()
+
+        # close_shared_async_clients closes both standard and SSE loop clients
+        std_ref = http_pool._LOOP_CLIENTS.get(asyncio.get_running_loop())
+        sse_ref = http_pool._LOOP_SSE_CLIENTS.get(asyncio.get_running_loop())
+        assert std_ref is not None and sse_ref is not None
+        await http_pool.close_shared_async_clients()
+        assert std_ref.is_closed and sse_ref.is_closed
+
+    asyncio.run(_verify_pools())
+
+    # Sync pool also uses _NoOpCookieJar and never leaks Set-Cookie across requests
+    http_pool.close_shared_sync_client()
+    with http_pool.borrow_sync_client(timeout=5.0) as sync_view:
+        assert isinstance(sync_view._client.cookies.jar, http_pool._NoOpCookieJar)
+    sync_cookies_seen: list[str | None] = []
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda req: (
+                sync_cookies_seen.append(req.headers.get("cookie"))
+                or httpx.Response(200, headers={"Set-Cookie": "sync_sid=abc; Path=/"}, text="ok")
+            )
+        ),
+        cookies=http_pool._NoOpCookieJar(),
+    ) as sc:
+        sc.get("https://upstream.local/1")
+        sc.get("https://upstream.local/2")
+        assert sync_cookies_seen == [None, None]
+        assert len(sc.cookies) == 0
+    http_pool.close_shared_sync_client()
+
+    # 2. _iter_body_and_release streams chunks and clears buffer; empty holder yields nothing
+    async def _verify_body_release() -> None:
+        holder = [b"A" * 100 + b"B" * 50]
+        chunks = [c async for c in main_mod._iter_body_and_release(holder, chunk_size=64)]
+        assert b"".join(chunks) == b"A" * 100 + b"B" * 50
+        assert len(chunks) == 3
+        assert holder == []
+        empty_chunks = [c async for c in main_mod._iter_body_and_release([])]
+        assert empty_chunks == []
+
+    asyncio.run(_verify_body_release())
+
+    # 3. _read_bounded_upstream_bytes stops early on streaming error & rejects oversized non-streaming payloads
+    async def _verify_bounded_upstream() -> None:
+        chunks_pulled = 0
+
+        class _BigStream:
+            headers = {"content-type": "text/plain"}
+
+            async def aiter_bytes(self):
+                nonlocal chunks_pulled
+                for _ in range(50):
+                    chunks_pulled += 1
+                    yield b"E" * 1024
+
+        truncated = await main_mod._read_bounded_upstream_bytes(_BigStream(), 2048, truncate=True)
+        assert len(truncated) == 2048
+        assert chunks_pulled <= 3  # stopped reading early instead of consuming all 50 KB
+
+        # Non-truncated stream exceeding cap raises HTTP 502
+        with pytest.raises(main_mod.HTTPException) as exc_info:
+            await main_mod._read_bounded_upstream_bytes(_BigStream(), 2048, truncate=False)
+        assert exc_info.value.status_code == 502
+
+        # Content-Length header over cap rejects immediately without pulling any chunks
+        class _HeaderTooBig:
+            headers = {"content-length": "99999999"}
+
+            async def aiter_bytes(self):
+                raise AssertionError("should fail on Content-Length before streaming")
+                yield b""  # pragma: no cover
+
+        with pytest.raises(main_mod.HTTPException) as cl_exc:
+            await main_mod._read_bounded_upstream_bytes(_HeaderTooBig(), 2048, truncate=False)
+        assert cl_exc.value.status_code == 502
+
+    asyncio.run(_verify_bounded_upstream())
+
+    # 4. Module-level generator does not close over AnalyzeRequest/csv_text/raw_body
+    gen_freevars = set(inspect.getclosurevars(main_mod._make_yms_stream_generator).nonlocals.keys())
+    assert gen_freevars == set()
+
+    # 5. Trailing-slash /fdc-proxy/.../stream/ bypasses GZip, error body bounded, JSON hygiene offloaded to thread,
+    #    oversized non-streaming response -> 502, and SSE semaphore saturation -> 503 then recovery.
+    sdb = YmsSqliteStore(tmp_path / "r90_p0_10.db")
+    cfg = replace(
+        get_settings(),
+        sqlite_path=sdb.db_path,
+        deepseek_api_key="",
+        vision_vlm_enabled=False,
+        fdc_base_url="http://fdc.invalid:8001",
+    )
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _c=None: sdb)
+
+    proxy_mode = "ok"
+    err_chunks_iterated = 0
+
+    class _FakeResp:
+        def __init__(self, status_code: int, content: bytes, headers: dict[str, str] | None = None) -> None:
+            self.status_code = status_code
+            self.content = content
+            self.headers = headers or {"content-type": "application/json"}
+
+    class _FakeStreamResp:
+        def __init__(self, status_code: int = 200) -> None:
+            self.status_code = status_code
+            self.headers = {"content-type": "text/event-stream"}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def aiter_bytes(self):
+            nonlocal err_chunks_iterated
+            if self.status_code >= 400:
+                for _ in range(30):
+                    err_chunks_iterated += 1
+                    yield b"X" * 1024
+                return
+            yield ('data: {"stage":"done","pad":"' + "Z" * 800 + '"}\n\n').encode("utf-8")
+
+    class _MockAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def stream(self, method: str, url: str, headers=None, content=None):
+            if proxy_mode == "stream_500_huge":
+                return _FakeStreamResp(status_code=500)
+            return _FakeStreamResp(status_code=200)
+
+        async def request(self, method: str, url: str, headers=None, content=None):
+            if proxy_mode == "oversized_resp":
+                return _FakeResp(200, b"[" + b"1," * 1000 + b"1]")
+            if proxy_mode == "bad_json":
+                return _FakeResp(200, b"{not-json", headers={"content-type": "application/json"})
+            if "api/wafers/" in url:
+                payload = (
+                    '{"wafer_id":"l3120","series":[{"time":3.0,"val":NaN},{"time":1.0,"val":2.5}],'
+                    '"plot_series":{"RF":[{"time":2.0,"val":1.0},{"time":0.5,"val":0.5}]}}'
+                ).encode("utf-8")
+                return _FakeResp(
+                    200,
+                    payload,
+                    headers={
+                        "content-type": "application/json",
+                        "Set-Cookie": "fdc_sess=leakme; Path=/",
+                        "Access-Control-Allow-Origin": "https://evil.example",
+                    },
+                )
+            return _FakeResp(200, b'[{"wafer_id":"w1"},{"wafer_id":"w1"},{"wafer_id":"w2"}]')
+
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", _MockAsyncClient)
+
+    # Track thread ID of _sanitize_fdc_proxy_json_bytes to verify it runs off the event loop thread
+    orig_sanitize = main_mod._sanitize_fdc_proxy_json_bytes
+    sanitize_thread_ids: list[int] = []
+
+    def _spy_sanitize(subpath: str, content: bytes) -> bytes:
+        sanitize_thread_ids.append(threading.get_ident())
+        return orig_sanitize(subpath, content)
+
+    monkeypatch.setattr(main_mod, "_sanitize_fdc_proxy_json_bytes", _spy_sanitize)
+
+    client = TestClient(app)
+
+    # 5a. Trailing slash /fdc-proxy/api/analyses/stream/ with Accept-Encoding: gzip MUST bypass GZip
+    with client.stream(
+        "POST",
+        "/fdc-proxy/api/analyses/stream/",
+        json={"wafer_id": "l3120"},
+        headers={"Accept": "*/*", "Accept-Encoding": "gzip"},
+    ) as resp_slash:
+        assert resp_slash.status_code == 200
+        assert resp_slash.headers.get("content-encoding") is None
+        body_text = "".join(resp_slash.iter_text())
+        assert '"stage":"done"' in body_text
+
+    # 5b. Huge 500 error stream stops reading at 4KB cap and yields clean SSE error event
+    proxy_mode = "stream_500_huge"
+    err_chunks_iterated = 0
+    sse_err = client.post("/fdc-proxy/api/analyses/stream", json={"wafer_id": "l3120"})
+    assert sse_err.status_code == 200
+    assert '"stage": "error"' in sse_err.text
+    assert err_chunks_iterated <= 5  # bounded to 4KB instead of reading all 30KB
+
+    # 5c. Non-streaming FDC hygiene runs off event loop, sorts time, sanitizes NaN, strips Set-Cookie/CORS
+    proxy_mode = "ok"
+    wafer_resp = client.get("/fdc-proxy/api/wafers/l3120")
+    assert wafer_resp.status_code == 200
+    assert "set-cookie" not in {k.lower() for k in wafer_resp.headers}
+    assert not any(k.lower().startswith("access-control-") for k in wafer_resp.headers)
+    wafer_body = wafer_resp.json()
+    assert [p["time"] for p in wafer_body["series"]] == [1.0, 3.0]
+    assert wafer_body["series"][1]["val"] is None  # NaN sanitized
+    assert [p["time"] for p in wafer_body["plot_series"]["RF"]] == [0.5, 2.0]
+    assert len(sanitize_thread_ids) == 1
+
+    # Negative: malformed JSON passes through without 500
+    proxy_mode = "bad_json"
+    bad_json_resp = client.get("/fdc-proxy/api/alarms")
+    assert bad_json_resp.status_code == 200
+    assert bad_json_resp.text == "{not-json"
+
+    # Negative: oversized non-streaming response returns HTTP 502
+    proxy_mode = "oversized_resp"
+    monkeypatch.setattr(main_mod, "_MAX_FDC_PROXY_RESPONSE_BYTES", 256)
+    too_big = client.get("/fdc-proxy/api/alarms")
+    assert too_big.status_code == 502
+
+    # 5d. SSE semaphore saturation returns 503 fast-fail and recovers after release
+    monkeypatch.setattr(main_mod, "_get_fdc_sse_semaphore", lambda: asyncio.Semaphore(0))
+    assert client.post("/fdc-proxy/api/analyses/stream", json={"wafer_id": "l3120"}).status_code == 503
+    monkeypatch.setattr(main_mod, "_get_yms_sse_semaphore", lambda: asyncio.Semaphore(0))
+    assert client.post("/api/yms/analyses/stream", json={"wafer_id": "LOT-202612-01-W01"}).status_code == 503
+
+    # 6. Write -> Read-Back closed loop for CSV upload via _make_yms_stream_generator (verifies zero semaphore leak)
+    created_sems: list[asyncio.Semaphore] = []
+
+    def _fresh_yms_sem() -> asyncio.Semaphore:
+        if not created_sems:
+            created_sems.append(asyncio.Semaphore(2))
+        return created_sems[0]
+
+    monkeypatch.setattr(main_mod, "_get_yms_sse_semaphore", _fresh_yms_sem)
+    csv_rows = []
+    for r in range(15):
+        row = []
+        for c in range(15):
+            dist = ((r - 7) ** 2 + (c - 7) ** 2) ** 0.5
+            if dist > 7.2:
+                row.append("0")
+            elif dist >= 5.5:
+                row.append("2")
+            else:
+                row.append("1")
+        csv_rows.append(",".join(row))
+    csv_text = "\n".join(csv_rows)
+
+    stream_resp = client.post(
+        "/api/yms/analyses/stream",
+        json={"wafer_id": "R90-CSV-W01", "csv_text": csv_text, "force_deep": True},
+        headers={"Accept-Encoding": "gzip"},
+    )
+    assert stream_resp.status_code == 200
+    assert stream_resp.headers.get("content-encoding") is None
+    done_aid = ""
+    for block in stream_resp.text.split("\n\n"):
+        if "event: done" in block:
+            for line in block.splitlines():
+                if line.startswith("data: "):
+                    done_aid = json.loads(line[6:]).get("analysis_id", "")
+    assert done_aid
+    assert len(created_sems) == 1 and created_sems[0]._value == 2  # semaphore cleanly released after stream completion
+
+    # Read-back persisted analysis via detail + list APIs
+    detail_rb = client.get(f"/api/yms/analyses/{done_aid}")
+    assert detail_rb.status_code == 200
+    assert detail_rb.json()["wafer_id"] == "R90-CSV-W01"
+    list_rb = client.get("/api/yms/analyses?limit=10")
+    assert list_rb.status_code == 200
+    assert any(a["analysis_id"] == done_aid for a in list_rb.json()["analyses"])
