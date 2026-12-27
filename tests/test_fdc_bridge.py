@@ -1150,3 +1150,146 @@ def test_round78_fdc_case_query_non_empty_and_related_cases_compaction(tmp_path,
     fdc_te = next(t["result"] for t in fu_ctx["evidence_trace"]["tool_evidences"] if t["result"].get("evidence_id") == "FDC-01")
     assert all(len(c.get("body", "")) <= 220 for c in fdc_te["related_cases"])
 
+
+def test_round92_p1_33_fdc_select_alarm_subsystem_miss_and_mixed_tagged_isolation(tmp_path, monkeypatch) -> None:
+    """Round 92 (YMS-P1-33): block cross-chamber alarm leakage on chamber_subsystems miss,
+    mixed tagged/untagged alarms, and other-chamber-claimed untagged alarms."""
+    reg_path = tmp_path / "p1_33_registry.json"
+    reg_path.write_text(
+        json.dumps(
+            {
+                "fdc_equipment_bridge": {
+                    "ETCH_MAIN": {
+                        "ETCH-02": {
+                            "profile_id": "lam9600",
+                            "machine_model": "LAM 9600",
+                            "preferred_experiment": "l31",
+                            "chambers": ["CH-A", "CH-B", "CH-C"],
+                            "chamber_wafer_map": {"CH-B": ["l3120"]},
+                            "chamber_subsystems": {"CH-C": ["rf_match"]},
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = replace(get_settings(), registry_path=reg_path)
+    mapping_c = resolve_fdc_bridge_mapping("ETCH_MAIN", "ETCH-02", "CH-C", settings=cfg)
+    assert mapping_c is not None
+
+    # 1. chamber_subsystems miss MUST return (None, "chamber_no_alarm") instead of leaking untagged[0]
+    other_sub_alarms = [
+        {"wafer_id": "l3111", "experiment": "l31", "subsystem": "temperature"},
+        {"wafer_id": "l3112", "experiment": "l31", "subsystem": "vacuum_pressure"},
+    ]
+    assert fdc_client._select_alarm_for_chamber(other_sub_alarms, "l31", "ETCH-02", "CH-C", mapping_c) == (
+        None,
+        "chamber_no_alarm",
+    )
+
+    # 2. Mixed tagged + untagged alarms: explicitly tagged CH-A alarm MUST NEVER be hijacked by CH-B wafer map or CH-C subsystem map
+    mixed_alarms = [
+        {"wafer_id": "l3120", "experiment": "l31", "chamber_id": "CH-A", "subsystem": "rf_match"},
+        {"wafer_id": "l3111", "experiment": "l31", "subsystem": "temperature"},
+    ]
+    hit_a, mode_a = fdc_client._select_alarm_for_chamber(mixed_alarms, "l31", "ETCH-02", "CH-A", mapping_c)
+    assert mode_a == "chamber_exact" and hit_a is not None and hit_a["wafer_id"] == "l3120"
+    assert fdc_client._select_alarm_for_chamber(mixed_alarms, "l31", "ETCH-02", "CH-B", mapping_c) == (
+        None,
+        "chamber_no_alarm",
+    )
+    assert fdc_client._select_alarm_for_chamber(mixed_alarms, "l31", "ETCH-02", "CH-C", mapping_c) == (
+        None,
+        "chamber_no_alarm",
+    )
+
+    # 3. Unmapped chamber CH-A MUST NOT steal untagged alarms explicitly claimed by CH-B/CH-C profiles,
+    #    while still picking genuinely unclaimed untagged alarms
+    only_claimed_untagged = [
+        {"wafer_id": "l3120", "experiment": "l31", "subsystem": "temperature"},
+        {"wafer_id": "l3130", "experiment": "l31", "subsystem": "rf_match"},
+    ]
+    assert fdc_client._select_alarm_for_chamber(only_claimed_untagged, "l31", "ETCH-02", "CH-A", mapping_c) == (
+        None,
+        "chamber_no_alarm",
+    )
+    with_unclaimed = only_claimed_untagged + [
+        {"wafer_id": "l3199", "experiment": "l31", "subsystem": "gas_flow"},
+    ]
+    hit_unclaimed, mode_unclaimed = fdc_client._select_alarm_for_chamber(
+        with_unclaimed, "l31", "ETCH-02", "CH-A", mapping_c
+    )
+    assert mode_unclaimed == "experiment_top_alarm" and hit_unclaimed is not None and hit_unclaimed["wafer_id"] == "l3199"
+
+    # 4. E2E sync, async, and HTTP /api/hub/fdc/diagnostics contract with mixed & subsystem-miss payloads
+    alarms_box = {"payload": mixed_alarms}
+
+    class _SyncClient92:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def get(self, url: str, params=None):
+            if url.endswith("/api/alarms"):
+                return _MockResponse(alarms_box["payload"])
+            if url.endswith("/api/wafers/l3130"):
+                return _MockResponse(
+                    {
+                        "top_contributors": [{"variable": "RF Match", "subsystem": "rf_match", "step": 2, "z_score": 7.2}],
+                        "causal_analysis": {"likely_upstream_roots": ["rf_match"]},
+                        "multivariate": {"t2": 32.0, "spe": 8.5, "is_mv_anomaly": True},
+                    }
+                )
+            if url.endswith("/api/knowledge/cases"):
+                return _MockResponse([])
+            raise AssertionError(url)
+
+    class _AsyncClient92:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url: str, params=None):
+            return _SyncClient92().get(url, params=params)
+
+    monkeypatch.setattr(fdc_client.httpx, "Client", _SyncClient92)
+    monkeypatch.setattr(fdc_client.httpx, "AsyncClient", _AsyncClient92)
+    monkeypatch.setattr(fdc_client, "get_settings", lambda: cfg)
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+
+    res_sync_c = query_fdc_equipment_sync("ETCH_MAIN", "ETCH-02", "CH-C", settings=cfg)
+    assert res_sync_c["connected"] is True
+    assert res_sync_c["status"] == "no_active_alarms"
+    assert res_sync_c["alarm_match_mode"] == "chamber_no_alarm"
+
+    res_async_b = asyncio.run(query_fdc_equipment_async("ETCH_MAIN", "ETCH-02", "CH-B", settings=cfg))
+    assert res_async_b["connected"] is True
+    assert res_async_b["status"] == "no_active_alarms"
+    assert res_async_b["alarm_match_mode"] == "chamber_no_alarm"
+
+    client = TestClient(app)
+    diag_miss = client.get("/api/hub/fdc/diagnostics?step_id=ETCH_MAIN&tool_id=ETCH-02&chamber_id=CH-C")
+    assert diag_miss.status_code == 200
+    assert diag_miss.json()["status"] == "no_active_alarms"
+    assert diag_miss.json()["alarm_match_mode"] == "chamber_no_alarm"
+
+    # Happy path: genuine untagged rf_match alarm matches CH-C cleanly
+    alarms_box["payload"] = [{"wafer_id": "l3130", "experiment": "l31", "subsystem": "rf_match", "health_index": 29.0}]
+    diag_hit = client.get("/api/hub/fdc/diagnostics?step_id=ETCH_MAIN&tool_id=ETCH-02&chamber_id=CH-C")
+    assert diag_hit.status_code == 200
+    assert diag_hit.json()["status"] == "anomaly_detected"
+    assert diag_hit.json()["alarm_match_mode"] == "chamber_subsystem_match"
+    assert diag_hit.json()["fdc_wafer_id"] == "l3130"
+
+

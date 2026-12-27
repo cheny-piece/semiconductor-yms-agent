@@ -4488,6 +4488,483 @@ def test_round87_perspective_d_rag_vlm_labels_verifier_and_fallback_pitfalls(tmp
     assert all(p.get("evidence_id") != "PITFALL-PF-UNREL87" for p in pf_list)
 
 
+def test_round92_p1_33_none_wafer_zero_sig_lot_and_builtin_kb_mismatch_isolation(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """Round 92 (YMS-P1-33): prevent none/zero-significant-lot fallback hypotheses & KB pollution,
+    and isolate built-in YMS_KNOWLEDGE_DOCS against cross-defect tool/chamber/step token crosstalk."""
+    from app.agent.knowledge import clear_knowledge_caches
+    from app.agent.verifier import build_deterministic_fallback_report
+    from app.vision.onnx_infer import VisionPrediction, WaferOnnxClassifier
+
+    clear_knowledge_caches()
+
+    # 1. Built-in YMS_KNOWLEDGE_DOCS mismatch isolation: tool/chamber/step tokens must not pull unrelated manuals
+    for query, defect_type, expected_id in (
+        ("Edge-Ring ETCH-03 CH-B", "Edge-Ring", "KB-01"),
+        ("Edge-Ring ETCH_MAIN ETCH-03 CH-B", "Edge-Ring", "KB-01"),
+        ("Scratch CMP-01 PLATEN-2", "Scratch", "KB-03"),
+        ("Edge-Ring SCAN-04 STAGE-1", "Edge-Ring", "KB-01"),
+        ("Center CVD-02 CH-A", "Center", "KB-02"),
+        ("Center CVD_OXIDE", "Center", "KB-02"),
+    ):
+        kb_hits = search_knowledge_and_cases(
+            query=query,
+            defect_type=defect_type,
+            sqlite_store=None,
+            top_k=6,
+            include_pitfalls=False,
+        )
+        assert [h["evidence_id"] for h in kb_hits] == [expected_id], (
+            f"Expected only [{expected_id}] for query={query!r}, defect_type={defect_type!r}, got {[h['evidence_id'] for h in kb_hits]}"
+        )
+
+    # Positive/non-regression: intentional cross-defect mechanism query & open step query remain intact
+    cross_mech_hits = search_knowledge_and_cases(
+        query="划痕 机械手",
+        defect_type="Edge-Ring",
+        sqlite_store=None,
+        top_k=4,
+        include_pitfalls=False,
+    )
+    assert {"KB-01", "KB-03"} <= {h["evidence_id"] for h in cross_mech_hits}
+
+    open_step_hits = search_knowledge_and_cases(
+        query="ETCH_MAIN",
+        defect_type="",
+        sqlite_store=None,
+        top_k=4,
+        include_pitfalls=False,
+    )
+    assert len(open_step_hits) == 4
+
+    client = TestClient(app)
+    api_kb = client.get(
+        "/api/yms/knowledge/search",
+        params={"q": "Edge-Ring ETCH-03 CH-B", "defect_type": "Edge-Ring", "top_k": 6},
+    )
+    assert api_kb.status_code == 200
+    api_kb_results = api_kb.json()["results"]
+    assert [r["evidence_id"] for r in api_kb_results if r.get("source") == "yms_process_kb"] == ["KB-01"]
+    assert api_kb_results[0]["title"] and api_kb_results[0]["mechanism"]
+
+    # 2. Verifier fallback self-consistency on 'none' normal wafer (high-yield & low-yield) and zero-significant-signal lot
+    sig_commonality = {
+        "lot_id": "LOT-202612-01",
+        "suspects": [
+            {
+                "evidence_id": "STAT-01",
+                "step_id": "ETCH_MAIN",
+                "tool_id": "ETCH-03",
+                "chamber_id": "CH-B",
+                "p_value": 0.0001,
+                "p_value_fdr": 0.001,
+                "odds_ratio": 20.0,
+                "abnormal_coverage": 0.85,
+                "yield_delta_pct": -14.5,
+                "is_significant": True,
+            }
+        ],
+    }
+    routing_ch_b = [{"step_seq": 1, "step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}]
+    polluting_kb = [
+        {
+            "evidence_id": "KB-01",
+            "source": "yms_process_kb",
+            "mechanism": "Focus Ring 磨损导致边缘环缺陷",
+            "recommended_actions": ["更换 Focus Ring"],
+        }
+    ]
+    polluting_pitfalls = [
+        {
+            "evidence_id": "PITFALL-OLD-92",
+            "source": "rejected_pitfall",
+            "root_step": "ETCH_MAIN",
+            "root_tool": "ETCH-03",
+            "root_chamber": "CH-B",
+            "rejection_reason": "视觉误判",
+            "reviewer_note": "勿误判",
+        }
+    ]
+
+    for yld_val, expected_sev in ((97.8, "normal"), (88.5, "high")):
+        fb_none = build_deterministic_fallback_report(
+            wafer_id="LOT-202612-01-W20",
+            lot_id="LOT-202612-01",
+            final_pattern="NONE",
+            is_composite=True,
+            yield_pct=yld_val,
+            commonality=sig_commonality,
+            kb_docs=polluting_kb,
+            vlm_result=None,
+            fallback_reason="no_deepseek_api_key",
+            wafer_routing=routing_ch_b,
+            pitfalls=polluting_pitfalls,
+        )
+        assert fb_none["defect_pattern"] == "none"
+        assert fb_none["is_composite"] is False
+        assert fb_none["severity"] == expected_sev
+        assert fb_none["root_cause_hypotheses"] == []
+        assert fb_none["cited_evidence_ids"] == ["ONNX-01"]
+        assert "临时 Hold" not in " ".join(fb_none["eight_d_draft"]["d3_containment"])
+        assert "出现 none 缺陷" not in fb_none["eight_d_draft"]["d2_problem"]
+        assert "Focus Ring" not in fb_none["eight_d_draft"]["d4_root_cause"]
+        # Fallback report must strictly pass verify_report with zero contradictions
+        parsed_none, errs_none = verify_report(
+            fb_none,
+            {"ONNX-01", "STAT-01"},
+            valid_entities={("ETCH_MAIN", "ETCH-03", "CH-B")},
+        )
+        assert parsed_none is not None and errs_none == []
+
+    # Zero-significant-signal lot (all suspects have is_significant=False): must NOT fabricate hypotheses or Hold commands
+    non_sig_commonality = {
+        "lot_id": "LOT-NORMAL-92",
+        "suspects": [
+            {
+                "evidence_id": "STAT-01",
+                "step_id": "ETCH_MAIN",
+                "tool_id": "ETCH-02",
+                "chamber_id": "CH-A",
+                "p_value": 0.62,
+                "p_value_fdr": 1.0,
+                "odds_ratio": 1.1,
+                "abnormal_coverage": 0.25,
+                "yield_delta_pct": -0.4,
+                "is_significant": False,
+            }
+        ],
+    }
+    for route_arg in ([{"step_seq": 1, "step_id": "ETCH_MAIN", "tool_id": "ETCH-02", "chamber_id": "CH-A"}], []):
+        fb_zerosig = build_deterministic_fallback_report(
+            wafer_id="LOT-NORMAL-92-W01",
+            lot_id="LOT-NORMAL-92",
+            final_pattern="Center",
+            is_composite=False,
+            yield_pct=86.0,
+            commonality=non_sig_commonality,
+            kb_docs=[
+                {
+                    "evidence_id": "KB-02",
+                    "source": "yms_process_kb",
+                    "mechanism": "中心喷淋头微堵",
+                    "recommended_actions": ["检查喷淋头"],
+                }
+            ],
+            vlm_result=None,
+            fallback_reason="no_deepseek_api_key",
+            wafer_routing=route_arg,
+        )
+        assert fb_zerosig["root_cause_hypotheses"] == []
+        assert "未检测到统计学显著的单一嫌疑腔室" in fb_zerosig["executive_summary"]
+        assert "临时 Hold" not in " ".join(fb_zerosig["eight_d_draft"]["d3_containment"])
+        assert fb_zerosig["cited_evidence_ids"] == ["ONNX-01", "KB-02"]
+        parsed_zs, errs_zs = verify_report(
+            fb_zerosig,
+            {"ONNX-01", "KB-02", "STAT-01"},
+            valid_entities={("ETCH_MAIN", "ETCH-02", "CH-A")},
+        )
+        assert parsed_zs is not None and errs_zs == []
+
+    # 3. E2E stream_yms_analysis Write -> Read-Back:
+    #    (a) 'none' normal wafer with force_deep=True offline fallback -> zero hypotheses, zero KB/pitfall pollution
+    #    (b) Zero-significant-signal lot offline fallback -> zero hypotheses, only matching KB-01 (no KB-02/03 crosstalk)
+    #    (c) LLM path on 'none' wafer & zero-sig lot -> empty matched_fdc_bridges, reflection retry clears bad 'none' hyp
+    db_path = tmp_path / "round92_p1_33.db"
+    sdb = YmsSqliteStore(db_path)
+    ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    rec = ddb.get_wafer_record("LOT-202612-01-W01")
+    assert rec is not None
+    wafer_map = np.asarray(rec["wafer_map"], dtype=np.uint8)
+
+    # Seed an Edge-Ring verified case & rejected pitfall on ETCH-03 CH-B to prove 'none' wafer never pulls them
+    sdb.save_analysis(
+        analysis_id="YMS-R92-SEED-OK",
+        wafer_id="LOT-202612-01-W02",
+        lot_id="LOT-202612-01",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=79.0,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "ETCH-03 CH-B 聚焦环磨损",
+            "root_cause_hypotheses": [
+                {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B", "confidence": 0.94}
+            ],
+            "eight_d_draft": {"d5_corrective_actions": ["更换聚焦环"]},
+        },
+        trace=[],
+        usage={},
+    )
+    sdb.submit_review("YMS-R92-SEED-OK", decision="confirmed")
+    sdb.save_analysis(
+        analysis_id="YMS-R92-SEED-REJ",
+        wafer_id="LOT-202612-01-W03",
+        lot_id="LOT-202612-01",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=81.0,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "误判 ETCH-03 CH-B",
+            "root_cause_hypotheses": [
+                {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B", "confidence": 0.85}
+            ],
+        },
+        trace=[],
+        usage={},
+    )
+    sdb.submit_review("YMS-R92-SEED-REJ", decision="rejected", rejection_reason="证据不足", reviewer_note="先查 FDC")
+
+    pred_box = {
+        "pred": VisionPrediction(
+            top1_label="none",
+            top1_prob=0.94,
+            top2_label="Random",
+            top2_prob=0.04,
+            margin=0.90,
+            probabilities={"none": 0.94, "Random": 0.04},
+            needs_vlm_review=False,
+            vlm_trigger_reasons=[],
+            inference_ms=1.0,
+            feature_summary={"yield_pct": 97.4, "composite_score": 0.02},
+            feature_vector=[0.0] * 28,
+        )
+    }
+    monkeypatch.setattr(WaferOnnxClassifier, "predict", lambda _self, _wm, settings=None: pred_box["pred"])
+
+    offline_cfg = SimpleNamespace(
+        deepseek_api_key="",
+        deepseek_base_url="https://example.invalid/v1",
+        deepseek_model="deepseek-chat",
+        vlm_api_key="",
+        vlm_base_url="https://example.invalid/v1",
+        vlm_model="glm-4v-flash",
+        vision_vlm_enabled=False,
+        vision_vlm_confidence_threshold=0.78,
+        vision_vlm_margin_threshold=0.18,
+        onnx_model_path=BASE_DIR / "models" / "wafer_classifier.onnx",
+        duckdb_path=BASE_DIR / "data" / "yms_analytics.duckdb",
+        sqlite_path=db_path,
+        registry_path=BASE_DIR / "config" / "agent_registry.json",
+        fdc_base_url="http://127.0.0.1:8001",
+        fdc_admin_api_key="",
+        max_daily_llm_calls=50,
+        max_daily_vlm_calls=50,
+        normal_yield_fast_pass_threshold=96.0,
+        max_agent_steps=2,
+    )
+
+    async def _collect_stream(cfg_obj, wid: str, lid: str) -> list[dict]:
+        evts = []
+        async for ev in graph_mod.stream_yms_analysis(
+            wafer_map=wafer_map,
+            wafer_id=wid,
+            lot_id=lid,
+            force_deep=True,
+            settings=cfg_obj,
+            duckdb_store=ddb,
+            sqlite_store=sdb,
+        ):
+            evts.append(ev)
+        return evts
+
+    # (a) Normal 'none' wafer in abnormal LOT-202612-01 with force_deep=True
+    none_evts = asyncio.run(_collect_stream(offline_cfg, rec["wafer_id"], rec["lot_id"]))
+    none_done = next(e["data"] for e in none_evts if e["event"] == "done")
+    none_rep = none_done["report"]
+    assert none_rep["defect_pattern"] == "none"
+    assert none_rep["severity"] == "normal"
+    assert none_rep["root_cause_hypotheses"] == []
+    assert none_rep["cited_evidence_ids"] == ["ONNX-01"]
+    assert not any(k.startswith(("KB-", "CASE-", "PITFALL-")) for k in none_done["evidence_catalog"])
+
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _c=None: sdb)
+    read_none = client.get(f"/api/yms/analyses/{none_done['analysis_id']}").json()
+    assert read_none["report"]["root_cause_hypotheses"] == []
+    assert not any(t.get("node") in {"fallback_knowledge", "pitfall_guard"} for t in read_none["trace"])
+    md_none = client.get(f"/api/yms/analyses/{none_done['analysis_id']}/report.md")
+    assert md_none.status_code == 200
+    assert "正常片（none）" in md_none.text
+    assert "临时 Hold" not in md_none.text
+
+    # (b) Edge-Ring wafer on zero-significant-signal lot (with no verified cases in a fresh DB):
+    #     must produce 0 hypotheses AND cite ONLY KB-01 (no KB-02/KB-03 built-in KB crosstalk!)
+    sdb_clean = YmsSqliteStore(tmp_path / "round92_clean.db")
+    pred_box["pred"] = VisionPrediction(
+        top1_label="Edge-Ring",
+        top1_prob=0.92,
+        top2_label="Random",
+        top2_prob=0.05,
+        margin=0.87,
+        probabilities={"Edge-Ring": 0.92, "Random": 0.05},
+        needs_vlm_review=False,
+        vlm_trigger_reasons=[],
+        inference_ms=1.0,
+        feature_summary={"yield_pct": 82.0, "composite_score": 0.1},
+        feature_vector=[0.1] * 28,
+    )
+    monkeypatch.setattr(
+        graph_mod,
+        "run_lot_commonality_analysis",
+        lambda _ddb, lot_id, top_k=6: {
+            "lot_id": lot_id,
+            "total_wafers": 25,
+            "abnormal_wafers": 2,
+            "normal_wafers": 23,
+            "tested_chambers": 8,
+            "fdr_method": "benjamini_hochberg",
+            "composite_unmasked": False,
+            "suspects": [
+                {
+                    "evidence_id": "STAT-01",
+                    "step_id": "ETCH_MAIN",
+                    "tool_id": "ETCH-03",
+                    "chamber_id": "CH-B",
+                    "p_value": 0.55,
+                    "p_value_fdr": 1.0,
+                    "odds_ratio": 1.2,
+                    "abnormal_coverage": 0.5,
+                    "yield_delta_pct": -0.5,
+                    "is_significant": False,
+                }
+            ],
+        },
+    )
+    zs_evts: list[dict] = []
+
+    async def _run_zs():
+        async for ev in graph_mod.stream_yms_analysis(
+            wafer_map=wafer_map,
+            wafer_id=rec["wafer_id"],
+            lot_id=rec["lot_id"],
+            force_deep=True,
+            settings=SimpleNamespace(**{**offline_cfg.__dict__, "sqlite_path": tmp_path / "round92_clean.db"}),
+            duckdb_store=ddb,
+            sqlite_store=sdb_clean,
+        ):
+            zs_evts.append(ev)
+
+    asyncio.run(_run_zs())
+    zs_done = next(e["data"] for e in zs_evts if e["event"] == "done")
+    assert zs_done["report"]["root_cause_hypotheses"] == []
+    assert zs_done["report"]["cited_evidence_ids"] == ["ONNX-01", "KB-01"]
+    assert "未检测到统计学显著的单一嫌疑腔室" in zs_done["report"]["executive_summary"]
+    assert "临时 Hold" not in " ".join(zs_done["report"]["eight_d_draft"]["d3_containment"])
+
+    # (c) LLM path on zero-sig lot & 'none' wafer: matched_fdc_bridges=[], reflection retry guides 'none' -> []
+    pred_box["pred"] = VisionPrediction(
+        top1_label="none",
+        top1_prob=0.93,
+        top2_label="Random",
+        top2_prob=0.05,
+        margin=0.88,
+        probabilities={"none": 0.93, "Random": 0.05},
+        needs_vlm_review=False,
+        vlm_trigger_reasons=[],
+        inference_ms=1.0,
+        feature_summary={"yield_pct": 97.6, "composite_score": 0.01},
+        feature_vector=[0.0] * 28,
+    )
+    llm_cfg = SimpleNamespace(**{**offline_cfg.__dict__, "deepseek_api_key": "test-key"})
+    captured_contexts: list[dict] = []
+    captured_retry_prompts: list[str] = []
+    llm_step = 0
+
+    class _NoneResp:
+        def __init__(self, obj: dict) -> None:
+            self._obj = obj
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "choices": [{"message": {"role": "assistant", "content": json.dumps(self._obj, ensure_ascii=False)}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 20, "total_tokens": 40},
+            }
+
+    class _NoneClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url: str, headers=None, json=None):
+            nonlocal llm_step
+            llm_step += 1
+            msgs = json["messages"]
+            if llm_step == 1:
+                ctx_str = msgs[1]["content"].split("\n", 1)[1]
+                captured_contexts.append(json_loads_92(ctx_str))
+                # Attempt 1 erroneously emits a hypothesis on defect_pattern='none'
+                return _NoneResp(
+                    {
+                        "defect_pattern": "none",
+                        "is_composite": False,
+                        "severity": "normal",
+                        "executive_summary": "误给正常晶圆加了嫌疑腔室",
+                        "root_cause_hypotheses": [
+                            {
+                                "step_id": "ETCH_MAIN",
+                                "tool_id": "ETCH-03",
+                                "chamber_id": "CH-B",
+                                "confidence": 0.7,
+                                "rationale": "should be rejected",
+                                "evidence_ids": ["STAT-01"],
+                            }
+                        ],
+                        "cited_evidence_ids": ["ONNX-01", "STAT-01"],
+                        "eight_d_draft": {
+                            "d2_problem": "正常晶圆",
+                            "d3_containment": ["无需围堵"],
+                            "d4_root_cause": "无缺陷",
+                            "d5_corrective_actions": ["保持监控"],
+                            "d6_verification": ["常规 SPC"],
+                        },
+                    }
+                )
+            captured_retry_prompts.append(str(msgs[-1]["content"]))
+            return _NoneResp(
+                {
+                    "defect_pattern": "none",
+                    "is_composite": False,
+                    "severity": "normal",
+                    "executive_summary": "正常晶圆（none），无空间缺陷，不输出嫌疑腔室假设。",
+                    "root_cause_hypotheses": [],
+                    "cited_evidence_ids": ["ONNX-01"],
+                    "eight_d_draft": {
+                        "d2_problem": "正常晶圆",
+                        "d3_containment": ["正常放行"],
+                        "d4_root_cause": "无空间缺陷模式",
+                        "d5_corrective_actions": ["保持当前基线"],
+                        "d6_verification": ["常规 SPC 抽检"],
+                    },
+                }
+            )
+
+    def json_loads_92(s: str) -> dict:
+        return json.loads(s)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _NoneClient)
+    llm_evts = asyncio.run(_collect_stream(llm_cfg, rec["wafer_id"], rec["lot_id"]))
+    assert captured_contexts and captured_contexts[0]["matched_fdc_bridges"] == []
+    assert captured_contexts[0]["rejected_pitfalls"] == []
+    assert captured_retry_prompts and "defect_pattern='none'" in captured_retry_prompts[0]
+    assert "[]" in captured_retry_prompts[0]
+    llm_done = next(e["data"] for e in llm_evts if e["event"] == "done")
+    assert llm_done["report"]["generation_mode"] == "deepseek_verified:deepseek-chat"
+    assert llm_done["report"]["root_cause_hypotheses"] == []
+
+
+
 
 
 

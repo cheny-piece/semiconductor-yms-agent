@@ -463,14 +463,19 @@ def _filter_mismatch_query_signals(
     query_only_terms: list[str],
     query_only_tokens: set[str] | frozenset[str],
     case_tool: str,
+    *,
+    strip_generic_steps: bool = False,
 ) -> tuple[list[str], set[str]]:
-    """Prevent cross-tool/cross-chamber false positives on defect_mismatch cases.
+    """Prevent cross-tool/cross-chamber/cross-step false positives on defect_mismatch docs/cases.
 
-    When defect_type differs from a historical case/pitfall:
-    - Bare chamber labels (e.g. CH-A, CH-B, STAGE-1, PLATEN-2) are not globally unique across tools,
-      so they only count when the case's exact tool_id is also mentioned in the query.
+    When defect_type differs from a KB manual or historical case/pitfall:
+    - Bare chamber labels (e.g. CH-A, CH-B, STAGE-1, PLATEN-2) and subtokens derived solely from them
+      (e.g. 'stage', 'platen') are not globally unique across tools, so they only count when the
+      case's exact tool_id is also mentioned in the query.
     - Tool-family prefixes derived solely from another tool ID in the query (e.g. 'etch' from 'ETCH-02'
-      when the case belongs to 'ETCH-03') must not cross-match a different tool.
+      when matching 'ETCH-03' or built-in KB docs) must not cross-match an unrelated tool/manual.
+    - Generic process step IDs (e.g. 'ETCH_MAIN') are stripped when targeting another specific tool ID
+      or when strip_generic_steps=True (for built-in KB docs that all share generic typical_steps).
     """
     tool_low = case_tool.strip().lower()
     raw_ascii_compounds = {t for t in query_only_terms if re.fullmatch(r"[a-z0-9_\-]+", t)}
@@ -478,14 +483,21 @@ def _filter_mismatch_query_signals(
     tool_matched = bool(tool_low and (tool_low in query_only_tokens or tool_low in raw_ascii_compounds))
 
     if tool_matched:
-        return query_only_terms, query_only_tokens
+        return query_only_terms, set(query_only_tokens)
 
     # Prefixes that only appeared as part of a specific tool ID (e.g. 'etch' from 'etch-02'),
-    # or generic process step IDs (e.g. 'etch_main') when the query already targets another specific tool ID,
-    # must not cross-match an unrelated tool on a different defect pattern.
+    # bare chamber IDs and their subtokens (e.g. 'platen' from 'platen-2', 'stage' from 'stage-1'),
+    # or generic process step IDs (e.g. 'etch_main') must not cross-match unrelated tools/manuals.
     other_tool_prefixes: set[str] = set()
-    step_compounds_in_query = {c for c in raw_ascii_compounds if c in _GENERIC_STEP_IDS} if query_tool_ids else set()
-    non_tool_compounds = raw_ascii_compounds - query_tool_ids - step_compounds_in_query
+    bare_chamber_compounds = {c for c in raw_ascii_compounds if _BARE_CHAMBER_RE.fullmatch(c)}
+    step_compounds_in_query = (
+        {c for c in raw_ascii_compounds if c in _GENERIC_STEP_IDS}
+        if (query_tool_ids or strip_generic_steps)
+        else set()
+    )
+    non_tool_compounds = (
+        raw_ascii_compounds - query_tool_ids - step_compounds_in_query - bare_chamber_compounds
+    )
     non_tool_subtokens: set[str] = set()
     for comp in non_tool_compounds:
         non_tool_subtokens.add(comp)
@@ -496,6 +508,13 @@ def _filter_mismatch_query_signals(
         prefix = tid.split("-", 1)[0]
         if prefix and prefix not in non_tool_subtokens:
             other_tool_prefixes.add(prefix)
+
+    chamber_only_subtokens: set[str] = set()
+    for ch_comp in bare_chamber_compounds:
+        chamber_only_subtokens.add(ch_comp)
+        for sub in re.split(r"[_\-]+", ch_comp):
+            if len(sub) >= 2 and sub not in non_tool_subtokens:
+                chamber_only_subtokens.add(sub)
 
     step_only_subtokens: set[str] = set()
     for step_comp in step_compounds_in_query:
@@ -514,6 +533,7 @@ def _filter_mismatch_query_signals(
         for tok in query_only_tokens
         if not _BARE_CHAMBER_RE.fullmatch(tok)
         and tok not in other_tool_prefixes
+        and tok not in chamber_only_subtokens
         and tok not in step_only_subtokens
     }
     return filtered_terms, filtered_tokens
@@ -672,18 +692,25 @@ def search_knowledge_and_cases(
         q_tokens = _tokenize(combined, drop_stopwords=False)
     results: list[tuple[float, dict[str, Any]]] = []
 
+    kb_mismatch_terms, kb_mismatch_tokens = _filter_mismatch_query_signals(
+        query_only_terms,
+        query_only_tokens,
+        "",
+        strip_generic_steps=True,
+    )
+
     for doc in YMS_KNOWLEDGE_DOCS:
         doc_id = doc["doc_id"]
         doc_defect = doc["defect_type"].lower()
         defect_matched = bool(defect_parts and doc_defect in defect_parts)
         defect_mismatch = bool(defect_parts and not defect_matched)
         if defect_mismatch:
-            if not query_only_tokens and not query_only_terms:
+            if not kb_mismatch_tokens and not kb_mismatch_terms:
                 continue
             corpus_low = _KB_DOC_CORPORA[doc_id]
             d_tokens = _KB_DOC_TOKENS[doc_id]
-            overlap_score = _weighted_overlap(query_only_tokens, d_tokens)
-            substr_bonus = sum(1.5 for term in query_only_terms if term in corpus_low)
+            overlap_score = _weighted_overlap(kb_mismatch_tokens, d_tokens)
+            substr_bonus = sum(1.5 for term in kb_mismatch_terms if term in corpus_low)
             score = overlap_score + substr_bonus
         else:
             corpus_low = _KB_DOC_CORPORA[doc_id]

@@ -350,8 +350,9 @@ def build_deterministic_fallback_report(
             is_composite = True
         elif final_pattern == "none":
             is_composite = False
+    is_normal_pattern = final_pattern == "none"
     suspects = [s for s in (commonality.get("suspects") or []) if isinstance(s, dict)]
-    raw_sig_suspects = [s for s in suspects if s.get("is_significant")]
+    raw_sig_suspects = [] if is_normal_pattern else [s for s in suspects if s.get("is_significant")]
     visited_entities: set[tuple[str, str, str]] = set()
     for r in wafer_routing or []:
         if isinstance(r, dict):
@@ -360,7 +361,9 @@ def build_deterministic_fallback_report(
                 visited_entities.add(ent)
 
     unvisited_sig_note = ""
-    if visited_entities:
+    if is_normal_pattern:
+        selected_suspects = []
+    elif visited_entities:
         if raw_sig_suspects:
             visited_sig = [s for s in raw_sig_suspects if _extract_entity_tuple(s) in visited_entities]
             if visited_sig:
@@ -375,10 +378,9 @@ def build_deterministic_fallback_report(
                     f"当前晶圆实际过站路由未经过批次显著嫌疑腔室（{lot_sig_desc}），不强行归因至未过站机台"
                 )
         else:
-            visited_any = [s for s in suspects if _extract_entity_tuple(s) in visited_entities]
-            selected_suspects = visited_any[:2]
+            selected_suspects = []
     else:
-        selected_suspects = (raw_sig_suspects or suspects)[:2]
+        selected_suspects = raw_sig_suspects[:2]
 
     hyps: list[dict[str, Any]] = []
     cited: list[str] = ["ONNX-01"]
@@ -411,9 +413,11 @@ def build_deterministic_fallback_report(
 
     actions: list[str] = []
     mech_parts: list[str] = []
-    positive_kb_docs = [
-        doc for doc in kb_docs if isinstance(doc, dict) and doc.get("source") != "rejected_pitfall"
-    ]
+    positive_kb_docs = (
+        []
+        if is_normal_pattern
+        else [doc for doc in kb_docs if isinstance(doc, dict) and doc.get("source") != "rejected_pitfall"]
+    )
     for doc in positive_kb_docs[:2]:
         eid = str(doc.get("evidence_id") or "").strip()
         if eid and eid not in cited:
@@ -426,8 +430,27 @@ def build_deterministic_fallback_report(
             if act_clean and act_clean not in actions:
                 actions.append(act_clean)
 
+    severity: Literal["normal", "medium", "high", "critical"]
+    if is_normal_pattern and yield_pct >= 96.0:
+        severity = "normal"
+    elif yield_pct < 75.0 or is_composite:
+        severity = "critical"
+    elif yield_pct < 90.0:
+        severity = "high"
+    else:
+        severity = "medium"
+
     if not actions:
-        if hyps:
+        if is_normal_pattern and severity == "normal":
+            actions = [
+                "保持当前工艺参数与机台监控基线，无需针对该单片执行停机维护",
+            ]
+        elif is_normal_pattern:
+            actions = [
+                "优先核查 WAT 电性参数与 CP 测试机台/探针卡基线，排查非空间性良率偏低原因",
+                "对比同批次对照晶圆与近期 SPC 趋势后再评估是否需要机台点检",
+            ]
+        elif hyps:
             actions = [
                 "对 Top-1 嫌疑腔室执行停机点检与工艺参数核对",
                 "复测同批次对照晶圆并核查近期 PM 日志",
@@ -437,16 +460,6 @@ def build_deterministic_fallback_report(
                 "结合晶圆空间缺陷分布核查关联工序机台参数与近期 PM 日志",
                 "复测同批次对照晶圆并补充 MES 过站路由后再定位嫌疑腔室",
             ]
-
-    severity: Literal["normal", "medium", "high", "critical"]
-    if final_pattern == "none" and yield_pct >= 96.0:
-        severity = "normal"
-    elif yield_pct < 75.0 or is_composite:
-        severity = "critical"
-    elif yield_pct < 90.0:
-        severity = "high"
-    else:
-        severity = "medium"
 
     significant_hyps = [
         h for h, s in zip(hyps, selected_suspects) if s.get("is_significant")
@@ -460,16 +473,54 @@ def build_deterministic_fallback_report(
     else:
         top_str = ""
 
-    if unvisited_sig_note:
+    if is_normal_pattern and severity == "normal":
+        summary = (
+            f"[确定性规则报告 · {fallback_reason}] 晶圆 {wafer_id}（批次 {lot_id}）实测良率 {yield_pct:.2f}%，"
+            "缺陷模式判定为 none（正常晶圆），未检出系统性空间缺陷，不输出嫌疑腔室假设。"
+        )
+        d2_problem = f"批次 {lot_id} 晶圆 {wafer_id} 实测良率 {yield_pct:.2f}%，缺陷模式判定为 none（无明显空间缺陷模式）。"
+        d4_root = "视觉判定当前晶圆为正常片（none），未检出系统性空间缺陷模式，不归因至具体工艺腔室。"
+        d3_containment = [
+            "当前晶圆无明显空间缺陷且良率处于正常范围，无需停机或围堵，按常规流程放行",
+            "持续按常规 SPC 抽检频率监控同批次及后续晶圆",
+        ]
+        d6_verification = [
+            "按常规 SPC 抽检频率持续追踪后续批次良率维持 >= 96%",
+            "确认后续晶圆 Wafer Map 维持正常无缺陷分布",
+        ]
+    elif is_normal_pattern:
+        summary = (
+            f"[确定性规则报告 · {fallback_reason}] 晶圆 {wafer_id}（批次 {lot_id}）实测良率 {yield_pct:.2f}%，"
+            "缺陷模式判定为 none（未检出明显空间聚集缺陷），暂不输出嫌疑腔室假设。"
+        )
+        d2_problem = f"批次 {lot_id} 晶圆 {wafer_id} 实测良率偏低（{yield_pct:.2f}%），视觉模式判定为 none（未呈现典型空间缺陷形态）。"
+        d4_root = (
+            "视觉判定为 none（未检出系统性空间缺陷模式），不归因至具体工艺腔室；"
+            "建议优先排查非空间性电性漂移、WAT 参数偏移或 CP 测试良率基线。"
+        )
+        d3_containment = [
+            "当前晶圆未检出空间缺陷模式，避免误停工艺腔室，优先复核 CP 测试程序与探针卡状态",
+            "核对同批次对照晶圆良率分布与 WAT 电性基线",
+        ]
+        d6_verification = [
+            "复测确认 CP 测试结果一致性，并持续追踪后续批次良率恢复至 >= 96%",
+            "确认后续晶圆 Wafer Map 维持无空间缺陷分布",
+        ]
+    elif unvisited_sig_note:
         summary = (
             f"[确定性规则报告 · {fallback_reason}] 晶圆 {wafer_id}（批次 {lot_id}）良率 {yield_pct:.2f}%，"
             f"缺陷模式判定为 {final_pattern}{'（复合缺陷）' if is_composite else ''}；"
             f"{unvisited_sig_note}。"
         )
+        d2_problem = f"批次 {lot_id} 晶圆 {wafer_id} 出现 {final_pattern} 缺陷，实测良率 {yield_pct:.2f}%。"
         d4_root = f"{unvisited_sig_note}。" + (f" 参考工艺机理：{' '.join(mech_parts)}" if mech_parts else " 建议核查单片传输与随机颗粒基线。")
         d3_containment = [
             "隔离当前异常晶圆待 PIE/YE 复核，避免误停无关腔室",
             "核对单片过站记录与同批次对照晶圆缺陷分布",
+        ]
+        d6_verification = [
+            "完成机台维护后连续追踪 2 批控片（Monitor Wafer）良率恢复至 >= 96%",
+            "确认 Wafer Map 空间缺陷模式完全消失",
         ]
     elif hyps:
         summary = (
@@ -477,10 +528,15 @@ def build_deterministic_fallback_report(
             f"缺陷模式判定为 {final_pattern}{'（复合缺陷）' if is_composite else ''}；"
             f"统计学共性归因指向首要嫌疑机台 {top_str}。"
         )
+        d2_problem = f"批次 {lot_id} 晶圆 {wafer_id} 出现 {final_pattern} 缺陷，实测良率 {yield_pct:.2f}%。"
         d4_root = " ".join(mech_parts) or f"共性统计指向 {top_str}，需结合机台 PM 与 FDC 波形进一步确认。"
         d3_containment = [
             f"临时 Hold 经过 {top_str} 的在制高风险批次",
             "隔离同批次异常晶圆待 PIE/YE 复核",
+        ]
+        d6_verification = [
+            "完成机台维护后连续追踪 2 批控片（Monitor Wafer）良率恢复至 >= 96%",
+            "确认 Wafer Map 空间缺陷模式完全消失",
         ]
     else:
         no_suspect_note = (
@@ -493,6 +549,7 @@ def build_deterministic_fallback_report(
             f"缺陷模式判定为 {final_pattern}{'（复合缺陷）' if is_composite else ''}；"
             f"{no_suspect_note}。"
         )
+        d2_problem = f"批次 {lot_id} 晶圆 {wafer_id} 出现 {final_pattern} 缺陷，实测良率 {yield_pct:.2f}%。"
         d4_root = " ".join(mech_parts) or (
             f"{no_suspect_note}，需结合空间缺陷机理、机台 PM 与 FDC 波形进一步排查。"
         )
@@ -504,14 +561,22 @@ def build_deterministic_fallback_report(
             ),
             "核对同批次对照晶圆缺陷分布及关联工序近期 PM 日志",
         ]
+        d6_verification = [
+            "完成机台维护后连续追踪 2 批控片（Monitor Wafer）良率恢复至 >= 96%",
+            "确认 Wafer Map 空间缺陷模式完全消失",
+        ]
 
     # Surface human-rejected pitfall warnings on deterministic fallback reports as well
     # (cited only at top-level cited_evidence_ids, never as positive hypothesis evidence).
-    valid_pitfalls = [
-        p
-        for p in (pitfalls or [])
-        if isinstance(p, dict) and str(p.get("evidence_id") or "").strip().startswith("PITFALL-")
-    ][:2]
+    valid_pitfalls = (
+        []
+        if is_normal_pattern
+        else [
+            p
+            for p in (pitfalls or [])
+            if isinstance(p, dict) and str(p.get("evidence_id") or "").strip().startswith("PITFALL-")
+        ][:2]
+    )
     if valid_pitfalls:
         pitfall_eids: list[str] = []
         pitfall_notes: list[str] = []
@@ -550,14 +615,11 @@ def build_deterministic_fallback_report(
         "root_cause_hypotheses": hyps,
         "cited_evidence_ids": cited,
         "eight_d_draft": {
-            "d2_problem": f"批次 {lot_id} 晶圆 {wafer_id} 出现 {final_pattern} 缺陷，实测良率 {yield_pct:.2f}%。",
+            "d2_problem": d2_problem,
             "d3_containment": d3_containment,
             "d4_root_cause": d4_root,
             "d5_corrective_actions": actions[:4],
-            "d6_verification": [
-                "完成机台维护后连续追踪 2 批控片（Monitor Wafer）良率恢复至 >= 96%",
-                "确认 Wafer Map 空间缺陷模式完全消失",
-            ],
+            "d6_verification": d6_verification,
         },
         "generation_mode": f"deterministic_fallback:{fallback_reason}",
     }

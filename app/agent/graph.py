@@ -17,6 +17,7 @@ from app.agent.verifier import (
     _extract_entity_tuple,
     build_deterministic_fallback_report,
     collect_valid_entities,
+    normalize_defect_pattern,
     verify_report,
 )
 from app.analytics.commonality import (
@@ -84,7 +85,7 @@ SYSTEM_PROMPT = f"""你是半导体晶圆厂资深 YMS（良率管理系统）�
 
 严格规则：
 - 最多调用 3~4 次只读工具来交叉验证嫌疑机台（比如查嫌疑腔室 vs 其他腔室的 WAT 指标差异、查该机台近期 RF 时长与 PM 记录、查对应缺陷机理手册；仅当嫌疑工序/机台命中上下文 `fdc_bridge_targets` 或 `matched_fdc_bridges` 中的刻蚀探针映射时，才调用 `query_fdc_equipment_health` 并务必传入 `step_id`、`tool_id` 与 `chamber_id` 拉取 `FDC-01`；对 CVD/CMP/LITHO 等非刻蚀或未注册探针的工序严禁无效调用 FDC 工具）。
-- 优先结合 Benjamini-Hochberg FDR 校正显著性（`p_value_fdr < 0.05`）与当前晶圆实际过站路由 `wafer_routing`（及嫌疑项的 `wafer_visited` 标记）做归因交叉核验：不要将当前晶圆未经过（`wafer_visited: false`）的腔室强行归因为该单片根因；若 `commonality_summary.composite_unmasked` 为 `true`（复合双腔室去遮蔽），请同时关注 `residual_p_value_fdr` 并核对当前晶圆实际经过的嫌疑腔室。
+- 优先结合 Benjamini-Hochberg FDR 校正显著性（`p_value_fdr < 0.05`）与当前晶圆实际过站路由 `wafer_routing`（及嫌疑项的 `wafer_visited` 标记）做归因交叉核验：不要将当前晶圆未经过（`wafer_visited: false`）的腔室强行归因为该单片根因；若 `commonality_summary.composite_unmasked` 为 `true`（复合双腔室去遮蔽），请同时关注 `residual_p_value_fdr` 并核对当前晶圆实际经过的嫌疑腔室；当 `final_pattern == "none"`（正常晶圆，无明显空间缺陷）时，必须将 `defect_pattern` 设为 `"none"`、`is_composite` 设为 `false` 且 `root_cause_hypotheses` 设为 `[]`；当批次内无任何统计显著腔室（所有嫌疑项 `is_significant` 均为 `false`）且无 SQL/FDC 强实证时，也不应强行锁定单一腔室。
 - **绝对禁止编造任何未出现在工具返回或初始证据中的 `evidence_id`、机台名、腔室名或数字**；未调用 `search_yms_knowledge` 时严禁引用 `KB-*` 或 `CASE-*`；若上下文已预注入 `rejected_pitfalls`（`PITFALL-*`），务必先交叉核验并避免重复历史被驳回的错误归因，可在顶层 `cited_evidence_ids` 中引用已注入的 `PITFALL-*`，但**严禁**将 `PITFALL-*` 作为 `root_cause_hypotheses[].evidence_ids` 的唯一正向证据或直接复刻其中被驳回的错误机台。
 - 当 `is_composite` 为 `true` 时，请在 `root_cause_hypotheses` 中尽量分别归因各缺陷分量对应的嫌疑工序/机台/腔室（每条假设的 `step_id`/`tool_id`/`chamber_id` 必须严格属于当前晶圆 `wafer_routing` 实际过站腔室）；若当前为独立 CSV 上传（`lot_id == 'CUSTOM_UPLOAD'`），即使调用了跨批次 SQL/历史/FDC 工具作背景参考，也因无当前晶圆 MES 过站路由而必须将 `root_cause_hypotheses` 设为 `[]`，严禁将跨批次或虚构机台/腔室写入根因假设。
 - 当收集够证据后，直接输出**严格 JSON 对象**（不要 Markdown 代码块，不要多余解释），字段结构如下：
@@ -605,6 +606,15 @@ async def stream_yms_analysis(
     for s in commonality.get("suspects") or []:
         executor.register_evidence(str(s["evidence_id"]), s)
 
+    norm_fp, _ = normalize_defect_pattern(final_pattern)
+    if norm_fp:
+        final_pattern = norm_fp
+        if "+" in final_pattern:
+            is_composite = True
+        elif final_pattern == "none":
+            is_composite = False
+    is_normal_pattern = final_pattern == "none"
+
     wafer_visited_entities: set[tuple[str, str, str]] = {
         ent
         for r in wafer_routing
@@ -623,49 +633,54 @@ async def stream_yms_analysis(
             s_copy["wafer_visited"] = bool(ent and ent in wafer_visited_entities)
         top_suspects.append(s_copy)
     sig_suspects = [s for s in top_suspects if s.get("is_significant")]
-    visited_suspects = [s for s in top_suspects if s.get("wafer_visited")] if wafer_visited_entities else []
     visited_sig_suspects = [s for s in sig_suspects if s.get("wafer_visited")] if wafer_visited_entities else []
 
-    pitfall_suspects = (visited_sig_suspects or visited_suspects or top_suspects)[:2]
-    suspect_query_parts = [final_pattern]
-    for s in pitfall_suspects:
-        for fk in ("tool_id", "chamber_id"):
-            val = str(s.get(fk) or "").strip()
-            if val:
-                suspect_query_parts.append(val)
-    suspect_query_text = " ".join(p for p in suspect_query_parts if p).strip()
-
-    # Pre-fetch tool-aware KB/cases solely for deterministic fallback (do NOT pre-register onto executor so LLM cannot cite uncalled KB-*)
-    kb_docs = await asyncio.to_thread(
-        search_knowledge_and_cases,
-        query=suspect_query_text or final_pattern,
-        defect_type=final_pattern,
-        sqlite_store=sdb,
-        top_k=3,
-        include_pitfalls=False,
+    significant_target_suspects = (
+        visited_sig_suspects[:2] if wafer_visited_entities else sig_suspects[:2]
     )
 
-    # Proactively retrieve human-rejected pitfall warnings for BOTH LLM reasoning and deterministic fallback
-    matched_pitfalls = await asyncio.to_thread(
-        search_rejected_pitfalls,
-        query=suspect_query_text or final_pattern,
-        defect_type=final_pattern,
-        sqlite_store=sdb,
-        top_k=2,
-    )
+    kb_docs: list[dict[str, Any]] = []
+    matched_pitfalls: list[dict[str, Any]] = []
     compact_pitfalls: list[dict[str, Any]] = []
-    if matched_pitfalls:
-        for p in matched_pitfalls:
-            eid = str(p.get("evidence_id") or "").strip()
-            if eid:
-                executor.register_evidence(eid, p)
-        compact_pitfalls = compact_documents_for_llm(
-            matched_pitfalls,
-            max_positive=0,
-            max_pitfalls=2,
-            max_mechanism_chars=200,
+    if not is_normal_pattern:
+        suspect_query_parts = [final_pattern]
+        for s in significant_target_suspects:
+            for fk in ("tool_id", "chamber_id"):
+                val = str(s.get(fk) or "").strip()
+                if val:
+                    suspect_query_parts.append(val)
+        suspect_query_text = " ".join(p for p in suspect_query_parts if p).strip()
+
+        # Pre-fetch tool-aware KB/cases solely for deterministic fallback (do NOT pre-register onto executor so LLM cannot cite uncalled KB-*)
+        kb_docs = await asyncio.to_thread(
+            search_knowledge_and_cases,
+            query=suspect_query_text or final_pattern,
+            defect_type=final_pattern,
+            sqlite_store=sdb,
+            top_k=3,
+            include_pitfalls=False,
         )
-        trace.append({"node": "pitfall_guard", "data": {"pitfalls": compact_pitfalls}})
+
+        # Proactively retrieve human-rejected pitfall warnings for BOTH LLM reasoning and deterministic fallback
+        matched_pitfalls = await asyncio.to_thread(
+            search_rejected_pitfalls,
+            query=suspect_query_text or final_pattern,
+            defect_type=final_pattern,
+            sqlite_store=sdb,
+            top_k=2,
+        )
+        if matched_pitfalls:
+            for p in matched_pitfalls:
+                eid = str(p.get("evidence_id") or "").strip()
+                if eid:
+                    executor.register_evidence(eid, p)
+            compact_pitfalls = compact_documents_for_llm(
+                matched_pitfalls,
+                max_positive=0,
+                max_pitfalls=2,
+                max_mechanism_chars=200,
+            )
+            trace.append({"node": "pitfall_guard", "data": {"pitfalls": compact_pitfalls}})
 
     # --- Node 4: Bounded Investigator Agent (DeepSeek + Read-Only Tools) ---
     verified_dict: dict[str, Any] | None = None
@@ -678,10 +693,12 @@ async def stream_yms_analysis(
     else:
         yield {"event": "stage", "data": {"analysis_id": analysis_id, "node": "investigator_agent", "message": f"DeepSeek Agent ({cfg.deepseek_model}) 正在自主调用只读 SQL 与知识工具求证..."}}
         fdc_bridge_targets = list_fdc_bridge_targets(settings=cfg)
-        if wafer_visited_entities:
-            bridge_candidates = visited_sig_suspects or visited_suspects[:2] or sig_suspects or top_suspects[:2]
+        if is_normal_pattern:
+            bridge_candidates = []
+        elif wafer_visited_entities:
+            bridge_candidates = visited_sig_suspects
         else:
-            bridge_candidates = sig_suspects if sig_suspects else top_suspects[:2]
+            bridge_candidates = sig_suspects
         matched_fdc_bridges: list[dict[str, Any]] = []
         for s in bridge_candidates:
             m = resolve_fdc_bridge_mapping(
@@ -870,11 +887,12 @@ async def stream_yms_analysis(
                             messages.append({"role": "assistant", "content": last_assistant_draft[:4000]})
                         elif messages and messages[-1].get("role") in {"tool", "user"}:
                             messages.append({"role": "assistant", "content": "{}"})
-                        entity_hint = (
-                            f"\n当前晶圆实际过站且已验证的实体列表 (step_id, tool_id, chamber_id): {sorted(valid_entities)}"
-                            if valid_entities
-                            else "\n当前分析为独立 CSV 上传或无 MES 过站/共性实测机台实体，请将 root_cause_hypotheses 设为 []，严禁归因至跨批次或虚构机台/腔室。"
-                        )
+                        if is_normal_pattern or any("defect_pattern is 'none'" in e for e in errors):
+                            entity_hint = "\n当前晶圆判定为正常片（defect_pattern='none'），必须将 root_cause_hypotheses 设为 []，严禁输出任何嫌疑机台或腔室假设。"
+                        elif valid_entities:
+                            entity_hint = f"\n当前晶圆实际过站且已验证的实体列表 (step_id, tool_id, chamber_id): {sorted(valid_entities)}"
+                        else:
+                            entity_hint = "\n当前分析为独立 CSV 上传或无 MES 过站/共性实测机台实体，请将 root_cause_hypotheses 设为 []，严禁归因至跨批次或虚构机台/腔室。"
                         defect_hint = (
                             f"\ndefect_pattern 必须严格为标准英文类别（{'|'.join(CANONICAL_DEFECT_CLASSES)}）"
                             "或 '+' 连接的复合格式（如 Edge-Ring+Scratch），严禁附加中文或括号说明。"
@@ -927,9 +945,11 @@ async def stream_yms_analysis(
             fallback_reason = f"llm_runtime_error:{type(exc).__name__}"
 
     if verified_dict is None:
-        positive_fallback_docs = [
-            d for d in kb_docs if isinstance(d, dict) and d.get("source") != "rejected_pitfall"
-        ]
+        positive_fallback_docs = (
+            []
+            if is_normal_pattern
+            else [d for d in kb_docs if isinstance(d, dict) and d.get("source") != "rejected_pitfall"]
+        )
         cited_fallback_docs = positive_fallback_docs[:2]
         for d in cited_fallback_docs:
             eid = str(d.get("evidence_id") or "").strip()
@@ -946,7 +966,7 @@ async def stream_yms_analysis(
             vlm_result=vlm_result,
             fallback_reason=fallback_reason or "fallback",
             wafer_routing=wafer_routing,
-            pitfalls=matched_pitfalls,
+            pitfalls=[] if is_normal_pattern else matched_pitfalls,
         )
         if cited_fallback_docs:
             compact_fb_docs = compact_documents_for_llm(

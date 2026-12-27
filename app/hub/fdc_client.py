@@ -171,36 +171,63 @@ def _select_alarm_for_chamber(
     if exact:
         return exact[0], "chamber_exact"
 
-    if tagged and len(tagged) == len(scoped):
+    untagged = [a for a in scoped if not str(a.get("chamber_id") or a.get("chamber") or "").strip()]
+    if not untagged:
         return None, "chamber_no_alarm"
 
-    # Optional chamber->wafer or chamber->subsystem hints in agent_registry.json
+    # Optional chamber->wafer or chamber->subsystem hints in agent_registry.json.
+    # Only match against untagged alarms so alarms explicitly tagged for another chamber can never leak.
+    norm_wmap: dict[str, set[str]] = {}
     ch_wafer_map = mapping.get("chamber_wafer_map")
     if isinstance(ch_wafer_map, dict):
         norm_wmap = {
-            str(k).strip().upper(): {str(w).strip().lower() for w in (v if isinstance(v, list) else [v])}
+            str(k).strip().upper(): {
+                str(w).strip().lower()
+                for w in (v if isinstance(v, list) else ([v] if v is not None else []))
+                if str(w).strip()
+            }
             for k, v in ch_wafer_map.items()
+            if str(k).strip()
         }
         if ch_norm in norm_wmap:
-            matched_w = [a for a in scoped if str(a.get("wafer_id") or "").strip().lower() in norm_wmap[ch_norm]]
+            matched_w = [
+                a for a in untagged if str(a.get("wafer_id") or "").strip().lower() in norm_wmap[ch_norm]
+            ]
             if matched_w:
                 return matched_w[0], "chamber_profile_match"
             return None, "chamber_no_alarm"
 
+    norm_smap: dict[str, set[str]] = {}
     ch_sub_map = mapping.get("chamber_subsystems")
     if isinstance(ch_sub_map, dict):
         norm_smap = {
-            str(k).strip().upper(): {str(s).strip().lower() for s in (v if isinstance(v, list) else [v])}
+            str(k).strip().upper(): {
+                str(s).strip().lower()
+                for s in (v if isinstance(v, list) else ([v] if v is not None else []))
+                if str(s).strip()
+            }
             for k, v in ch_sub_map.items()
+            if str(k).strip()
         }
         if ch_norm in norm_smap:
-            matched_s = [a for a in scoped if str(a.get("subsystem") or "").strip().lower() in norm_smap[ch_norm]]
+            matched_s = [
+                a for a in untagged if str(a.get("subsystem") or "").strip().lower() in norm_smap[ch_norm]
+            ]
             if matched_s:
                 return matched_s[0], "chamber_subsystem_match"
+            return None, "chamber_no_alarm"
 
-    untagged = [a for a in scoped if not str(a.get("chamber_id") or a.get("chamber") or "").strip()]
-    if untagged:
-        return untagged[0], "experiment_top_alarm"
+    # Exclude untagged alarms explicitly claimed by another chamber's wafer/subsystem profile.
+    other_claimed_wafers = {w for k, ws in norm_wmap.items() if k != ch_norm for w in ws}
+    other_claimed_subs = {s for k, ss in norm_smap.items() if k != ch_norm for s in ss}
+    unclaimed_untagged = [
+        a
+        for a in untagged
+        if str(a.get("wafer_id") or "").strip().lower() not in other_claimed_wafers
+        and str(a.get("subsystem") or "").strip().lower() not in other_claimed_subs
+    ]
+    if unclaimed_untagged:
+        return unclaimed_untagged[0], "experiment_top_alarm"
     return None, "chamber_no_alarm"
 
 
