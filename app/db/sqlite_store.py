@@ -174,8 +174,19 @@ class YmsSqliteStore:
                     ON verified_cases(analysis_id, status, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_verified_cases_status_hits
                     ON verified_cases(status, hit_count DESC, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_verified_cases_signature
+                    ON verified_cases(
+                        defect_pattern,
+                        COALESCE(root_step, ''),
+                        COALESCE(root_tool, ''),
+                        COALESCE(root_chamber, ''),
+                        status,
+                        created_at DESC
+                    );
                 CREATE INDEX IF NOT EXISTS idx_vca_analysis_id
                     ON verified_case_analyses(analysis_id);
+                CREATE INDEX IF NOT EXISTS idx_vca_analysis_case
+                    ON verified_case_analyses(analysis_id, case_id);
                 CREATE INDEX IF NOT EXISTS idx_fdc_archive_status_updated
                     ON fdc_case_archive(status, updated_at DESC);
                 """
@@ -454,26 +465,31 @@ class YmsSqliteStore:
                     (analysis_id,),
                 )
 
+    _LINKED_CASE_SUBQUERY = """
+        CASE WHEN a.status = 'confirmed' THEN (
+            SELECT vc.case_id
+            FROM verified_cases vc
+            WHERE vc.case_id IN (
+                SELECT vc1.case_id
+                FROM verified_cases vc1
+                WHERE vc1.analysis_id = a.analysis_id
+                UNION ALL
+                SELECT vca.case_id
+                FROM verified_case_analyses vca
+                WHERE vca.analysis_id = a.analysis_id
+            )
+            ORDER BY CASE WHEN COALESCE(NULLIF(TRIM(vc.status), ''), 'active') = 'active' THEN 0 ELSE 1 END,
+                     vc.created_at DESC
+            LIMIT 1
+        ) END
+    """
+
     def get_analysis(self, analysis_id: str) -> dict[str, Any] | None:
         with self._session() as conn:
             row = conn.execute(
-                """
+                f"""
                 SELECT a.*,
-                       (
-                           SELECT vc.case_id FROM verified_cases vc
-                           WHERE a.status = 'confirmed'
-                             AND (
-                                 vc.analysis_id = a.analysis_id
-                                 OR EXISTS (
-                                     SELECT 1 FROM verified_case_analyses vca
-                                     WHERE vca.case_id = vc.case_id
-                                       AND vca.analysis_id = a.analysis_id
-                                 )
-                             )
-                           ORDER BY CASE WHEN COALESCE(NULLIF(TRIM(vc.status), ''), 'active') = 'active' THEN 0 ELSE 1 END,
-                                    vc.created_at DESC
-                           LIMIT 1
-                       ) AS linked_case_id
+                       {self._LINKED_CASE_SUBQUERY} AS linked_case_id
                 FROM analyses a
                 WHERE a.analysis_id = ?
                 """,
@@ -494,25 +510,11 @@ class YmsSqliteStore:
         status: str | None = None,
     ) -> list[dict[str, Any]]:
         allowed_statuses = {"pending_review", "confirmed", "rejected", "fast_pass"}
-        base_sql = """
+        base_sql = f"""
             SELECT a.analysis_id, a.wafer_id, a.lot_id, a.vision_route, a.final_pattern,
                    a.yield_pct, a.status, a.rejection_reason, a.reviewer_note,
                    a.report_json, a.created_at,
-                   (
-                       SELECT vc.case_id FROM verified_cases vc
-                       WHERE a.status = 'confirmed'
-                         AND (
-                             vc.analysis_id = a.analysis_id
-                             OR EXISTS (
-                                 SELECT 1 FROM verified_case_analyses vca
-                                 WHERE vca.case_id = vc.case_id
-                                   AND vca.analysis_id = a.analysis_id
-                             )
-                         )
-                       ORDER BY CASE WHEN COALESCE(NULLIF(TRIM(vc.status), ''), 'active') = 'active' THEN 0 ELSE 1 END,
-                                vc.created_at DESC
-                       LIMIT 1
-                   ) AS linked_case_id
+                   {self._LINKED_CASE_SUBQUERY} AS linked_case_id
             FROM analyses a
         """
         if status in allowed_statuses:
@@ -801,13 +803,10 @@ class YmsSqliteStore:
                         """
                         SELECT case_id FROM verified_cases
                         WHERE status = 'revoked'
-                          AND (
-                              analysis_id = ?
-                              OR EXISTS (
-                                  SELECT 1 FROM verified_case_analyses vca
-                                  WHERE vca.case_id = verified_cases.case_id
-                                    AND vca.analysis_id = ?
-                              )
+                          AND case_id IN (
+                              SELECT vc1.case_id FROM verified_cases vc1 WHERE vc1.analysis_id = ?
+                              UNION ALL
+                              SELECT vca.case_id FROM verified_case_analyses vca WHERE vca.analysis_id = ?
                           )
                           AND defect_pattern = ?
                           AND COALESCE(root_step, '') = ?
@@ -928,33 +927,20 @@ class YmsSqliteStore:
                                COALESCE(root_step, '') AS root_step,
                                COALESCE(root_tool, '') AS root_tool,
                                COALESCE(root_chamber, '') AS root_chamber,
-                               EXISTS (
-                                   SELECT 1 FROM verified_case_analyses vca_any
-                                   WHERE vca_any.case_id = verified_cases.case_id
-                               ) AS has_vca_links
+                               0 AS has_vca_links
                         FROM verified_cases
                         WHERE COALESCE(NULLIF(TRIM(status), ''), 'active') = 'active'
-                          AND (
-                                analysis_id = ?
-                                OR EXISTS (
-                                    SELECT 1 FROM verified_case_analyses vca
-                                    WHERE vca.case_id = verified_cases.case_id
-                                      AND vca.analysis_id = ?
-                                )
-                                OR (
-                                    NOT EXISTS (
-                                        SELECT 1 FROM verified_case_analyses vca_any
-                                        WHERE vca_any.case_id = verified_cases.case_id
-                                    )
-                                    AND defect_pattern = ?
-                                    AND COALESCE(root_step, '') = ?
-                                    AND COALESCE(root_tool, '') = ?
-                                    AND COALESCE(root_chamber, '') = ?
-                                )
-                              )
+                          AND defect_pattern = ?
+                          AND COALESCE(root_step, '') = ?
+                          AND COALESCE(root_tool, '') = ?
+                          AND COALESCE(root_chamber, '') = ?
+                          AND NOT EXISTS (
+                              SELECT 1 FROM verified_case_analyses vca_any
+                              WHERE vca_any.case_id = verified_cases.case_id
+                          )
                         ORDER BY created_at DESC
                         """,
-                        (analysis_id, analysis_id, defect_pat, r_step, r_tool, r_chamber),
+                        (defect_pat, r_step, r_tool, r_chamber),
                     ).fetchall()
                 else:
                     active_targets = conn.execute(
@@ -969,13 +955,10 @@ class YmsSqliteStore:
                                ) AS has_vca_links
                         FROM verified_cases
                         WHERE COALESCE(NULLIF(TRIM(status), ''), 'active') = 'active'
-                          AND (
-                              analysis_id = ?
-                              OR EXISTS (
-                                  SELECT 1 FROM verified_case_analyses vca
-                                  WHERE vca.case_id = verified_cases.case_id
-                                    AND vca.analysis_id = ?
-                              )
+                          AND case_id IN (
+                              SELECT vc1.case_id FROM verified_cases vc1 WHERE vc1.analysis_id = ?
+                              UNION ALL
+                              SELECT vca.case_id FROM verified_case_analyses vca WHERE vca.analysis_id = ?
                           )
                         ORDER BY created_at DESC
                         """,
@@ -987,13 +970,10 @@ class YmsSqliteStore:
                     SELECT case_id, analysis_id
                     FROM verified_cases
                     WHERE status = 'revoked'
-                      AND (
-                          analysis_id = ?
-                          OR EXISTS (
-                              SELECT 1 FROM verified_case_analyses vca
-                              WHERE vca.case_id = verified_cases.case_id
-                                AND vca.analysis_id = ?
-                          )
+                      AND case_id IN (
+                          SELECT vc1.case_id FROM verified_cases vc1 WHERE vc1.analysis_id = ?
+                          UNION ALL
+                          SELECT vca.case_id FROM verified_case_analyses vca WHERE vca.analysis_id = ?
                       )
                     """,
                     (analysis_id, analysis_id),

@@ -1522,3 +1522,258 @@ def test_round77_duckdb_batch_tool_history_caches_sqlite_observability_indexes_a
     assert r2.json() == r1_body
     assert real_ddb_connects == 2  # zero extra DuckDB connections on warm replay
     assert kb_mod._tokenize_cached.cache_info().hits > hits_after_r1
+
+
+def test_round84_p2_20_sqlite_union_all_signature_index_and_duckdb_fetchmany(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from app.analytics.sql_guard import SqlGuardError
+
+    # 1. SQLite schema indexes + EXPLAIN QUERY PLAN verification (zero full SCAN on verified_cases / vca)
+    sdb = YmsSqliteStore(tmp_path / "r84_perf.db")
+    with sdb._session() as conn:
+        idx_names = {
+            r["name"]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        assert {"idx_verified_cases_signature", "idx_vca_analysis_case"} <= idx_names
+
+        get_plan = " | ".join(
+            str(r["detail"])
+            for r in conn.execute(
+                f"""
+                EXPLAIN QUERY PLAN
+                SELECT a.*,
+                       {YmsSqliteStore._LINKED_CASE_SUBQUERY} AS linked_case_id
+                FROM analyses a
+                WHERE a.analysis_id = 'YMS-PLAN-1'
+                """
+            ).fetchall()
+        )
+        list_plan = " | ".join(
+            str(r["detail"])
+            for r in conn.execute(
+                f"""
+                EXPLAIN QUERY PLAN
+                SELECT a.analysis_id,
+                       {YmsSqliteStore._LINKED_CASE_SUBQUERY} AS linked_case_id
+                FROM analyses a
+                ORDER BY a.created_at DESC
+                LIMIT 20
+                """
+            ).fetchall()
+        )
+        dedup_plan = " | ".join(
+            str(r["detail"])
+            for r in conn.execute(
+                """
+                EXPLAIN QUERY PLAN
+                SELECT case_id, hit_count, analysis_id FROM verified_cases
+                WHERE status = 'active'
+                  AND defect_pattern = 'Edge-Ring'
+                  AND COALESCE(root_step, '') = 'ETCH_MAIN'
+                  AND COALESCE(root_tool, '') = 'ETCH-03'
+                  AND COALESCE(root_chamber, '') = 'CH-B'
+                ORDER BY created_at DESC LIMIT 1
+                """
+            ).fetchall()
+        )
+        restore_dup_plan = " | ".join(
+            str(r["detail"])
+            for r in conn.execute(
+                """
+                EXPLAIN QUERY PLAN
+                SELECT case_id FROM verified_cases
+                WHERE COALESCE(NULLIF(TRIM(status), ''), 'active') = 'active'
+                  AND case_id != 'CASE-X'
+                  AND defect_pattern = 'Edge-Ring'
+                  AND COALESCE(root_step, '') = 'ETCH_MAIN'
+                  AND COALESCE(root_tool, '') = 'ETCH-03'
+                  AND COALESCE(root_chamber, '') = 'CH-B'
+                ORDER BY created_at DESC LIMIT 1
+                """
+            ).fetchall()
+        )
+        revoked_targets_plan = " | ".join(
+            str(r["detail"])
+            for r in conn.execute(
+                """
+                EXPLAIN QUERY PLAN
+                SELECT case_id, analysis_id
+                FROM verified_cases
+                WHERE status = 'revoked'
+                  AND case_id IN (
+                      SELECT vc1.case_id FROM verified_cases vc1 WHERE vc1.analysis_id = 'YMS-PLAN-1'
+                      UNION ALL
+                      SELECT vca.case_id FROM verified_case_analyses vca WHERE vca.analysis_id = 'YMS-PLAN-1'
+                  )
+                """
+            ).fetchall()
+        )
+
+    for plan in (get_plan, list_plan, revoked_targets_plan):
+        upper = plan.upper()
+        assert "SCAN VC" not in upper
+        assert "SCAN VERIFIED_CASES" not in upper
+        assert "SCAN VCA" not in upper
+        assert "IDX_VERIFIED_CASES_ANALYSIS_STATUS" in upper
+        assert "IDX_VCA_ANALYSIS_CASE" in upper
+    assert "IDX_VERIFIED_CASES_SIGNATURE" in dedup_plan.upper()
+    assert "TEMP B-TREE" not in dedup_plan.upper()
+    assert "SCAN VERIFIED_CASES" not in dedup_plan.upper()
+    assert "IDX_VERIFIED_CASES_SIGNATURE" in restore_dup_plan.upper()
+    assert "SCAN VERIFIED_CASES" not in restore_dup_plan.upper()
+
+    # 2. Functional parity + edge cases for linked_case_id (direct owner, vca-only merged, active>revoked, blank status, dangling vca, non-confirmed)
+    def _save_ana(aid: str, status: str = "pending_review", pat: str = "Edge-Ring") -> None:
+        sdb.save_analysis(
+            analysis_id=aid,
+            wafer_id="LOT-202612-01-W01",
+            lot_id="LOT-202612-01",
+            vision_route="onnx_only",
+            final_pattern=pat,
+            yield_pct=81.0,
+            status=status,
+            report={
+                "defect_pattern": pat,
+                "executive_summary": f"summary {aid}",
+                "root_cause_hypotheses": [
+                    {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}
+                ],
+                "eight_d_draft": {"d5_corrective_actions": ["更换聚焦环"]},
+            },
+            trace=[],
+            usage={},
+        )
+
+    _save_ana("YMS-R84-A1")
+    _save_ana("YMS-R84-A2")
+    _save_ana("YMS-R84-PEND")
+    _save_ana("YMS-R84-FAST", status="fast_pass", pat="none")
+
+    r1 = sdb.submit_review("YMS-R84-A1", decision="confirmed")
+    r2 = sdb.submit_review("YMS-R84-A2", decision="confirmed")
+    merged_cid = r1["case_id"]
+    assert merged_cid and r2["case_id"] == merged_cid and r2["merged"] is True
+
+    # Both merged analyses resolve linked_case_id identically (A1 via vca, A2 via direct owner + vca)
+    assert sdb.get_analysis("YMS-R84-A1")["linked_case_id"] == merged_cid
+    assert sdb.get_analysis("YMS-R84-A2")["linked_case_id"] == merged_cid
+    assert sdb.get_analysis("YMS-R84-PEND")["linked_case_id"] is None
+    assert sdb.get_analysis("YMS-R84-FAST")["linked_case_id"] is None
+
+    # Active case takes priority over newer revoked case; dangling vca rows never cause spurious links
+    _save_ana("YMS-R84-LEGACY", status="confirmed", pat="Center")
+    with sdb._session() as conn:
+        conn.execute(
+            """
+            INSERT INTO verified_cases (
+                case_id, analysis_id, defect_pattern, root_step, root_tool, root_chamber,
+                summary, corrective_action, status, revoked_reason, revoked_at, hit_count, created_at
+            ) VALUES (?, ?, 'Edge-Ring', 'ETCH_MAIN', 'ETCH-03', 'CH-B', 'rev', 'act', 'revoked', 'old', '2026-12-27T11:00:00+00:00', 1, '2099-01-01T00:00:00+00:00')
+            """,
+            ("CASE-REV-NEWER", "YMS-R84-A1"),
+        )
+        conn.execute(
+            "INSERT INTO verified_case_analyses (case_id, analysis_id, linked_at) VALUES (?, ?, ?)",
+            ("CASE-GHOST-MISSING", "YMS-R84-A1", "2026-12-27T11:00:00+00:00"),
+        )
+        # Blank legacy status case for a separate confirmed analysis counts as active
+        conn.execute(
+            """
+            INSERT INTO verified_cases (
+                case_id, analysis_id, defect_pattern, root_step, root_tool, root_chamber,
+                summary, corrective_action, status, hit_count, created_at
+            ) VALUES ('CASE-LEGACY-BLANK', 'YMS-R84-LEGACY', 'Center', 'LITHO_DUV', 'SCAN-01', 'CH-1', 's', 'a', '  ', 1, '2026-12-27T09:00:00+00:00')
+            """
+        )
+
+    assert sdb.get_analysis("YMS-R84-A1")["linked_case_id"] == merged_cid
+    assert sdb.get_analysis("YMS-R84-LEGACY")["linked_case_id"] == "CASE-LEGACY-BLANK"
+
+    # Write -> Read-Back via FastAPI contract (/api/yms/analyses & /api/yms/analyses/{id})
+    cfg = replace(get_settings(), sqlite_path=sdb.db_path)
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _c=None: sdb)
+    client = TestClient(app)
+
+    list_resp = client.get("/api/yms/analyses?limit=20")
+    assert list_resp.status_code == 200
+    by_id = {row["analysis_id"]: row for row in list_resp.json()["analyses"]}
+    assert by_id["YMS-R84-A1"]["linked_case_id"] == merged_cid
+    assert by_id["YMS-R84-A2"]["linked_case_id"] == merged_cid
+    assert by_id["YMS-R84-LEGACY"]["linked_case_id"] == "CASE-LEGACY-BLANK"
+    assert by_id["YMS-R84-PEND"]["linked_case_id"] is None
+    assert by_id["YMS-R84-FAST"]["linked_case_id"] is None
+
+    # Rejecting A2 decrements merged case and clears A2 linked_case_id on immediate read-back
+    rej_resp = client.post(
+        "/api/yms/analyses/YMS-R84-A2/review",
+        json={"decision": "rejected", "rejection_reason": "误判"},
+    )
+    assert rej_resp.status_code == 200
+    assert client.get("/api/yms/analyses/YMS-R84-A2").json()["linked_case_id"] is None
+    assert client.get("/api/yms/analyses/YMS-R84-A1").json()["linked_case_id"] == merged_cid
+
+    # 3. DuckDB execute_readonly_sql uses fetchmany(safe_max_limit) instead of fetchall()
+    real_ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+
+    # 3a. Happy path + empty boundary + exact limit on real DuckDB
+    res_5 = real_ddb.execute_readonly_sql("SELECT wafer_id, yield_pct FROM v_wafer_summary ORDER BY wafer_id", max_limit=5)
+    assert res_5["row_count"] == 5 and len(res_5["rows"]) == 5
+
+    res_2 = real_ddb.execute_readonly_sql("SELECT wafer_id FROM v_wafer_summary LIMIT 2", max_limit=20)
+    assert res_2["row_count"] == 2 and len(res_2["rows"]) == 2
+
+    res_empty = real_ddb.execute_readonly_sql(
+        "SELECT wafer_id FROM v_wafer_summary WHERE lot_id = 'NO-SUCH-LOT-R84'", max_limit=10
+    )
+    assert res_empty["row_count"] == 0 and res_empty["rows"] == []
+
+    # 3b. Cursor contract: assert fetchmany(enforced_limit) is called and fetchall() is NEVER called,
+    #     even if an underlying cursor holds far more rows than safe_max_limit.
+    fetchmany_args: list[int] = []
+
+    class _BoundedCursor:
+        description = [("wafer_id",), ("yield_pct",), ("is_abnormal",)]
+
+        def fetchall(self):
+            raise AssertionError("execute_readonly_sql must use fetchmany(safe_max_limit), not fetchall()")
+
+        def fetchmany(self, size: int = 1):
+            fetchmany_args.append(size)
+            all_rows = [(f"W-{i:04d}", 80.0 + i * 0.1, bool(i % 2)) for i in range(500)]
+            return all_rows[:size]
+
+    class _FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, _sql: str):
+            return _BoundedCursor()
+
+        def interrupt(self) -> None:
+            pass
+
+    mock_ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    monkeypatch.setattr(mock_ddb, "_connect", lambda: _FakeConn())
+
+    bounded_res = mock_ddb.execute_readonly_sql("SELECT wafer_id, yield_pct, is_abnormal FROM v_wafer_summary", max_limit=7)
+    assert fetchmany_args == [7]
+    assert bounded_res["row_count"] == 7
+    assert bounded_res["rows"][0] == {"wafer_id": "W-0000", "yield_pct": 80.0, "is_abnormal": False}
+    assert bounded_res["rows"][-1]["wafer_id"] == "W-0006"
+
+    # Explicit smaller SQL LIMIT passes enforced_limit=3 to fetchmany(3)
+    bounded_res_3 = mock_ddb.execute_readonly_sql(
+        "SELECT wafer_id, yield_pct, is_abnormal FROM v_wafer_summary LIMIT 3", max_limit=25
+    )
+    assert fetchmany_args == [7, 3]
+    assert bounded_res_3["row_count"] == 3
+
+    # Negative: invalid timeout_sec still rejected by SqlGuardError before opening connection
+    with pytest.raises(SqlGuardError):
+        mock_ddb.execute_readonly_sql("SELECT wafer_id FROM v_wafer_summary", timeout_sec=0)

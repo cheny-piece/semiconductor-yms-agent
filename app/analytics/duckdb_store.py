@@ -150,7 +150,7 @@ class YmsDuckDBStore:
             try:
                 cur = conn.execute(validated.sql)
                 cols = [desc[0] for desc in cur.description] if cur.description else []
-                raw_rows = cur.fetchall()
+                raw_rows = cur.fetchmany(safe_max_limit)
             except Exception as exc:
                 if timed_out.is_set():
                     raise TimeoutError(
