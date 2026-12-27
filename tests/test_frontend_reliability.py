@@ -4820,6 +4820,253 @@ def test_round88_perspective_a_verify_replay_case_governance_sync_and_fdc_guards
         assert token in fdc_view
 
 
+def test_round93_p1_34_inline_review_closure_reload_wafer_guard_csv_rollback_and_fdc_sync(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    # 1. Happy path + race protection + boundary/negative: patchPinnedAnalysisReview in Node
+    pinned_a = {
+        "analysis_id": "YMS-R93-A",
+        "status": "pending_review",
+        "linked_case_id": None,
+        "rejection_reason": None,
+    }
+    pinned_b = {
+        "analysis_id": "YMS-R93-B",
+        "status": "confirmed",
+        "linked_case_id": "CASE-B01",
+        "rejection_reason": None,
+    }
+    # Matching analysis_id patches cleanly for confirm & reject
+    patched_confirm = _run_analysis_locate_helper(
+        "patchPinnedAnalysisReview",
+        [pinned_a, "YMS-R93-A", "confirmed", {"caseId": "CASE-A01", "rejectionReason": None}],
+    )
+    assert patched_confirm["status"] == "confirmed"
+    assert patched_confirm["linked_case_id"] == "CASE-A01"
+    assert patched_confirm["rejection_reason"] is None
+
+    patched_reject = _run_analysis_locate_helper(
+        "patchPinnedAnalysisReview",
+        [patched_confirm, "YMS-R93-A", "rejected", {"caseId": None, "rejectionReason": "视觉误判"}],
+    )
+    assert patched_reject["status"] == "rejected"
+    assert patched_reject["linked_case_id"] is None
+    assert patched_reject["rejection_reason"] == "视觉误判"
+
+    # Stale-closure race: while YMS-R93-A review was in-flight, user pinned YMS-R93-B -> MUST NOT overwrite B
+    untouched_b = _run_analysis_locate_helper(
+        "patchPinnedAnalysisReview",
+        [pinned_b, "YMS-R93-A", "rejected", {"caseId": None, "rejectionReason": "共性归因偏差"}],
+    )
+    assert untouched_b == pinned_b
+
+    # Boundary & negative inputs
+    assert _run_analysis_locate_helper("patchPinnedAnalysisReview", [None, "YMS-R93-A", "confirmed", {}]) is None
+    assert (
+        _run_analysis_locate_helper("patchPinnedAnalysisReview", [pinned_a, "", "confirmed", {}]) == pinned_a
+    )
+    assert (
+        _run_analysis_locate_helper("patchPinnedAnalysisReview", [pinned_a, "YMS-R93-A", "fast_pass", {}])
+        == pinned_a
+    )
+
+    # 2. Happy path + boundary + negative: resolveNextSelectedWaferId preserves selected wafer on reload
+    lot1_wafers = [
+        {"wafer_id": "LOT-01-W01", "is_abnormal": True},
+        {"wafer_id": "LOT-01-W02", "is_abnormal": False},
+        {"wafer_id": "LOT-01-W05", "is_abnormal": True},
+    ]
+    lot2_wafers = [
+        {"wafer_id": "LOT-02-W01", "is_abnormal": False},
+        {"wafer_id": "LOT-02-W02", "is_abnormal": True},
+    ]
+    # Reload same lot while user is viewing W05 -> keep W05 (never reset to W01!)
+    assert _run_analysis_locate_helper(
+        "resolveNextSelectedWaferId",
+        [{"wafers": lot1_wafers, "pendingWaferId": None, "currentWaferId": "LOT-01-W05"}],
+    ) == {"nextWaferId": "LOT-01-W05", "consumedPending": False}
+    # Pending replay/demo wafer wins over currentWaferId
+    assert _run_analysis_locate_helper(
+        "resolveNextSelectedWaferId",
+        [{"wafers": lot1_wafers, "pendingWaferId": "LOT-01-W02", "currentWaferId": "LOT-01-W05"}],
+    ) == {"nextWaferId": "LOT-01-W02", "consumedPending": True}
+    # Switching lot (old currentWaferId not in new lot) picks first abnormal wafer in new lot
+    assert _run_analysis_locate_helper(
+        "resolveNextSelectedWaferId",
+        [{"wafers": lot2_wafers, "pendingWaferId": None, "currentWaferId": "LOT-01-W05"}],
+    ) == {"nextWaferId": "LOT-02-W02", "consumedPending": False}
+    # All-normal lot falls back to first wafer; empty/malformed returns empty
+    assert _run_analysis_locate_helper(
+        "resolveNextSelectedWaferId",
+        [{"wafers": [{"wafer_id": "LOT-N-W01", "is_abnormal": False}], "currentWaferId": ""}],
+    ) == {"nextWaferId": "LOT-N-W01", "consumedPending": False}
+    for bad_wafers in ([], None, [None, {}, {"wafer_id": ""}]):
+        assert _run_analysis_locate_helper(
+            "resolveNextSelectedWaferId",
+            [{"wafers": bad_wafers, "pendingWaferId": "W1", "currentWaferId": "W2"}],
+        ) == {"nextWaferId": "", "consumedPending": False}
+
+    # 3. Happy path + boundary + negative: FDC review amber feedback & detect detail merge isolation
+    fdc_conf = _run_case_feedback_helper("buildFdcReviewFeedback", ["confirmed", ""])
+    assert fdc_conf == {"text": "已提交 EE 确认复核", "isError": False, "isRejected": False}
+
+    fdc_rej = _run_case_feedback_helper("buildFdcReviewFeedback", ["rejected", ""])
+    assert fdc_rej["isError"] is False and fdc_rej["isRejected"] is True
+    assert "沉淀案例" in fdc_rej["text"]
+
+    fdc_rej_promoted = _run_case_feedback_helper("buildFdcReviewFeedback", ["rejected", "case-fdc-901"])
+    assert fdc_rej_promoted["isError"] is False and fdc_rej_promoted["isRejected"] is True
+    assert "case-fdc-901" in fdc_rej_promoted["text"] and "作废" in fdc_rej_promoted["text"]
+    assert _run_case_feedback_helper("buildFdcReviewFeedback", ["unknown", ""]) is None
+
+    # Local preview preserved on detect; prior catalog wafer MUST NOT leak metrics when local preview was absent
+    local_prev = {
+        "wafer_id": "upload:raw.csv",
+        "is_local_preview": True,
+        "plot_series": {"Pressure": [{"time": 0, "value": 10}]},
+        "detection": {},
+    }
+    merged_local = _run_case_feedback_helper(
+        "mergeFdcUploadDetectDetail",
+        [local_prev, {"wafer_id": "up-001", "health_index": 32.1, "max_abs_z": 7.4, "is_anomaly": True}, "raw.csv"],
+    )
+    assert merged_local["wafer_id"] == "up-001"
+    assert merged_local["plot_series"] == local_prev["plot_series"]
+    assert merged_local["detection"]["health_index"] == 32.1
+
+    stale_catalog_prev = {
+        "wafer_id": "l2918",
+        "is_local_preview": False,
+        "multivariate": {"t2": 99.0, "spe": 22.0},
+        "causal_analysis": {"likely_upstream_roots": ["vacuum_pressure"]},
+        "plot_series": {"Pressure": [{"time": 0, "value": 999}]},
+    }
+    merged_isolated = _run_case_feedback_helper(
+        "mergeFdcUploadDetectDetail",
+        [
+            stale_catalog_prev,
+            {"wafer_id": "up-002", "health_index": 88.5, "max_abs_z": 1.8, "is_anomaly": False},
+            "new.csv",
+        ],
+    )
+    assert merged_isolated["wafer_id"] == "up-002"
+    assert merged_isolated["detection"]["health_index"] == 88.5
+    assert "multivariate" not in merged_isolated
+    assert "causal_analysis" not in merged_isolated
+    assert "plot_series" not in merged_isolated
+
+    fallback_detect = _run_case_feedback_helper(
+        "mergeFdcUploadDetectDetail",
+        [None, {"health_index": 50.0}, "fallback.csv"],
+    )
+    assert fallback_detect["wafer_id"] == "upload:fallback.csv"
+
+    # 4. Frontend source contracts across YmsCaseKnowledgeView.jsx, App.jsx, and FdcWorkbenchView.jsx
+    kb_view = (FRONTEND_SRC / "components" / "YmsCaseKnowledgeView.jsx").read_text(encoding="utf-8")
+    app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
+    fdc_view = (FRONTEND_SRC / "components" / "FdcWorkbenchView.jsx").read_text(encoding="utf-8")
+
+    for token in (
+        "patchPinnedAnalysisReview",
+        "const submittedRejectReason = decision === \"rejected\" ? rejectReason : null;",
+        "setPinnedAnalysis((prev) =>",
+        "const handleAuditFilterChange = (nextFilter) =>",
+        "onClick={() => handleAuditFilterChange(tab.id)}",
+        "pendingScrollAnalysisRef.current = null;",
+        "auditActionMsg.isRejected",
+    ):
+        assert token in kb_view
+    assert "if (pinnedAnalysis?.analysis_id === analysisId)" not in kb_view
+
+    for token in (
+        "resolveNextSelectedWaferId",
+        "currentWaferId: selectedWaferIdRef.current",
+        "const detailBeforeUpload = waferDetailRef.current;",
+        "const selectedWaferBeforeUpload = selectedWaferIdRef.current;",
+        "selectedWaferBeforeUpload && selectedWaferIdRef.current === selectedWaferBeforeUpload",
+    ):
+        assert token in app_jsx
+
+    for token in (
+        "buildFdcReviewFeedback",
+        "mergeFdcUploadDetectDetail",
+        "const detailRef = useRef(detail);",
+        "const promotedCaseIdRef = useRef(promotedCaseId);",
+        "const preserveAnalysisOnNextDetailReloadRef = useRef(null);",
+        "const abortedInFlightDetail = Boolean(detailAbortRef.current);",
+        "const syncUploadedWaferFromServer = (uploadedId) =>",
+        "preserveAnalysisOnNextDetailReloadRef.current = selectedWaferBeforeUpload;",
+        "reviewMsg.isRejected",
+        "text-amber-700 dark:text-amber-300",
+        "前往 FDC 案例库查看/作废",
+    ):
+        assert token in fdc_view
+
+    # 5. Live API Write -> Read-Back closed loop: real lot wafers + dual historical analyses review isolation
+    db_path = tmp_path / "round93_p1_34.db"
+    sdb = YmsSqliteStore(db_path)
+    for aid, wid in (("YMS-R93-A", "LOT-202612-01-W01"), ("YMS-R93-B", "LOT-202612-01-W05")):
+        sdb.save_analysis(
+            analysis_id=aid,
+            wafer_id=wid,
+            lot_id="LOT-202612-01",
+            vision_route="onnx_only",
+            final_pattern="Edge-Ring",
+            yield_pct=77.5,
+            status="pending_review",
+            report={
+                "defect_pattern": "Edge-Ring",
+                "executive_summary": f"Round 93 回归测试 {aid}",
+                "root_cause_hypotheses": [
+                    {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B"}
+                ],
+                "eight_d_draft": {"d5_corrective_actions": ["核查聚焦环"]},
+                "cited_evidence_ids": ["ONNX-01", "STAT-01"],
+            },
+            trace=[],
+            usage={"llm_calls": 1, "vlm_calls": 0, "total_tokens": 120, "total_latency_ms": 95},
+        )
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _cfg=None: sdb)
+    client = TestClient(app)
+
+    # Real DuckDB lot wafers fed into resolveNextSelectedWaferId preserves a non-first wafer across reload
+    lot_wafers_resp = client.get("/api/yms/lots/LOT-202612-01/wafers")
+    assert lot_wafers_resp.status_code == 200
+    real_wafers = lot_wafers_resp.json()["wafers"]
+    assert len(real_wafers) >= 3
+    non_first_wid = real_wafers[-1]["wafer_id"]
+    assert non_first_wid != real_wafers[0]["wafer_id"]
+    reloaded_choice = _run_analysis_locate_helper(
+        "resolveNextSelectedWaferId",
+        [{"wafers": real_wafers, "pendingWaferId": None, "currentWaferId": non_first_wid}],
+    )
+    assert reloaded_choice == {"nextWaferId": non_first_wid, "consumedPending": False}
+
+    # Confirm YMS-R93-B, then reject YMS-R93-A -> read back both and verify patchPinnedAnalysisReview keeps B intact
+    conf_b = client.post("/api/yms/analyses/YMS-R93-B/review", json={"decision": "confirmed"})
+    assert conf_b.status_code == 200
+    case_b = conf_b.json()["case_id"]
+    rec_b_norm = _run_normalize_analysis_record(client.get("/api/yms/analyses/YMS-R93-B").json(), case_b)
+
+    rej_a = client.post(
+        "/api/yms/analyses/YMS-R93-A/review",
+        json={"decision": "rejected", "rejection_reason": "视觉误判"},
+    )
+    assert rej_a.status_code == 200
+    rec_a_server = client.get("/api/yms/analyses/YMS-R93-A").json()
+    assert rec_a_server["status"] == "rejected" and rec_a_server["rejection_reason"] == "视觉误判"
+
+    after_stale_patch = _run_analysis_locate_helper(
+        "patchPinnedAnalysisReview",
+        [rec_b_norm, "YMS-R93-A", "rejected", {"caseId": None, "rejectionReason": "视觉误判"}],
+    )
+    assert after_stale_patch == rec_b_norm
+    assert after_stale_patch["status"] == "confirmed"
+    assert after_stale_patch["linked_case_id"] == case_b
+
+
+
 
 
 

@@ -39,6 +39,10 @@ import {
   getActiveFdcErrorEntries,
 } from "../utils/fdcErrorState.js";
 import {
+  buildFdcReviewFeedback,
+  mergeFdcUploadDetectDetail,
+} from "../utils/caseFeedback.js";
+import {
   SUBSYSTEM_ZH,
   SHAPE_ZH,
   toFiniteNumber,
@@ -193,7 +197,7 @@ export default function FdcWorkbenchView({
   const [followupBusy, setFollowupBusy] = useState(false);
   const [followups, setFollowups] = useState([]);
   const [reviewNote, setReviewNote] = useState("已核对波形与因果链，结论准确。");
-  const [reviewMsg, setReviewMsg] = useState({ text: "", isError: false });
+  const [reviewMsg, setReviewMsg] = useState({ text: "", isError: false, isRejected: false });
   const [reviewDecision, setReviewDecision] = useState("");
   const [promotedCaseId, setPromotedCaseId] = useState("");
   const [reviewBusy, setReviewBusy] = useState(false);
@@ -229,15 +233,20 @@ export default function FdcWorkbenchView({
   const pendingUploadRollbackRef = useRef(null);
   const selectedWaferRef = useRef(selectedWafer);
   selectedWaferRef.current = selectedWafer;
+  const detailRef = useRef(detail);
+  detailRef.current = detail;
   const streamingRef = useRef(streaming);
   streamingRef.current = streaming;
   const analysisResultRef = useRef(analysisResult);
   analysisResultRef.current = analysisResult;
   const uploadedWaferRef = useRef(uploadedWafer);
   uploadedWaferRef.current = uploadedWafer;
+  const promotedCaseIdRef = useRef(promotedCaseId);
+  promotedCaseIdRef.current = promotedCaseId;
   const targetWaferIdRef = useRef(targetWaferId);
   targetWaferIdRef.current = targetWaferId;
   const skipNextWaferResetRef = useRef(null);
+  const preserveAnalysisOnNextDetailReloadRef = useRef(null);
   const detailAbortRef = useRef(null);
   const channelAbortRef = useRef(null);
   const uploadDetailAbortRef = useRef(null);
@@ -517,7 +526,14 @@ export default function FdcWorkbenchView({
       skipNextWaferResetRef.current = null;
       return undefined;
     }
-    abortAnalysisActions();
+    const preserveAnalysisState = Boolean(
+      preserveAnalysisOnNextDetailReloadRef.current &&
+        preserveAnalysisOnNextDetailReloadRef.current === selectedWafer
+    );
+    preserveAnalysisOnNextDetailReloadRef.current = null;
+    if (!preserveAnalysisState) {
+      abortAnalysisActions();
+    }
     if (channelAbortRef.current) {
       channelAbortRef.current.abort();
       channelAbortRef.current = null;
@@ -546,7 +562,7 @@ export default function FdcWorkbenchView({
     setDetail((prev) => (prev?.wafer_id === selectedWafer ? prev : null));
     setExtraChannel(null);
     setSelectedChannelVar("");
-    if (!isSameStreamingWafer) {
+    if (!isSameStreamingWafer && !preserveAnalysisState) {
       clearScopedErrs(["detail", "channel", "analysis", "followup"]);
       setAnalysisResult(null);
       setToolTrace([]);
@@ -554,7 +570,7 @@ export default function FdcWorkbenchView({
       setFollowupInput("");
       setReviewDecision("");
       setPromotedCaseId("");
-      setReviewMsg({ text: "", isError: false });
+      setReviewMsg({ text: "", isError: false, isRejected: false });
     } else {
       clearScopedErrs(["detail", "channel"]);
     }
@@ -637,12 +653,13 @@ export default function FdcWorkbenchView({
       abortRef.current = null;
     }
     streamingWaferRef.current = null;
+    const hadPendingRollback = Boolean(pendingUploadRollbackRef.current);
     if (pendingUploadRollbackRef.current) {
       const rollback = pendingUploadRollbackRef.current;
       pendingUploadRollbackRef.current = null;
       rollback();
     }
-    if (uploadDetailAbortRef.current) {
+    if (hadPendingRollback && uploadDetailAbortRef.current) {
       uploadDetailAbortRef.current.abort();
       uploadDetailAbortRef.current = null;
     }
@@ -676,7 +693,7 @@ export default function FdcWorkbenchView({
     setFollowupInput("");
     setReviewDecision("");
     setPromotedCaseId("");
-    setReviewMsg({ text: "", isError: false });
+    setReviewMsg({ text: "", isError: false, isRejected: false });
     setStageMsg("正在连接 FDC SSE 推理流...");
     if (
       selectedWaferRef.current === wid &&
@@ -768,18 +785,15 @@ export default function FdcWorkbenchView({
     reader.onload = async () => {
       const text = String(reader.result || "");
       const b64 = encodeUtf8ToBase64(text);
-      const detailBeforeUpload = detail;
+      const detailBeforeUpload = detailRef.current;
+      const selectedWaferBeforeUpload = selectedWaferRef.current;
       let uploadAcceptedByServer = false;
       let receivedTerminal = false;
       let detectedUploadedWaferId = null;
-      const rollbackUploadPreview = () => {
-        if (!uploadAcceptedByServer && detailBeforeUpload) {
-          setDetail(detailBeforeUpload);
-        }
-        pendingUploadRollbackRef.current = null;
-      };
+      let syncedUploadDetailId = null;
 
       // 1. Abort any in-flight prior wafer detail/channel fetches, then show isolated local CSV preview (<5ms)
+      const abortedInFlightDetail = Boolean(detailAbortRef.current);
       if (detailAbortRef.current) {
         detailAbortRef.current.abort();
         detailAbortRef.current = null;
@@ -790,14 +804,66 @@ export default function FdcWorkbenchView({
         channelAbortRef.current = null;
       }
       const localPreview = buildLocalFdcCsvPreview(text, file.name);
+      const shouldRegisterRollback = Boolean(localPreview || abortedInFlightDetail);
+      const rollbackUploadPreview = () => {
+        if (!uploadAcceptedByServer && shouldRegisterRollback) {
+          if (detailBeforeUpload) {
+            setDetail(detailBeforeUpload);
+          } else {
+            setDetail(null);
+            if (selectedWaferBeforeUpload && selectedWaferRef.current === selectedWaferBeforeUpload) {
+              preserveAnalysisOnNextDetailReloadRef.current = selectedWaferBeforeUpload;
+              setWaferReloadTick((t) => t + 1);
+            }
+          }
+        }
+        pendingUploadRollbackRef.current = null;
+      };
       if (localPreview) {
         setExtraChannel(null);
         setSelectedChannelVar("");
         setDetail(localPreview);
-        pendingUploadRollbackRef.current = rollbackUploadPreview;
-      } else {
-        pendingUploadRollbackRef.current = null;
       }
+      pendingUploadRollbackRef.current = shouldRegisterRollback ? rollbackUploadPreview : null;
+
+      const syncUploadedWaferFromServer = (uploadedId) => {
+        const cleanId = typeof uploadedId === "string" ? uploadedId.trim() : "";
+        if (!cleanId) return;
+        setUploadedWafer({ wafer_id: cleanId, filename: file.name });
+        if (selectedWaferRef.current !== cleanId) {
+          skipNextWaferResetRef.current = cleanId;
+          setSelectedWafer(cleanId);
+        }
+        if (syncedUploadDetailId === cleanId) return;
+        if (uploadDetailAbortRef.current) {
+          uploadDetailAbortRef.current.abort();
+        }
+        syncedUploadDetailId = cleanId;
+        const detailController = new AbortController();
+        uploadDetailAbortRef.current = detailController;
+        fetch(`/fdc-proxy/api/wafers/${encodeURIComponent(cleanId)}`, {
+          signal: detailController.signal,
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d) => {
+            if (!detailController.signal.aborted && uploadDetailAbortRef.current === detailController && d) {
+              setScopedErr("detail", "");
+              setDetail(d);
+            } else if (syncedUploadDetailId === cleanId && !detailController.signal.aborted && !d) {
+              syncedUploadDetailId = null;
+            }
+          })
+          .catch(() => {
+            if (syncedUploadDetailId === cleanId && !detailController.signal.aborted) {
+              syncedUploadDetailId = null;
+            }
+          })
+          .finally(() => {
+            if (uploadDetailAbortRef.current === detailController) {
+              uploadDetailAbortRef.current = null;
+            }
+          });
+      };
 
       // 2. Stream real SSE analysis from /fdc-proxy/api/uploads/analyze/stream
       abortAnalysisActions();
@@ -818,7 +884,7 @@ export default function FdcWorkbenchView({
       setFollowupInput("");
       setReviewDecision("");
       setPromotedCaseId("");
-      setReviewMsg({ text: "", isError: false });
+      setReviewMsg({ text: "", isError: false, isRejected: false });
       setStageMsg(
         localPreview
           ? `已实时渲染 ${file.name} 曲线，正在流式执行 FDC 检测与排障...`
@@ -840,18 +906,16 @@ export default function FdcWorkbenchView({
             if (evt.stage === "detect") {
               uploadAcceptedByServer = true;
               pendingUploadRollbackRef.current = null;
-              if (evt.wafer_id) detectedUploadedWaferId = evt.wafer_id;
+              const uploadedId = typeof evt.wafer_id === "string" ? evt.wafer_id.trim() : "";
+              if (uploadedId) {
+                detectedUploadedWaferId = uploadedId;
+                streamingWaferRef.current = uploadedId;
+              }
               setStageMsg(`上传检测完成：健康度 ${evt.health_index} · Top1 ${evt.top1}`);
-              setDetail((prev) => ({
-                ...(prev || {}),
-                wafer_id: evt.wafer_id || `upload:${file.name}`,
-                detection: {
-                  ...(prev?.detection || {}),
-                  health_index: evt.health_index,
-                  max_abs_z: evt.max_abs_z,
-                  is_anomaly: evt.is_anomaly,
-                },
-              }));
+              setDetail((prev) => mergeFdcUploadDetectDetail(prev, evt, file.name));
+              if (uploadedId) {
+                syncUploadedWaferFromServer(uploadedId);
+              }
             } else if (evt.stage === "retrieve") {
               setStageMsg(`混合 RAG 检索命中 ${evt.evidence_count} 条维修手册/案例证据...`);
             } else if (evt.stage === "generate") {
@@ -865,26 +929,7 @@ export default function FdcWorkbenchView({
               setAnalysisResult(evt.result);
               const uploadedId = evt.result?.wafer_id || detectedUploadedWaferId;
               if (uploadedId) {
-                setUploadedWafer({ wafer_id: uploadedId, filename: file.name });
-                if (selectedWaferRef.current !== uploadedId) {
-                  skipNextWaferResetRef.current = uploadedId;
-                  setSelectedWafer(uploadedId);
-                }
-                const detailController = new AbortController();
-                uploadDetailAbortRef.current = detailController;
-                fetch(`/fdc-proxy/api/wafers/${encodeURIComponent(uploadedId)}`, {
-                  signal: detailController.signal,
-                })
-                  .then((r) => (r.ok ? r.json() : null))
-                  .then((d) => {
-                    if (!detailController.signal.aborted && d) setDetail(d);
-                  })
-                  .catch(() => {})
-                  .finally(() => {
-                    if (uploadDetailAbortRef.current === detailController) {
-                      uploadDetailAbortRef.current = null;
-                    }
-                  });
+                syncUploadedWaferFromServer(uploadedId);
               }
               setStageMsg("");
             } else if (evt.stage === "error") {
@@ -911,6 +956,7 @@ export default function FdcWorkbenchView({
         clearTimeout(timeoutId);
         if (abortRef.current === controller) {
           abortRef.current = null;
+          streamingWaferRef.current = null;
           pendingUploadRollbackRef.current = null;
           setStreaming(false);
           setStageMsg("");
@@ -975,7 +1021,7 @@ export default function FdcWorkbenchView({
     const controller = new AbortController();
     reviewAbortRef.current = controller;
     setReviewBusy(true);
-    setReviewMsg({ text: "", isError: false });
+    setReviewMsg({ text: "", isError: false, isRejected: false });
     try {
       const resp = await fetch(`/fdc-proxy/api/analyses/${encodeURIComponent(aid)}/review`, {
         method: "POST",
@@ -986,17 +1032,17 @@ export default function FdcWorkbenchView({
       if (reviewAbortRef.current !== controller) return;
       if (resp.ok) {
         setReviewDecision(decision);
-        setReviewMsg({
-          text: decision === "confirmed" ? "已提交 EE 确认复核" : "已提交驳回标注",
-          isError: false,
-        });
+        const nextFeedback = buildFdcReviewFeedback(decision, promotedCaseIdRef.current);
+        if (nextFeedback) {
+          setReviewMsg(nextFeedback);
+        }
         loadKbAndSettings();
       } else {
-        setReviewMsg({ text: `复核失败：${await readHttpError(resp)}`, isError: true });
+        setReviewMsg({ text: `复核失败：${await readHttpError(resp)}`, isError: true, isRejected: false });
       }
     } catch (e) {
       if (e.name === "AbortError" || reviewAbortRef.current !== controller) return;
-      setReviewMsg({ text: `复核请求异常：${e.message}`, isError: true });
+      setReviewMsg({ text: `复核请求异常：${e.message}`, isError: true, isRejected: false });
     } finally {
       if (reviewAbortRef.current === controller) {
         reviewAbortRef.current = null;
@@ -1017,7 +1063,7 @@ export default function FdcWorkbenchView({
     const controller = new AbortController();
     promoteAbortRef.current = controller;
     setPromoteBusy(true);
-    setReviewMsg({ text: "正在写入 FDC Case Memory 并热更新索引...", isError: false });
+    setReviewMsg({ text: "正在写入 FDC Case Memory 并热更新索引...", isError: false, isRejected: false });
     try {
       const resp = await fetch(`/fdc-proxy/api/analyses/${encodeURIComponent(aid)}/promote-case`, {
         method: "POST",
@@ -1032,14 +1078,15 @@ export default function FdcWorkbenchView({
         setReviewMsg({
           text: `📌 已成功沉淀至 FDC Case Memory（${createdId}）！`,
           isError: false,
+          isRejected: false,
         });
         await loadKbAndSettings();
       } else {
-        setReviewMsg({ text: `沉淀未通过：${await readHttpError(resp)}`, isError: true });
+        setReviewMsg({ text: `沉淀未通过：${await readHttpError(resp)}`, isError: true, isRejected: false });
       }
     } catch (e) {
       if (e.name === "AbortError" || promoteAbortRef.current !== controller) return;
-      setReviewMsg({ text: `沉淀请求异常：${e.message}`, isError: true });
+      setReviewMsg({ text: `沉淀请求异常：${e.message}`, isError: true, isRejected: false });
     } finally {
       if (promoteAbortRef.current === controller) {
         promoteAbortRef.current = null;
@@ -2432,7 +2479,9 @@ export default function FdcWorkbenchView({
                           className={`text-xs flex flex-wrap items-center justify-between gap-2 ${
                             reviewMsg.isError
                               ? "text-red-600 dark:text-red-400"
-                              : "text-emerald-600 dark:text-emerald-400"
+                              : reviewMsg.isRejected
+                              ? "text-amber-700 dark:text-amber-300"
+                              : "text-emerald-700 dark:text-emerald-400"
                           }`}
                         >
                           <span>{reviewMsg.text}</span>
@@ -2446,9 +2495,13 @@ export default function FdcWorkbenchView({
                                 setSubTab("kb_settings");
                                 loadKbAndSettings();
                               }}
-                              className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-600 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 shrink-0"
+                              className={`px-2 py-0.5 rounded bg-white dark:bg-slate-900 border text-[11px] font-semibold shrink-0 ${
+                                reviewMsg.isRejected
+                                  ? "border-amber-300 dark:border-amber-600 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/40"
+                                  : "border-emerald-300 dark:border-emerald-600 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/40"
+                              }`}
                             >
-                              前往 FDC 案例库查看
+                              {reviewMsg.isRejected ? "前往 FDC 案例库查看/作废" : "前往 FDC 案例库查看"}
                             </button>
                           )}
                         </div>

@@ -205,3 +205,58 @@ export function applyExternalReviewSync({
     needsReload,
   };
 }
+
+/**
+ * Safely patch a pinned historical analysis record inside a React functional
+ * state updater so an in-flight inline review cannot overwrite a different
+ * analysis pinned while the review request was awaiting response.
+ */
+export function patchPinnedAnalysisReview(prevPinned, analysisId, decision, meta = {}) {
+  if (!prevPinned || typeof prevPinned !== "object") {
+    return prevPinned;
+  }
+  const cleanId = typeof analysisId === "string" ? analysisId.trim() : "";
+  const cleanDecision = typeof decision === "string" ? decision.trim() : "";
+  if (
+    !cleanId ||
+    prevPinned.analysis_id !== cleanId ||
+    (cleanDecision !== "confirmed" && cleanDecision !== "rejected")
+  ) {
+    return prevPinned;
+  }
+  return {
+    ...prevPinned,
+    status: cleanDecision,
+    rejection_reason: cleanDecision === "rejected" ? (meta?.rejectionReason ?? null) : null,
+    linked_case_id:
+      cleanDecision === "confirmed" ? (meta?.caseId || prevPinned.linked_case_id || null) : null,
+  };
+}
+
+/**
+ * Choose the next selectedWaferId after /api/yms/lots/{lot}/wafers resolves.
+ * Preserves currentWaferId when still present in the lot so clicking "重新加载"
+ * never silently resets the left wafer map out of sync with the right report.
+ */
+export function resolveNextSelectedWaferId({
+  wafers = [],
+  pendingWaferId = null,
+  currentWaferId = "",
+} = {}) {
+  const list = Array.isArray(wafers)
+    ? wafers.filter((w) => w && typeof w === "object" && typeof w.wafer_id === "string" && w.wafer_id.trim())
+    : [];
+  if (list.length === 0) {
+    return { nextWaferId: "", consumedPending: false };
+  }
+  const pending = typeof pendingWaferId === "string" ? pendingWaferId.trim() : "";
+  if (pending && list.some((w) => w.wafer_id === pending)) {
+    return { nextWaferId: pending, consumedPending: true };
+  }
+  const current = typeof currentWaferId === "string" ? currentWaferId.trim() : "";
+  if (current && list.some((w) => w.wafer_id === current)) {
+    return { nextWaferId: current, consumedPending: false };
+  }
+  const firstAbn = list.find((w) => w.is_abnormal) || list[0];
+  return { nextWaferId: firstAbn.wafer_id, consumedPending: false };
+}

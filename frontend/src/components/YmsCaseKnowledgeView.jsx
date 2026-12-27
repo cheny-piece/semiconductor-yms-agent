@@ -21,6 +21,7 @@ import {
 import {
   applyExternalReviewSync,
   normalizeAnalysisRecord,
+  patchPinnedAnalysisReview,
   shouldConsumeFocusCaseTarget,
 } from "../utils/analysisLocate.js";
 import { resolveLinkedCaseStatus } from "../utils/caseFeedback.js";
@@ -100,7 +101,7 @@ export default function YmsCaseKnowledgeView({
   const [rejectReason, setRejectReason] = useState(REJECT_REASONS[0]);
   const [auditBusyId, setAuditBusyId] = useState(null);
   const [openingAnalysisId, setOpeningAnalysisId] = useState(null);
-  const [auditActionMsg, setAuditActionMsg] = useState({ text: "", isError: false });
+  const [auditActionMsg, setAuditActionMsg] = useState({ text: "", isError: false, isRejected: false });
 
   const [replayOpen, setReplayOpen] = useState(false);
   const [replayData, setReplayData] = useState(null);
@@ -481,16 +482,17 @@ export default function YmsCaseKnowledgeView({
   const handleInlineReview = async (analysisId, decision) => {
     if (auditBusyId) return;
     if (auditBusyRef.current) return;
+    const submittedRejectReason = decision === "rejected" ? rejectReason : null;
     auditBusyRef.current = true;
     setAuditBusyId(analysisId);
-    setAuditActionMsg({ text: "", isError: false });
+    setAuditActionMsg({ text: "", isError: false, isRejected: false });
     try {
       const r = await fetch(`/api/yms/analyses/${encodeURIComponent(analysisId)}/review`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           decision,
-          rejection_reason: decision === "rejected" ? rejectReason : null,
+          rejection_reason: submittedRejectReason,
         }),
       });
       if (r.ok) {
@@ -501,6 +503,7 @@ export default function YmsCaseKnowledgeView({
               ? `已确认复核，自动去重合并至左侧生效案例 ${d.case_id}（命中次数 +1）。`
               : `已确认复核并沉淀为新案例 ${d.case_id}，已即时进入左侧 Case Memory 召回库。`,
             isError: false,
+            isRejected: false,
           });
           if (d.case_id) {
             setCaseTab("active");
@@ -515,27 +518,22 @@ export default function YmsCaseKnowledgeView({
               ? `，并已同步作废关联生效案例 ${d.revoked_case_ids.join(" / ")} 防止记忆污染`
               : "";
           setAuditActionMsg({
-            text: `已驳回 ${analysisId}（原因：${rejectReason}）${revokedHint}，已计入 Bad Case 标注集可供导出优化。`,
+            text: `已驳回 ${analysisId}（原因：${submittedRejectReason}）${revokedHint}，已计入 Bad Case 标注集可供导出优化。`,
             isError: false,
+            isRejected: true,
           });
         }
-        if (pinnedAnalysis?.analysis_id === analysisId) {
-          setPinnedAnalysis((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  status: decision,
-                  rejection_reason: decision === "rejected" ? rejectReason : null,
-                  linked_case_id: decision === "confirmed" ? d.case_id || prev.linked_case_id : null,
-                }
-              : prev
-          );
-        }
+        setPinnedAnalysis((prev) =>
+          patchPinnedAnalysisReview(prev, analysisId, decision, {
+            caseId: d.case_id || null,
+            rejectionReason: submittedRejectReason,
+          })
+        );
         onAnalysisReviewed?.(analysisId, decision, {
           caseId: d.case_id || null,
-          rejectionReason: decision === "rejected" ? rejectReason : null,
+          rejectionReason: submittedRejectReason,
         });
-        setRejectTargetId(null);
+        setRejectTargetId((prev) => (prev === analysisId ? null : prev));
         await Promise.all([loadRecentAnalyses(auditFilterRef.current), onRefreshCases()]);
         if (kbSearchedRef.current) await loadKb(kbQueryRef.current);
         if (replayOpenRef.current) await loadBadCaseReplay();
@@ -543,10 +541,11 @@ export default function YmsCaseKnowledgeView({
         setAuditActionMsg({
           text: `复核提交失败：${await readHttpError(r)}`,
           isError: true,
+          isRejected: false,
         });
       }
     } catch (e) {
-      setAuditActionMsg({ text: `复核请求异常：${e.message}`, isError: true });
+      setAuditActionMsg({ text: `复核请求异常：${e.message}`, isError: true, isRejected: false });
     } finally {
       auditBusyRef.current = false;
       setAuditBusyId(null);
@@ -595,6 +594,17 @@ export default function YmsCaseKnowledgeView({
     if (!allCases.some((c) => c.case_id === caseId)) {
       onRefreshCases?.();
     }
+  };
+
+  const handleAuditFilterChange = (nextFilter) => {
+    if (locateAbortRef.current) {
+      locateAbortRef.current.abort();
+      locateAbortRef.current = null;
+    }
+    pendingScrollAnalysisRef.current = null;
+    setPinnedAnalysis(null);
+    setHighlightAnalysisId(null);
+    setAuditFilter(nextFilter);
   };
 
   const locateAnalysis = async (analysisId, linkedCaseId = null) => {
@@ -1471,10 +1481,7 @@ export default function YmsCaseKnowledgeView({
                 type="button"
                 key={tab.id}
                 aria-pressed={auditFilter === tab.id}
-                onClick={() => {
-                  setPinnedAnalysis(null);
-                  setAuditFilter(tab.id);
-                }}
+                onClick={() => handleAuditFilterChange(tab.id)}
                 className={`px-2 py-0.5 rounded-lg text-[11px] font-medium transition ${
                   auditFilter === tab.id
                     ? "bg-indigo-600 text-white"
@@ -1494,6 +1501,8 @@ export default function YmsCaseKnowledgeView({
               className={`p-2.5 rounded-lg border text-xs ${
                 auditActionMsg.isError
                   ? "bg-red-50 dark:bg-red-950/40 border-red-300 dark:border-red-500/40 text-red-700 dark:text-red-200"
+                  : auditActionMsg.isRejected
+                  ? "bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-500/30 text-amber-800 dark:text-amber-200"
                   : "bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-500/30 text-emerald-800 dark:text-emerald-200"
               }`}
             >

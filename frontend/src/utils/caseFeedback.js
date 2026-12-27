@@ -71,3 +71,59 @@ export function buildCaseGovernanceSyncFeedback(caseId, nextStatus) {
   }
   return null;
 }
+
+/**
+ * Build semantically accurate FDC workbench review banner feedback so rejected
+ * diagnoses display amber warning cues instead of contradictory green text.
+ */
+export function buildFdcReviewFeedback(decision, promotedCaseId = "") {
+  const cleanDecision = typeof decision === "string" ? decision.trim() : "";
+  if (cleanDecision === "confirmed") {
+    return {
+      text: "已提交 EE 确认复核",
+      isError: false,
+      isRejected: false,
+    };
+  }
+  if (cleanDecision === "rejected") {
+    const cleanPromoted = typeof promotedCaseId === "string" ? promotedCaseId.trim() : "";
+    return {
+      text: cleanPromoted
+        ? `已提交驳回标注（注意：此前已沉淀案例 ${cleanPromoted}，如需移出索引请前往 FDC 案例库作废下线）`
+        : "已提交驳回标注（已锁定「沉淀案例」，防止误写入 FDC Case Memory）",
+      isError: false,
+      isRejected: true,
+    };
+  }
+  return null;
+}
+
+/**
+ * Merge an FDC CSV upload "detect" SSE event into left-panel detail without
+ * leaking metrics/waveforms from a previously viewed catalog wafer when no
+ * local CSV preview was generated.
+ */
+export function mergeFdcUploadDetectDetail(prevDetail, detectEvt, filename = "") {
+  const evt = detectEvt && typeof detectEvt === "object" ? detectEvt : {};
+  const uploadedId = typeof evt.wafer_id === "string" ? evt.wafer_id.trim() : "";
+  const cleanFile = typeof filename === "string" ? filename.trim() : "";
+  const fallbackId = uploadedId || (cleanFile ? `upload:${cleanFile}` : "upload:csv");
+  const keepPrev = Boolean(
+    prevDetail &&
+      typeof prevDetail === "object" &&
+      (prevDetail.is_local_preview || (uploadedId && prevDetail.wafer_id === uploadedId))
+  );
+  const base = keepPrev ? prevDetail : { is_local_preview: false };
+  return {
+    ...base,
+    wafer_id: fallbackId,
+    detection: {
+      ...(keepPrev && prevDetail?.detection && typeof prevDetail.detection === "object"
+        ? prevDetail.detection
+        : {}),
+      health_index: evt.health_index,
+      max_abs_z: evt.max_abs_z,
+      is_anomaly: evt.is_anomaly,
+    },
+  };
+}

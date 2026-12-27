@@ -45,6 +45,7 @@ import { resolveNextTabIndex } from "./utils/tablistNav.js";
 import { FOCUSABLE_SELECTOR, getNextFocusTrapIndex } from "./utils/focusTrap.js";
 import { extractSimilarWaferMatches, formatToolCallSummary } from "./utils/toolCallSummary.js";
 import { shouldHoldPendingWafer } from "./utils/analysisLocate.js";
+import { resolveNextSelectedWaferId } from "./utils/analysisLocate.js";
 import {
   buildCaseGovernanceSyncFeedback,
   buildReplayReviewFeedback,
@@ -530,7 +531,11 @@ export default function App() {
         const list = d.lots || [];
         setCatalogError("");
         setLots(list);
-        if (list.length) setSelectedLot((prev) => prev || list[0].lot_id);
+        if (list.length) {
+          setSelectedLot((prev) =>
+            prev && list.some((l) => l.lot_id === prev) ? prev : list[0].lot_id
+          );
+        }
       })
       .catch((e) => {
         if (e.name !== "AbortError") {
@@ -554,12 +559,16 @@ export default function App() {
         const list = d.wafers || [];
         setCatalogError("");
         setWafers(list);
-        if (pendingWaferRef.current && list.some((w) => w.wafer_id === pendingWaferRef.current)) {
-          setSelectedWaferId(pendingWaferRef.current);
+        const { nextWaferId, consumedPending } = resolveNextSelectedWaferId({
+          wafers: list,
+          pendingWaferId: pendingWaferRef.current,
+          currentWaferId: selectedWaferIdRef.current,
+        });
+        if (consumedPending) {
           pendingWaferRef.current = null;
-        } else if (list.length) {
-          const firstAbn = list.find((w) => w.is_abnormal) || list[0];
-          setSelectedWaferId(firstAbn.wafer_id);
+        }
+        if (nextWaferId) {
+          setSelectedWaferId(nextWaferId);
         }
       })
       .catch((e) => {
@@ -832,10 +841,16 @@ export default function App() {
     reader.onload = () => {
       const csvText = String(reader.result || "");
       const parsed = parseWaferCsvLocal(csvText);
-      const detailBeforeUpload = waferDetail;
+      const detailBeforeUpload = waferDetailRef.current;
+      const selectedWaferBeforeUpload = selectedWaferIdRef.current;
       const onRejected = () => {
         if (detailBeforeUpload) {
           setWaferDetail(detailBeforeUpload);
+        } else {
+          setWaferDetail(null);
+          if (selectedWaferBeforeUpload && selectedWaferIdRef.current === selectedWaferBeforeUpload) {
+            setWaferReloadTick((t) => t + 1);
+          }
         }
       };
       if (parsed) {
