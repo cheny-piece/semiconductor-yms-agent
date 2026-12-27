@@ -167,6 +167,13 @@ _ZH_STOPWORDS: frozenset[str] = frozenset(
 _GENERIC_ID_SUBTOKENS: frozenset[str] = frozenset({"ch"})
 _TOOL_ID_RE = re.compile(r"^[a-z]+-\d+[a-z0-9]*$")
 _BARE_CHAMBER_RE = re.compile(r"^(?:ch|chamber|stage|platen)[-_]?[a-z0-9]+$")
+_PAREN_ANNOTATION_RE = re.compile(r"[(\[（【][^)\]）】]*[)\]）】]")
+_GENERIC_STEP_IDS: frozenset[str] = frozenset(
+    str(step).strip().lower()
+    for doc in YMS_KNOWLEDGE_DOCS
+    for step in (doc.get("typical_steps") or [])
+    if str(step).strip()
+)
 
 
 _MAX_TOKENIZE_CACHE_TEXT_LEN = 2000
@@ -284,7 +291,7 @@ def _normalize_defect_part(part: str) -> str | None:
 
 def _parse_defect_parts_uncached(text: str) -> frozenset[str]:
     parts: set[str] = set()
-    for seg in re.split(r"[+/,;、&|]+", text):
+    for seg in re.split(r"[+/,，;；、&|]+", text):
         seg_clean = seg.strip()
         if not seg_clean or seg_clean in _NON_DEFECT_SENTINELS:
             continue
@@ -292,8 +299,18 @@ def _parse_defect_parts_uncached(text: str) -> frozenset[str]:
         if mapped:
             parts.add(mapped)
             continue
+        # Extract boundary-delimited English defect classes & unambiguous Chinese aliases from
+        # parenthetical/annotated or Chinese-conjunction labels (e.g. "Edge-Ring（边缘环）", "边缘环与划痕").
+        scanned = _scan_defect_phrases_in_query(seg_clean)
+        if scanned:
+            for name, _ in scanned:
+                parts.add(name)
+            continue
+        stem = _PAREN_ANNOTATION_RE.sub(" ", seg_clean).strip()
+        if stem in _NON_DEFECT_SENTINELS:
+            continue
         # Fallback: space-separated multiple defects (e.g. "Edge-Ring Scratch")
-        sub_tokens = [tok for tok in re.split(r"\s+", seg_clean) if tok and tok not in _NON_DEFECT_SENTINELS]
+        sub_tokens = [tok for tok in re.split(r"\s+", stem or seg_clean) if tok and tok not in _NON_DEFECT_SENTINELS]
         matched_any = False
         for tok in sub_tokens:
             sub_mapped = _normalize_defect_part(tok)
@@ -464,9 +481,11 @@ def _filter_mismatch_query_signals(
         return query_only_terms, query_only_tokens
 
     # Prefixes that only appeared as part of a specific tool ID (e.g. 'etch' from 'etch-02'),
-    # not as an explicit standalone word or step name (like 'etch' or 'etch_main').
+    # or generic process step IDs (e.g. 'etch_main') when the query already targets another specific tool ID,
+    # must not cross-match an unrelated tool on a different defect pattern.
     other_tool_prefixes: set[str] = set()
-    non_tool_compounds = raw_ascii_compounds - query_tool_ids
+    step_compounds_in_query = {c for c in raw_ascii_compounds if c in _GENERIC_STEP_IDS} if query_tool_ids else set()
+    non_tool_compounds = raw_ascii_compounds - query_tool_ids - step_compounds_in_query
     non_tool_subtokens: set[str] = set()
     for comp in non_tool_compounds:
         non_tool_subtokens.add(comp)
@@ -478,11 +497,24 @@ def _filter_mismatch_query_signals(
         if prefix and prefix not in non_tool_subtokens:
             other_tool_prefixes.add(prefix)
 
-    filtered_terms = [t for t in query_only_terms if not _BARE_CHAMBER_RE.fullmatch(t)]
+    step_only_subtokens: set[str] = set()
+    for step_comp in step_compounds_in_query:
+        step_only_subtokens.add(step_comp)
+        for sub in re.split(r"[_\-]+", step_comp):
+            if len(sub) >= 2 and sub not in non_tool_subtokens:
+                step_only_subtokens.add(sub)
+
+    filtered_terms = [
+        t
+        for t in query_only_terms
+        if not _BARE_CHAMBER_RE.fullmatch(t) and t not in step_compounds_in_query
+    ]
     filtered_tokens = {
         tok
         for tok in query_only_tokens
-        if not _BARE_CHAMBER_RE.fullmatch(tok) and tok not in other_tool_prefixes
+        if not _BARE_CHAMBER_RE.fullmatch(tok)
+        and tok not in other_tool_prefixes
+        and tok not in step_only_subtokens
     }
     return filtered_terms, filtered_tokens
 

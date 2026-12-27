@@ -248,6 +248,7 @@ def verify_report(
         dict.fromkeys(str(eid).strip() for eid in parsed.cited_evidence_ids if str(eid).strip())
     )
     all_cited = set(parsed.cited_evidence_ids)
+    seen_hyp_entities: set[tuple[str, str, str]] = set()
     for idx, hyp in enumerate(parsed.root_cause_hypotheses):
         hyp.step_id = hyp.step_id.strip()
         hyp.tool_id = hyp.tool_id.strip()
@@ -256,9 +257,26 @@ def verify_report(
         hyp.evidence_ids = list(
             dict.fromkeys(str(eid).strip() for eid in hyp.evidence_ids if str(eid).strip())
         )
+        if not hyp.step_id or not hyp.tool_id or not hyp.chamber_id:
+            errors.append(
+                f"root_cause_hypotheses[{idx}] must have non-empty step_id, tool_id, and chamber_id."
+            )
+        else:
+            ent_key = (hyp.step_id, hyp.tool_id, hyp.chamber_id)
+            if ent_key in seen_hyp_entities:
+                errors.append(
+                    f"Duplicate root_cause_hypotheses entity at index {idx}: {ent_key}. Merge duplicate chamber hypotheses into a single entry."
+                )
+            else:
+                seen_hyp_entities.add(ent_key)
         if not hyp.rationale:
             errors.append(f"root_cause_hypotheses[{idx}].rationale must be non-empty.")
         all_cited.update(hyp.evidence_ids)
+
+    if parsed.defect_pattern == "none" and parsed.root_cause_hypotheses:
+        errors.append(
+            "defect_pattern is 'none' (normal wafer) so root_cause_hypotheses must be empty []."
+        )
 
     invalid_ids = sorted(eid for eid in all_cited if eid not in valid_evidence_ids)
     if invalid_ids:
@@ -322,6 +340,7 @@ def build_deterministic_fallback_report(
     vlm_result: dict[str, Any] | None,
     fallback_reason: str,
     wafer_routing: list[dict[str, Any]] | None = None,
+    pitfalls: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Safe deterministic fallback report when LLM is unavailable or verification fails."""
     norm_final_pattern, _ = normalize_defect_pattern(final_pattern)
@@ -485,6 +504,43 @@ def build_deterministic_fallback_report(
             ),
             "核对同批次对照晶圆缺陷分布及关联工序近期 PM 日志",
         ]
+
+    # Surface human-rejected pitfall warnings on deterministic fallback reports as well
+    # (cited only at top-level cited_evidence_ids, never as positive hypothesis evidence).
+    valid_pitfalls = [
+        p
+        for p in (pitfalls or [])
+        if isinstance(p, dict) and str(p.get("evidence_id") or "").strip().startswith("PITFALL-")
+    ][:2]
+    if valid_pitfalls:
+        pitfall_eids: list[str] = []
+        pitfall_notes: list[str] = []
+        for p in valid_pitfalls:
+            peid = str(p.get("evidence_id") or "").strip()
+            if peid not in cited:
+                cited.append(peid)
+            pitfall_eids.append(peid)
+            p_reason = str(p.get("rejection_reason") or "历史驳回").strip()
+            p_tool_desc = "/".join(
+                x
+                for x in (
+                    str(p.get("root_step") or "").strip(),
+                    str(p.get("root_tool") or "").strip(),
+                    str(p.get("root_chamber") or "").strip(),
+                )
+                if x
+            )
+            p_note = str(p.get("reviewer_note") or "").strip()
+            detail_parts = [p_reason]
+            if p_tool_desc:
+                detail_parts.append(f"原误判 {p_tool_desc}")
+            if p_note:
+                detail_parts.append(f"批注：{p_note[:60]}")
+            pitfall_notes.append(f"{peid}（{'；'.join(detail_parts)}）")
+        d4_root = f"{d4_root} 历史驳回避坑警示：{'；'.join(pitfall_notes)}，请核实 WAT/FDC 实测数据避免重复误判。"
+        d3_containment.append(
+            f"复核历史驳回避坑项（{', '.join(pitfall_eids)}），确认无重复误归因后再执行停机"
+        )
 
     return {
         "defect_pattern": final_pattern,

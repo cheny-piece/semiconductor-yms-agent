@@ -63,14 +63,41 @@ for _zh_alias, _zh_canonical in (
     _CANONICAL_DEFECT_MAP[_zh_alias] = _zh_canonical
 
 
-def _normalize_defect_label(raw: Any) -> str | None:
-    """Normalize case/spacing/hyphen variants into a canonical DEFECT_CLASSES label."""
-    if not isinstance(raw, str):
-        return None
-    cleaned = re.sub(r"[\s_]+", "-", raw.strip().lower())
+_VLM_PAREN_ANNOTATION_RE = re.compile(r"\s*[(\[（【]([^)\]）】]*)[)\]）】]\s*")
+_VLM_COMPOSITE_SPLIT_RE = re.compile(r"[+/,，;；&、|]+|\s*(?:和|与|及|叠加)\s*")
+
+
+def _lookup_canonical_defect(candidate: str) -> str | None:
+    cleaned = re.sub(r"[\s_]+", "-", candidate.strip().lower())
     if not cleaned:
         return None
     return _CANONICAL_DEFECT_MAP.get(cleaned) or _CANONICAL_DEFECT_MAP.get(cleaned.replace("-", ""))
+
+
+def _normalize_defect_label(raw: Any) -> str | None:
+    """Normalize case/spacing/hyphen/Chinese/parenthetical variants into a canonical DEFECT_CLASSES label."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    direct = _lookup_canonical_defect(text)
+    if direct is not None:
+        return direct
+    # Strip parenthetical annotations such as "Edge-Ring（边缘环）" or "Scratch (划痕)"
+    without_parens = _VLM_PAREN_ANNOTATION_RE.sub(" ", text).strip()
+    if without_parens and without_parens != text:
+        mapped = _lookup_canonical_defect(without_parens)
+        if mapped is not None:
+            return mapped
+    # Fallback: handle labels wrapped entirely in parentheses such as "（边缘环）"
+    for match in _VLM_PAREN_ANNOTATION_RE.finditer(text):
+        inner = match.group(1).strip()
+        if inner:
+            mapped_inner = _lookup_canonical_defect(inner)
+            if mapped_inner is not None:
+                return mapped_inner
+    return None
 
 
 def _parse_vlm_labels(
@@ -78,7 +105,7 @@ def _parse_vlm_labels(
     fallback_label: str,
     default_composite: bool,
 ) -> tuple[str, str | None, bool]:
-    """Parse & sanitize VLM primary/secondary defect labels including composite 'A+B' outputs."""
+    """Parse & sanitize VLM primary/secondary defect labels including composite 'A+B' and Chinese annotated outputs."""
     raw_final = parsed.get("final_label")
     inferred_secondary: str | None = None
     final_label: str | None = None
@@ -88,7 +115,7 @@ def _parse_vlm_labels(
         if direct is not None:
             final_label = direct
         else:
-            parts = [p.strip() for p in re.split(r"[+/,;&]+", raw_final) if p.strip()]
+            parts = [p.strip() for p in _VLM_COMPOSITE_SPLIT_RE.split(raw_final) if p.strip()]
             valid_parts: list[str] = []
             for p in parts:
                 norm_p = _normalize_defect_label(p)
@@ -169,8 +196,9 @@ async def review_wafer_with_vlm(
         f"触发复核原因={', '.join(onnx_pred.vlm_trigger_reasons)}。\n"
         f"空间统计摘要：{json.dumps(sanitize_json_value(onnx_pred.feature_summary), ensure_ascii=False, allow_nan=False)}\n"
         f"请从以下9类中给出最终主类别：{', '.join(DEFECT_CLASSES)}，并判断是否属于复合缺陷（例如边缘环+划痕叠加）。\n"
+        "注意：final_label 与 secondary_label 仅填上述标准英文类别名，勿附加中文或括号说明；无次缺陷时 secondary_label 填 null。\n"
         "严格仅返回JSON对象（不要Markdown围栏）：\n"
-        '{"final_label":"<9类之一>","is_composite":true/false,"secondary_label":"<无则null>","visual_observation":"<40字以内中文描述红点空间形态与方位>","confidence":0.85}'
+        '{"final_label":"<9类英文之一>","is_composite":true/false,"secondary_label":"<无则null>","visual_observation":"<40字以内中文描述红点空间形态与方位>","confidence":0.85}'
     )
 
     payload = {

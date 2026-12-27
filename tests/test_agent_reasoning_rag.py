@@ -4102,6 +4102,393 @@ def test_round81_p1_31_defect_pattern_normalization_and_malformed_tool_args(tmp_
     assert active_cases[0]["hit_count"] == 2
 
 
+def test_round87_perspective_d_rag_vlm_labels_verifier_and_fallback_pitfalls(tmp_path, monkeypatch) -> None:
+    """Round 87 (Perspective D): RAG parenthetical/cross-step precision, VLM label resilience, verifier dedup/none guard, and fallback pitfall flywheel."""
+    from app.agent.knowledge import (
+        _parse_defect_parts,
+        clear_knowledge_caches,
+        search_rejected_pitfalls,
+    )
+    from app.agent.verifier import build_deterministic_fallback_report
+    from app.vision.vlm_reviewer import _normalize_defect_label, _parse_vlm_labels
+
+    clear_knowledge_caches()
+
+    # 1. RAG defect_type parsing: parenthetical annotations & Chinese conjunctions must not collapse to 0 hits
+    assert _parse_defect_parts("Edge-Ring（边缘环）") == frozenset({"edge-ring"})
+    assert _parse_defect_parts("Edge-Ring(边缘环)+Scratch(划痕)") == frozenset({"edge-ring", "scratch"})
+    assert _parse_defect_parts("边缘环与划痕") == frozenset({"edge-ring", "scratch"})
+    assert _parse_defect_parts("Edge-Loc（单侧边缘局部）") == frozenset({"edge-loc"})
+    assert _parse_defect_parts("none（无缺陷）") == frozenset()
+
+    annot_kb = search_knowledge_and_cases(
+        query="Edge-Ring",
+        defect_type="Edge-Ring（边缘环）",
+        sqlite_store=None,
+        top_k=3,
+    )
+    assert annot_kb and annot_kb[0]["evidence_id"] == "KB-01"
+
+    comp_annot_kb = search_knowledge_and_cases(
+        query="边缘环与划痕",
+        defect_type="Edge-Ring(边缘环)+Scratch(划痕)",
+        sqlite_store=None,
+        top_k=3,
+    )
+    assert {d["evidence_id"] for d in comp_annot_kb[:2]} == {"KB-01", "KB-03"}
+
+    # Legacy DB rows with parenthetical defect_pattern still match canonical queries, while cross-defect + different-tool
+    # queries must NOT falsely match unrelated cases/pitfalls solely via shared generic step 'ETCH_MAIN'.
+    sdb = YmsSqliteStore(tmp_path / "round87_rag.db")
+    legacy_case = {
+        "case_id": "CASE-LEGACY-01",
+        "defect_pattern": "Edge-Ring（边缘环）",
+        "root_step": "ETCH_MAIN",
+        "root_tool": "ETCH-03",
+        "root_chamber": "CH-B",
+        "summary": "聚焦环磨损导致边缘环",
+        "corrective_action": "更换聚焦环",
+        "hit_count": 2,
+    }
+    other_tool_center_case = {
+        "case_id": "CASE-OTHER-CENTER",
+        "defect_pattern": "Center",
+        "root_step": "ETCH_MAIN",
+        "root_tool": "ETCH-02",
+        "root_chamber": "CH-A",
+        "summary": "中心喷淋头微堵",
+        "corrective_action": "清洁喷淋头",
+        "hit_count": 3,
+    }
+    same_tool_center_case = {
+        "case_id": "CASE-SAME-TOOL-CENTER",
+        "defect_pattern": "Center",
+        "root_step": "ETCH_MAIN",
+        "root_tool": "ETCH-03",
+        "root_chamber": "CH-A",
+        "summary": "ETCH-03 中心气流偏置",
+        "corrective_action": "校准中心 MFC",
+        "hit_count": 1,
+    }
+    other_tool_center_pitfall = {
+        "analysis_id": "YMS-PF-OTHER",
+        "wafer_id": "LOT-202612-02-W01",
+        "predicted_pattern": "Center",
+        "root_step": "ETCH_MAIN",
+        "root_tool": "ETCH-02",
+        "root_chamber": "CH-A",
+        "rejection_reason": "共性归因偏差",
+        "reviewer_note": "非 ETCH-02 问题",
+        "executive_summary": "误判 ETCH-02",
+    }
+    legacy_er_pitfall = {
+        "analysis_id": "YMS-PF-LEGACY",
+        "wafer_id": "LOT-202612-01-W02",
+        "predicted_pattern": "Edge-Ring（边缘环）",
+        "root_step": "ETCH_MAIN",
+        "root_tool": "ETCH-03",
+        "root_chamber": "CH-B",
+        "rejection_reason": "证据不足",
+        "reviewer_note": "需先核对 FDC 波形",
+        "executive_summary": "初判 ETCH-03 CH-B",
+    }
+
+    hits_cross_step = search_knowledge_and_cases(
+        query="Edge-Ring ETCH_MAIN ETCH-03 CH-B",
+        defect_type="Edge-Ring",
+        top_k=6,
+        verified_cases=[legacy_case, other_tool_center_case, same_tool_center_case],
+        rejected_bad_cases=[other_tool_center_pitfall, legacy_er_pitfall],
+    )
+    hit_ids = [h["evidence_id"] for h in hits_cross_step]
+    assert "CASE-LEGACY-01" in hit_ids
+    assert "CASE-SAME-TOOL-CENTER" in hit_ids  # Same tool ETCH-03 still recalled
+    assert "CASE-OTHER-CENTER" not in hit_ids  # Different defect + different tool NOT recalled via ETCH_MAIN
+    assert "PITFALL-PF-LEGACY" in hit_ids
+    assert "PITFALL-PF-OTHER" not in hit_ids
+
+    # Open step-only query without specific tool_id still recalls ETCH_MAIN cases
+    open_step_pitfalls = search_rejected_pitfalls(
+        query="ETCH_MAIN",
+        defect_type="Edge-Ring",
+        rejected_bad_cases=[other_tool_center_pitfall],
+        top_k=2,
+    )
+    assert [p["evidence_id"] for p in open_step_pitfalls] == ["PITFALL-PF-OTHER"]
+
+    # 2. VLM label parsing: preserve Chinese parenthetical & conjunction classifications instead of discarding to ONNX fallback
+    assert _normalize_defect_label("Edge-Ring（边缘环）") == "Edge-Ring"
+    assert _normalize_defect_label("Scratch (划痕)") == "Scratch"
+    assert _normalize_defect_label("（边缘环）") == "Edge-Ring"
+    assert _normalize_defect_label("none（无缺陷）") == "none"
+    assert _normalize_defect_label("Edge-Ring（非none）") == "Edge-Ring"
+
+    assert _parse_vlm_labels(
+        {"final_label": "Edge-Ring（边缘环）", "secondary_label": "Scratch（划痕）", "is_composite": True},
+        fallback_label="Random",
+        default_composite=False,
+    ) == ("Edge-Ring", "Scratch", True)
+    assert _parse_vlm_labels(
+        {"final_label": "Edge-Ring、Scratch", "secondary_label": None, "is_composite": False},
+        fallback_label="Random",
+        default_composite=False,
+    ) == ("Edge-Ring", "Scratch", True)
+    assert _parse_vlm_labels(
+        {"final_label": "边缘环叠加划痕", "secondary_label": None, "is_composite": True},
+        fallback_label="Random",
+        default_composite=False,
+    ) == ("Edge-Ring", "Scratch", True)
+    assert _parse_vlm_labels(
+        {"final_label": "none（无缺陷）", "secondary_label": None, "is_composite": True},
+        fallback_label="Random",
+        default_composite=True,
+    ) == ("none", None, False)
+
+    # 3. Verifier anti-hallucination: reject duplicate chamber hypotheses, blank entity fields, and 'none' + non-empty hypotheses
+    valid_base = {
+        "defect_pattern": "Edge-Ring",
+        "is_composite": False,
+        "severity": "high",
+        "executive_summary": "ETCH-03 CH-B 聚焦环磨损",
+        "root_cause_hypotheses": [
+            {
+                "step_id": "ETCH_MAIN",
+                "tool_id": "ETCH-03",
+                "chamber_id": "CH-B",
+                "confidence": 0.92,
+                "rationale": "Fisher 显著",
+                "evidence_ids": ["STAT-01"],
+            }
+        ],
+        "cited_evidence_ids": ["ONNX-01", "STAT-01"],
+        "eight_d_draft": {
+            "d2_problem": "边缘环良率异常",
+            "d3_containment": ["暂停 CH-B"],
+            "d4_root_cause": "聚焦环磨损",
+            "d5_corrective_actions": ["更换聚焦环"],
+            "d6_verification": ["控片 >=96%"],
+        },
+    }
+    dup_rep = {
+        **valid_base,
+        "root_cause_hypotheses": [valid_base["root_cause_hypotheses"][0], dict(valid_base["root_cause_hypotheses"][0])],
+    }
+    p_dup, err_dup = verify_report(dup_rep, {"ONNX-01", "STAT-01"}, valid_entities={("ETCH_MAIN", "ETCH-03", "CH-B")})
+    assert p_dup is None and any("Duplicate" in e for e in err_dup)
+
+    blank_ent_rep = {
+        **valid_base,
+        "root_cause_hypotheses": [
+            {
+                "step_id": " ",
+                "tool_id": "ETCH-03",
+                "chamber_id": "CH-B",
+                "confidence": 0.8,
+                "rationale": "r",
+                "evidence_ids": ["STAT-01"],
+            }
+        ],
+    }
+    p_blank, err_blank = verify_report(blank_ent_rep, {"ONNX-01", "STAT-01"}, valid_entities=None)
+    assert p_blank is None and any("non-empty step_id" in e for e in err_blank)
+
+    none_with_hyp = {**valid_base, "defect_pattern": "none", "severity": "normal"}
+    p_none_bad, err_none_bad = verify_report(
+        none_with_hyp, {"ONNX-01", "STAT-01"}, valid_entities={("ETCH_MAIN", "ETCH-03", "CH-B")}
+    )
+    assert p_none_bad is None and any("defect_pattern is 'none'" in e for e in err_none_bad)
+
+    # Fallback without pitfalls stays clean
+    fb_no_pf = build_deterministic_fallback_report(
+        wafer_id="LOT-202612-01-W01",
+        lot_id="LOT-202612-01",
+        final_pattern="Edge-Ring",
+        is_composite=False,
+        yield_pct=79.0,
+        commonality={"suspects": []},
+        kb_docs=[],
+        vlm_result=None,
+        fallback_reason="unit_no_pf",
+        pitfalls=[],
+    )
+    assert "历史驳回避坑警示" not in fb_no_pf["eight_d_draft"]["d4_root_cause"]
+    assert all(not eid.startswith("PITFALL-") for eid in fb_no_pf["cited_evidence_ids"])
+
+    # 4. E2E Write -> Read-Back closed loop: offline fallback surfaces tool-matched CASE-* and PITFALL-* guard
+    db_path = tmp_path / "round87_fallback_e2e.db"
+    sdb_e2e = YmsSqliteStore(db_path)
+    ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    rec = ddb.get_wafer_record("LOT-202612-01-W01")
+    assert rec is not None
+    wafer_map = np.asarray(rec["wafer_map"], dtype=np.uint8)
+
+    # Seed competing Edge-Ring verified cases: ETCH-02 (hit_count=3) vs ETCH-03 CH-B (hit_count=1)
+    for i in range(3):
+        aid_c2 = f"YMS-C2-{i}"
+        sdb_e2e.save_analysis(
+            analysis_id=aid_c2,
+            wafer_id=f"LOT-202612-99-W0{i+1}",
+            lot_id="LOT-202612-99",
+            vision_route="onnx_only",
+            final_pattern="Edge-Ring",
+            yield_pct=82.0,
+            status="pending_review",
+            report={
+                "defect_pattern": "Edge-Ring",
+                "executive_summary": "ETCH-02 CH-A 边缘环异常",
+                "root_cause_hypotheses": [
+                    {"step_id": "ETCH_MAIN", "tool_id": "ETCH-02", "chamber_id": "CH-A", "confidence": 0.9, "rationale": "r", "evidence_ids": ["STAT-01"]}
+                ],
+                "eight_d_draft": {"d5_corrective_actions": ["点检 ETCH-02 CH-A"]},
+                "cited_evidence_ids": ["STAT-01"],
+            },
+            trace=[],
+            usage={},
+        )
+        sdb_e2e.submit_review(aid_c2, decision="confirmed")
+
+    sdb_e2e.save_analysis(
+        analysis_id="YMS-C3-MATCH",
+        wafer_id="LOT-202612-01-W09",
+        lot_id="LOT-202612-01",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=80.0,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "ETCH-03 CH-B 聚焦环磨损导致边缘环",
+            "root_cause_hypotheses": [
+                {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B", "confidence": 0.95, "rationale": "r", "evidence_ids": ["STAT-01"]}
+            ],
+            "eight_d_draft": {"d5_corrective_actions": ["更换 ETCH-03 CH-B 聚焦环"]},
+            "cited_evidence_ids": ["STAT-01"],
+        },
+        trace=[],
+        usage={},
+    )
+    c3_id = sdb_e2e.submit_review("YMS-C3-MATCH", decision="confirmed")["case_id"]
+
+    # Seed one matching Edge-Ring pitfall on ETCH-03 CH-B and one unrelated Center pitfall on ETCH-02 CH-A
+    sdb_e2e.save_analysis(
+        analysis_id="YMS-PF-MATCH87",
+        wafer_id="LOT-202612-01-W02",
+        lot_id="LOT-202612-01",
+        vision_route="onnx_only",
+        final_pattern="Edge-Ring",
+        yield_pct=81.0,
+        status="pending_review",
+        report={
+            "defect_pattern": "Edge-Ring",
+            "executive_summary": "误将 ETCH-03 CH-B 直接停机未查 FDC",
+            "root_cause_hypotheses": [
+                {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": "CH-B", "confidence": 0.88, "rationale": "r", "evidence_ids": ["STAT-01"]}
+            ],
+            "cited_evidence_ids": ["STAT-01"],
+        },
+        trace=[],
+        usage={},
+    )
+    sdb_e2e.submit_review(
+        "YMS-PF-MATCH87",
+        decision="rejected",
+        rejection_reason="证据不足",
+        reviewer_note="停机前务必核查 FDC BCl3 流量波形",
+    )
+
+    sdb_e2e.save_analysis(
+        analysis_id="YMS-PF-UNREL87",
+        wafer_id="LOT-202612-02-W01",
+        lot_id="LOT-202612-02",
+        vision_route="onnx_only",
+        final_pattern="Center",
+        yield_pct=83.0,
+        status="pending_review",
+        report={
+            "defect_pattern": "Center",
+            "executive_summary": "误判 ETCH-02 CH-A",
+            "root_cause_hypotheses": [
+                {"step_id": "ETCH_MAIN", "tool_id": "ETCH-02", "chamber_id": "CH-A", "confidence": 0.85, "rationale": "r", "evidence_ids": ["STAT-01"]}
+            ],
+            "cited_evidence_ids": ["STAT-01"],
+        },
+        trace=[],
+        usage={},
+    )
+    sdb_e2e.submit_review("YMS-PF-UNREL87", decision="rejected", rejection_reason="视觉误判")
+
+    offline_cfg = SimpleNamespace(
+        deepseek_api_key="",
+        deepseek_base_url="https://example.invalid/v1",
+        deepseek_model="deepseek-chat",
+        vlm_api_key="",
+        vlm_base_url="https://example.invalid/v1",
+        vlm_model="glm-4v-flash",
+        vision_vlm_enabled=False,
+        vision_vlm_confidence_threshold=0.78,
+        vision_vlm_margin_threshold=0.18,
+        onnx_model_path=BASE_DIR / "models" / "wafer_classifier.onnx",
+        duckdb_path=BASE_DIR / "data" / "yms_analytics.duckdb",
+        sqlite_path=db_path,
+        registry_path=BASE_DIR / "config" / "agent_registry.json",
+        fdc_base_url="http://127.0.0.1:8001",
+        fdc_admin_api_key="",
+        max_daily_llm_calls=50,
+        max_daily_vlm_calls=50,
+        normal_yield_fast_pass_threshold=96.0,
+        max_agent_steps=3,
+    )
+
+    async def _run_offline() -> list[dict]:
+        out = []
+        async for ev in graph_mod.stream_yms_analysis(
+            wafer_map=wafer_map,
+            wafer_id=rec["wafer_id"],
+            lot_id=rec["lot_id"],
+            force_deep=True,
+            settings=offline_cfg,
+            duckdb_store=ddb,
+            sqlite_store=sdb_e2e,
+        ):
+            out.append(ev)
+        return out
+
+    evts = asyncio.run(_run_offline())
+    done_data = next(e["data"] for e in evts if e["event"] == "done")
+    aid_fb = done_data["analysis_id"]
+    rep_fb = done_data["report"]
+
+    # Tool-matched verified case (ETCH-03 CH-B) and matching PITFALL-* are surfaced cleanly
+    assert c3_id in rep_fb["cited_evidence_ids"]
+    assert "PITFALL-PF-MATCH87" in rep_fb["cited_evidence_ids"]
+    assert "PITFALL-PF-UNREL87" not in rep_fb["cited_evidence_ids"]
+    assert all(
+        all(not eid.startswith("PITFALL-") for eid in h["evidence_ids"])
+        for h in rep_fb["root_cause_hypotheses"]
+    )
+    assert "PITFALL-PF-MATCH87" in rep_fb["eight_d_draft"]["d4_root_cause"]
+    assert any("PITFALL-PF-MATCH87" in item for item in rep_fb["eight_d_draft"]["d3_containment"])
+    assert "PITFALL-PF-MATCH87" in done_data["evidence_catalog"]
+
+    # Read-back via HTTP API, 8D Markdown export, and followup context builder
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _c=None: sdb_e2e)
+    client = TestClient(app)
+    read_fb = client.get(f"/api/yms/analyses/{aid_fb}").json()
+    assert read_fb["analysis_id"] == aid_fb
+    assert any(t.get("node") == "pitfall_guard" for t in read_fb["trace"])
+    assert any(t.get("node") == "fallback_knowledge" for t in read_fb["trace"])
+
+    md_resp = client.get(f"/api/yms/analyses/{aid_fb}/report.md")
+    assert md_resp.status_code == 200
+    assert "PITFALL-PF-MATCH87" in md_resp.text
+
+    fu_ctx = json.loads(main_mod._build_followup_context(read_fb))
+    pf_list = fu_ctx["evidence_trace"].get("rejected_pitfalls") or []
+    assert any(p.get("evidence_id") == "PITFALL-PF-MATCH87" for p in pf_list)
+    assert all(p.get("evidence_id") != "PITFALL-PF-UNREL87" for p in pf_list)
+
+
+
 
 
 

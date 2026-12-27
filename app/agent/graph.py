@@ -506,15 +506,67 @@ async def stream_yms_analysis(
     for s in commonality.get("suspects") or []:
         executor.register_evidence(str(s["evidence_id"]), s)
 
-    # Pre-fetch KB solely for deterministic fallback (do NOT pre-register onto executor so LLM cannot cite uncalled KB-*)
+    wafer_visited_entities: set[tuple[str, str, str]] = {
+        ent
+        for r in wafer_routing
+        if isinstance(r, dict)
+        for ent in (_extract_entity_tuple(r),)
+        if ent is not None
+    }
+    raw_top_suspects = (commonality.get("suspects") or [])[:4]
+    top_suspects: list[dict[str, Any]] = []
+    for s in raw_top_suspects:
+        if not isinstance(s, dict):
+            continue
+        s_copy = dict(s)
+        if wafer_visited_entities:
+            ent = _extract_entity_tuple(s_copy)
+            s_copy["wafer_visited"] = bool(ent and ent in wafer_visited_entities)
+        top_suspects.append(s_copy)
+    sig_suspects = [s for s in top_suspects if s.get("is_significant")]
+    visited_suspects = [s for s in top_suspects if s.get("wafer_visited")] if wafer_visited_entities else []
+    visited_sig_suspects = [s for s in sig_suspects if s.get("wafer_visited")] if wafer_visited_entities else []
+
+    pitfall_suspects = (visited_sig_suspects or visited_suspects or top_suspects)[:2]
+    suspect_query_parts = [final_pattern]
+    for s in pitfall_suspects:
+        for fk in ("tool_id", "chamber_id"):
+            val = str(s.get(fk) or "").strip()
+            if val:
+                suspect_query_parts.append(val)
+    suspect_query_text = " ".join(p for p in suspect_query_parts if p).strip()
+
+    # Pre-fetch tool-aware KB/cases solely for deterministic fallback (do NOT pre-register onto executor so LLM cannot cite uncalled KB-*)
     kb_docs = await asyncio.to_thread(
         search_knowledge_and_cases,
-        query=final_pattern,
+        query=suspect_query_text or final_pattern,
         defect_type=final_pattern,
         sqlite_store=sdb,
         top_k=3,
         include_pitfalls=False,
     )
+
+    # Proactively retrieve human-rejected pitfall warnings for BOTH LLM reasoning and deterministic fallback
+    matched_pitfalls = await asyncio.to_thread(
+        search_rejected_pitfalls,
+        query=suspect_query_text or final_pattern,
+        defect_type=final_pattern,
+        sqlite_store=sdb,
+        top_k=2,
+    )
+    compact_pitfalls: list[dict[str, Any]] = []
+    if matched_pitfalls:
+        for p in matched_pitfalls:
+            eid = str(p.get("evidence_id") or "").strip()
+            if eid:
+                executor.register_evidence(eid, p)
+        compact_pitfalls = compact_documents_for_llm(
+            matched_pitfalls,
+            max_positive=0,
+            max_pitfalls=2,
+            max_mechanism_chars=200,
+        )
+        trace.append({"node": "pitfall_guard", "data": {"pitfalls": compact_pitfalls}})
 
     # --- Node 4: Bounded Investigator Agent (DeepSeek + Read-Only Tools) ---
     verified_dict: dict[str, Any] | None = None
@@ -527,26 +579,6 @@ async def stream_yms_analysis(
     else:
         yield {"event": "stage", "data": {"analysis_id": analysis_id, "node": "investigator_agent", "message": f"DeepSeek Agent ({cfg.deepseek_model}) 正在自主调用只读 SQL 与知识工具求证..."}}
         fdc_bridge_targets = list_fdc_bridge_targets(settings=cfg)
-        wafer_visited_entities: set[tuple[str, str, str]] = {
-            ent
-            for r in wafer_routing
-            if isinstance(r, dict)
-            for ent in (_extract_entity_tuple(r),)
-            if ent is not None
-        }
-        raw_top_suspects = (commonality.get("suspects") or [])[:4]
-        top_suspects: list[dict[str, Any]] = []
-        for s in raw_top_suspects:
-            if not isinstance(s, dict):
-                continue
-            s_copy = dict(s)
-            if wafer_visited_entities:
-                ent = _extract_entity_tuple(s_copy)
-                s_copy["wafer_visited"] = bool(ent and ent in wafer_visited_entities)
-            top_suspects.append(s_copy)
-        sig_suspects = [s for s in top_suspects if s.get("is_significant")]
-        visited_suspects = [s for s in top_suspects if s.get("wafer_visited")] if wafer_visited_entities else []
-        visited_sig_suspects = [s for s in sig_suspects if s.get("wafer_visited")] if wafer_visited_entities else []
         if wafer_visited_entities:
             bridge_candidates = visited_sig_suspects or visited_suspects[:2] or sig_suspects or top_suspects[:2]
         else:
@@ -574,35 +606,6 @@ async def stream_yms_analysis(
                 matched_fdc_bridges.append(bridge_entry)
         if wafer_visited_entities and len(matched_fdc_bridges) > 1:
             matched_fdc_bridges.sort(key=lambda b: (not b.get("wafer_visited", False), not b.get("is_significant", False)))
-
-        # Proactively inject human-rejected pitfall warnings into initial context so negative feedback never depends on optional tool calls
-        pitfall_suspects = (visited_sig_suspects or visited_suspects or top_suspects)[:2]
-        pitfall_query_parts = [final_pattern]
-        for s in pitfall_suspects:
-            for fk in ("tool_id", "chamber_id"):
-                val = str(s.get(fk) or "").strip()
-                if val:
-                    pitfall_query_parts.append(val)
-        matched_pitfalls = await asyncio.to_thread(
-            search_rejected_pitfalls,
-            query=" ".join(p for p in pitfall_query_parts if p).strip(),
-            defect_type=final_pattern,
-            sqlite_store=sdb,
-            top_k=2,
-        )
-        compact_pitfalls: list[dict[str, Any]] = []
-        if matched_pitfalls:
-            for p in matched_pitfalls:
-                eid = str(p.get("evidence_id") or "").strip()
-                if eid:
-                    executor.register_evidence(eid, p)
-            compact_pitfalls = compact_documents_for_llm(
-                matched_pitfalls,
-                max_positive=0,
-                max_pitfalls=2,
-                max_mechanism_chars=200,
-            )
-            trace.append({"node": "pitfall_guard", "data": {"pitfalls": compact_pitfalls}})
 
         user_context = {
             "wafer_id": wafer_id,
@@ -842,6 +845,7 @@ async def stream_yms_analysis(
             vlm_result=vlm_result,
             fallback_reason=fallback_reason or "fallback",
             wafer_routing=wafer_routing,
+            pitfalls=matched_pitfalls,
         )
         if cited_fallback_docs:
             compact_fb_docs = compact_documents_for_llm(
