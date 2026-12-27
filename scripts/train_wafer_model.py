@@ -60,6 +60,8 @@ def load_wm811k_pickle(
                 X_list.append(vec)
                 y_list.append(cls)
 
+    if not X_list:
+        raise ValueError(f"No valid wafer maps found in WM-811K pickle: {pkl_path}")
     return np.vstack(X_list).astype(np.float32), np.array(y_list)
 
 
@@ -74,6 +76,8 @@ def build_synthetic_dataset(samples_per_class: int = 500, seed: int = 42) -> tup
             vec, _ = extract_wafer_features(wm)
             X_list.append(vec)
             y_list.append(cls)
+    if not X_list:
+        raise ValueError(f"No valid wafer maps found in WM-811K pickle: {pkl_path}")
     return np.vstack(X_list).astype(np.float32), np.array(y_list)
 
 
@@ -86,14 +90,16 @@ def train_and_export(
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
 
-    if wm811k_dir and (wm811k_dir / "train.pkl").exists() and (wm811k_dir / "test.pkl").exists():
-        data_source = "real_wm811k(train.pkl->test.pkl)"
-        X_train, y_train = load_wm811k_pickle(wm811k_dir / "train.pkl", max_per_class=samples_per_class, seed=seed)
-        X_val, y_val = load_wm811k_pickle(wm811k_dir / "test.pkl", max_per_class=400, seed=seed + 1)
-    elif wm811k_path and wm811k_path.exists():
+    if wm811k_path is not None:
+        if not wm811k_path.is_file():
+            raise FileNotFoundError(f"WM-811K pickle file not found: {wm811k_path}")
         data_source = f"real_wm811k:{wm811k_path.name}"
         X, y = load_wm811k_pickle(wm811k_path, max_per_class=samples_per_class, seed=seed)
         X_train, X_val, y_train, y_val = train_test_split(X, y, test_size=0.2, random_state=seed, stratify=y)
+    elif wm811k_dir and (wm811k_dir / "train.pkl").is_file() and (wm811k_dir / "test.pkl").is_file():
+        data_source = "real_wm811k(train.pkl->test.pkl)"
+        X_train, y_train = load_wm811k_pickle(wm811k_dir / "train.pkl", max_per_class=samples_per_class, seed=seed)
+        X_val, y_val = load_wm811k_pickle(wm811k_dir / "test.pkl", max_per_class=400, seed=seed + 1)
     else:
         data_source = f"synthetic_wm811k_v1({samples_per_class}/class)"
         X, y = build_synthetic_dataset(samples_per_class=min(samples_per_class, 500), seed=seed)
@@ -152,21 +158,34 @@ def train_and_export(
     return meta
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> dict[str, Any]:
     parser = argparse.ArgumentParser(description="Train and export Wafer Map ONNX classifier.")
-    parser.add_argument("--wm811k-dir", type=str, default=str(BASE_DIR / "data" / "raw" / "wm811k"))
+    parser.add_argument(
+        "--wm811k-dir",
+        type=str,
+        default=None,
+        help="Directory containing train.pkl and test.pkl (defaults to data/raw/wm811k when --wm811k-path is omitted; pass '' to force synthetic).",
+    )
     parser.add_argument("--wm811k-path", type=str, default=None)
     parser.add_argument("--samples-per-class", type=int, default=1500)
     parser.add_argument("--output", type=str, default=str(BASE_DIR / "models" / "wafer_classifier.onnx"))
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+
+    raw_path = (args.wm811k_path or "").strip()
+    resolved_path = Path(raw_path) if raw_path else None
+    if args.wm811k_dir is None:
+        resolved_dir = None if resolved_path is not None else (BASE_DIR / "data" / "raw" / "wm811k")
+    else:
+        resolved_dir = Path(args.wm811k_dir) if args.wm811k_dir.strip() else None
 
     meta = train_and_export(
         output_path=Path(args.output),
-        wm811k_dir=Path(args.wm811k_dir) if args.wm811k_dir else None,
-        wm811k_path=Path(args.wm811k_path) if args.wm811k_path else None,
+        wm811k_dir=resolved_dir,
+        wm811k_path=resolved_path,
         samples_per_class=args.samples_per_class,
     )
     print(json.dumps(meta, ensure_ascii=False, indent=2))
+    return meta
 
 
 if __name__ == "__main__":

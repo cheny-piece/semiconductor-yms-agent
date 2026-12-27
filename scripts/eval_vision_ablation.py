@@ -116,7 +116,10 @@ async def run_vision_ablation(
     onnx_acc = float(np.mean([a == b for a, b in zip(y_true, y_pred_onnx)]))
 
     # Check composite routing rate on composite_wafers & pure VLM live sample
+    vlm_live_enabled = bool(cfg.vision_vlm_enabled and cfg.vlm_api_key)
     comp_routed = 0
+    comp_vlm_attempted = 0
+    comp_vlm_checked = 0
     comp_vlm_detected = 0
     comp_vlm_latencies: list[float] = []
     comp_vlm_tokens = 0
@@ -125,14 +128,16 @@ async def run_vision_ablation(
     vlm_pure_tokens = 0
     vlm_tested = 0
     try:
-        for idx, (wm, primary, secondary) in enumerate(composite_wafers):
+        for wm, primary, secondary in composite_wafers:
             pred = clf.predict(wm, settings=cfg)
             if pred.needs_vlm_review:
                 comp_routed += 1
-                if idx < 4 and cfg.vlm_api_key:
-                    # Run live VLM review on subset to keep eval fast and polite to free rate limits
+                if vlm_live_enabled and comp_vlm_attempted < 4:
+                    # Run live VLM review on up to 4 routed composite wafers to keep eval fast and polite to free rate limits
+                    comp_vlm_attempted += 1
                     v_res = await review_wafer_with_vlm(wm, pred, settings=cfg)
                     if v_res.get("route") == "vlm_reviewed":
+                        comp_vlm_checked += 1
                         comp_vlm_latencies.append(float(v_res.get("latency_ms", 0.0)))
                         comp_vlm_tokens += int((v_res.get("usage") or {}).get("total_tokens") or 0)
                         if v_res.get("is_composite"):
@@ -140,7 +145,7 @@ async def run_vision_ablation(
                     await asyncio.sleep(0.5)
 
         # --- Strategy B: Pure VLM live sample (1 per class = 9 wafers) ---
-        if cfg.vlm_api_key and vlm_live_sample_size > 0:
+        if vlm_live_enabled and vlm_live_sample_size > 0:
             neutral_pred = _build_neutral_vlm_prediction()
             for wm, cls in _select_one_wafer_per_class(single_wafers, vlm_live_sample_size):
                 v_res = await review_wafer_with_vlm(wm, neutral_pred, settings=cfg)
@@ -155,10 +160,16 @@ async def run_vision_ablation(
         await close_shared_async_clients()
 
     total_wafers = len(single_wafers) + len(composite_wafers)
-    overall_routing_rate = (routed_single + comp_routed) / float(total_wafers)
+    overall_routing_rate = (routed_single + comp_routed) / float(total_wafers) if total_wafers else 0.0
     avg_vlm_ms = float(np.mean(vlm_pure_latencies)) if vlm_pure_latencies else 1800.0
-    avg_onnx_ms = float(np.mean(onnx_latencies))
+    avg_onnx_ms = float(np.mean(onnx_latencies)) if onnx_latencies else 0.0
     hybrid_expected_ms = avg_onnx_ms + overall_routing_rate * avg_vlm_ms
+    if vlm_live_enabled:
+        pure_vlm_model_label = cfg.vlm_model
+    elif cfg.vlm_api_key and not cfg.vision_vlm_enabled:
+        pure_vlm_model_label = "disabled"
+    else:
+        pure_vlm_model_label = "not_configured"
 
     report = {
         "eval_name": "L1_vision_ablation",
@@ -171,13 +182,13 @@ async def run_vision_ablation(
         "onnx_only": {
             "macro_f1": round(onnx_macro_f1, 4),
             "accuracy": round(onnx_acc, 4),
-            "p50_latency_ms": round(float(np.percentile(onnx_latencies, 50)), 2),
-            "p95_latency_ms": round(float(np.percentile(onnx_latencies, 95)), 2),
+            "p50_latency_ms": round(float(np.percentile(onnx_latencies, 50)), 2) if onnx_latencies else 0.0,
+            "p95_latency_ms": round(float(np.percentile(onnx_latencies, 95)), 2) if onnx_latencies else 0.0,
             "vlm_calls_per_100_wafers": 0,
             "composite_detection_capability": "single_label_only",
         },
         "pure_vlm_live_sample": {
-            "model": cfg.vlm_model if cfg.vlm_api_key else "not_configured",
+            "model": pure_vlm_model_label,
             "tested_wafers": vlm_tested,
             "accuracy": round(vlm_pure_correct / vlm_tested, 4) if vlm_tested else None,
             "avg_latency_ms": round(avg_vlm_ms, 1) if vlm_tested else None,
@@ -185,13 +196,13 @@ async def run_vision_ablation(
             "vlm_calls_per_100_wafers": 100,
         },
         "hybrid_onnx_plus_vlm": {
-            "single_defect_routing_rate": round(routed_single / len(single_wafers), 4),
-            "composite_trigger_rate": round(comp_routed / len(composite_wafers), 4),
+            "single_defect_routing_rate": round(routed_single / len(single_wafers), 4) if single_wafers else 0.0,
+            "composite_trigger_rate": round(comp_routed / len(composite_wafers), 4) if composite_wafers else 0.0,
             "overall_vlm_routing_rate": round(overall_routing_rate, 4),
             "vlm_call_reduction_pct": round((1.0 - overall_routing_rate) * 100.0, 1),
             "expected_avg_latency_ms": round(hybrid_expected_ms, 1),
             "latency_reduction_vs_pure_vlm_pct": round((1.0 - hybrid_expected_ms / max(avg_vlm_ms, 1.0)) * 100.0, 1),
-            "composite_live_vlm_checked": min(4, comp_routed) if cfg.vlm_api_key else 0,
+            "composite_live_vlm_checked": comp_vlm_checked,
             "composite_live_vlm_confirmed": comp_vlm_detected,
         },
     }

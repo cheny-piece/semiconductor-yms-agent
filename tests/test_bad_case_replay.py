@@ -1133,4 +1133,210 @@ def test_round83_p1_30_bad_case_replay_zero_byte_and_corrupt_duckdb_no_n_plus_1(
     assert body_healthy["replayed_with_duckdb"] >= 1
 
 
+def test_round95_p2_23_corrupt_onnx_resilience_and_composite_pattern_changed(tmp_path, monkeypatch) -> None:
+    """Round 95 (YMS-P2-23): corrupt/0-byte ONNX never 500s & composite pattern_changed matches ground-truth semantics."""
+    from app.agent import bad_case_replay as replay_mod
+    from app.vision.onnx_infer import VisionPrediction, WaferOnnxClassifier
+
+    # 1. Unit Happy / Boundary / Negative for _has_pattern_changed
+    assert replay_mod._has_pattern_changed("Edge-Ring", "Edge-Ring") is False
+    assert replay_mod._has_pattern_changed("Edge-Ring", " edge-ring ") is False
+    assert replay_mod._has_pattern_changed("Edge-Ring", "Scratch") is True
+    # Composite original patterns: matching any constituent component is NOT a pattern change
+    assert replay_mod._has_pattern_changed("Edge-Ring", "Edge-Ring+Scratch") is False
+    assert replay_mod._has_pattern_changed("Scratch", " Edge-Ring + Scratch ") is False
+    assert replay_mod._has_pattern_changed("edge-ring", "Edge-Ring+Scratch") is False
+    # Composite mismatch & partial substring trap MUST count as changed
+    assert replay_mod._has_pattern_changed("Random", "Edge-Ring+Scratch") is True
+    assert replay_mod._has_pattern_changed("none", "Edge-Ring+Scratch") is True
+    assert replay_mod._has_pattern_changed("Loc", "Edge-Loc+Scratch") is True
+    assert replay_mod._has_pattern_changed("Edge", "Edge-Ring+Scratch") is True
+    # Empty / separator-only boundaries never falsely claim a pattern change
+    assert replay_mod._has_pattern_changed("Edge-Ring", "") is False
+    assert replay_mod._has_pattern_changed("Edge-Ring", " + ") is False
+    assert replay_mod._has_pattern_changed("Edge-Ring", None) is False
+    assert replay_mod._has_pattern_changed("", "Edge-Ring+Scratch") is False
+    assert replay_mod._has_pattern_changed(None, "Edge-Ring") is False
+
+    # 2. Controlled replay batch: composite pattern_changed & onnx_matches_truth stay strictly aligned
+    class _FixedLabelClf:
+        def __init__(self, labels: list[str]) -> None:
+            self._labels = list(labels)
+            self._idx = 0
+
+        def predict(self, _wm, settings=None):
+            lbl = self._labels[self._idx]
+            self._idx += 1
+            return VisionPrediction(
+                top1_label=lbl,
+                top1_prob=0.84,
+                top2_label="Scratch" if lbl != "Scratch" else "Edge-Ring",
+                top2_prob=0.11,
+                margin=0.73,
+                probabilities={lbl: 0.84},
+                needs_vlm_review=True,
+                vlm_trigger_reasons=["composite_suspected"],
+                inference_ms=1.0,
+                feature_summary={},
+                feature_vector=[0.0] * 28,
+            )
+
+    class _CompBatchDuckDB:
+        db_path = None
+        _records = {
+            "W-1": {"wafer_id": "W-1", "yield_pct": 72.0, "true_pattern": "Edge-Ring+Scratch", "wafer_map": [[1, 2], [2, 1]]},
+            "W-2": {"wafer_id": "W-2", "yield_pct": 74.0, "true_pattern": "Edge-Ring+Scratch", "wafer_map": [[1, 2], [2, 1]]},
+            "W-3": {"wafer_id": "W-3", "yield_pct": 75.0, "true_pattern": "Edge-Ring+Scratch", "wafer_map": [[1, 2], [2, 1]]},
+            "W-4": {"wafer_id": "W-4", "yield_pct": 78.0, "true_pattern": "Edge-Loc+Scratch", "wafer_map": [[1, 2], [2, 1]]},
+            "W-5": {"wafer_id": "W-5", "yield_pct": 80.0, "true_pattern": "Edge-Ring", "wafer_map": [[1, 2], [2, 1]]},
+        }
+
+        def get_wafer_records_batch(self, wafer_ids: list[str]):
+            return {wid: self._records.get(wid) for wid in wafer_ids}
+
+    sdb_unit = YmsSqliteStore(tmp_path / "r95_unit.db")
+    stub_clf = _FixedLabelClf(["Edge-Ring", "Scratch", "Random", "Loc", "Edge-Ring"])
+    monkeypatch.setattr(WaferOnnxClassifier, "get_instance", classmethod(lambda _cls, _cfg=None: stub_clf))
+
+    batch_res = replay_mod.run_bad_case_replay(
+        sdb_unit,
+        _CompBatchDuckDB(),  # type: ignore[arg-type]
+        get_settings(),
+        bad_cases=[
+            {"analysis_id": "P-1", "wafer_id": "W-1", "lot_id": "CUSTOM_UPLOAD", "predicted_pattern": "Edge-Ring+Scratch"},
+            {"analysis_id": "P-2", "wafer_id": "W-2", "lot_id": "CUSTOM_UPLOAD", "predicted_pattern": " Edge-Ring + Scratch "},
+            {"analysis_id": "P-3", "wafer_id": "W-3", "lot_id": "CUSTOM_UPLOAD", "predicted_pattern": "Edge-Ring+Scratch"},
+            {"analysis_id": "P-4", "wafer_id": "W-4", "lot_id": "CUSTOM_UPLOAD", "predicted_pattern": "Edge-Loc+Scratch"},
+            {"analysis_id": "P-5", "wafer_id": "W-5", "lot_id": "CUSTOM_UPLOAD", "predicted_pattern": " + "},
+        ],
+        limit=10,
+    )
+    by_id = {it["analysis_id"]: it for it in batch_res["items"]}
+    assert by_id["P-1"]["pattern_changed"] is False and by_id["P-1"]["onnx_matches_truth"] is True
+    assert by_id["P-2"]["pattern_changed"] is False and by_id["P-2"]["onnx_matches_truth"] is True
+    assert by_id["P-3"]["pattern_changed"] is True and by_id["P-3"]["onnx_matches_truth"] is False
+    assert by_id["P-4"]["pattern_changed"] is True and by_id["P-4"]["onnx_matches_truth"] is False
+    assert by_id["P-5"]["pattern_changed"] is False and by_id["P-5"]["onnx_matches_truth"] is True
+    assert batch_res["pattern_changed_count"] == 2
+    json.dumps(batch_res, allow_nan=False)
+
+    # 3. Runtime predict() raising an ONNX-style custom Exception (not RuntimeError) degrades cleanly per wafer
+    class _OrtStyleError(Exception):
+        pass
+
+    class _CrashingPredictClf:
+        def predict(self, _wm, settings=None):
+            raise _OrtStyleError("simulated onnxruntime InvalidArgument")
+
+    monkeypatch.setattr(WaferOnnxClassifier, "get_instance", classmethod(lambda _cls, _cfg=None: _CrashingPredictClf()))
+    crash_res = replay_mod.run_bad_case_replay(
+        sdb_unit,
+        _CompBatchDuckDB(),  # type: ignore[arg-type]
+        get_settings(),
+        bad_cases=[{"analysis_id": "E-1", "wafer_id": "W-1", "lot_id": "CUSTOM_UPLOAD", "predicted_pattern": "Edge-Ring"}],
+        limit=5,
+    )
+    assert crash_res["onnx_available"] is True
+    assert crash_res["replayed_with_duckdb"] == 0
+    assert crash_res["skipped_missing_wafer"] == 1
+
+    # 4. Real 0-byte & corrupted ONNX files degrade cleanly (both empty & populated replay + FastAPI HTTP 200)
+    monkeypatch.undo()
+    real_ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    db_corrupt = tmp_path / "r95_corrupt_onnx.db"
+    sdb_corrupt = YmsSqliteStore(db_corrupt)
+    _seed_rejected_analysis(
+        sdb_corrupt,
+        analysis_id="YMS-R95-CORRUPT-1",
+        wafer_id="LOT-202612-01-W01",
+        lot_id="LOT-202612-01",
+        predicted_pattern="Scratch",
+        step_id="CMP_POLISH",
+        tool_id="CMP-01",
+        chamber_id="PLATEN-2",
+        reason="视觉误判",
+        note="实为 Edge-Ring",
+    )
+
+    zero_onnx = tmp_path / "zero_model.onnx"
+    zero_onnx.write_bytes(b"")
+    corrupt_onnx = tmp_path / "corrupt_model.onnx"
+    corrupt_onnx.write_bytes(b"not-a-valid-onnx-protobuf-payload" * 16)
+
+    for bad_onnx_path in (zero_onnx, corrupt_onnx):
+        bad_cfg = replace(get_settings(), sqlite_path=db_corrupt, onnx_model_path=bad_onnx_path)
+        empty_res = replay_mod.run_bad_case_replay(sdb_corrupt, real_ddb, bad_cfg, bad_cases=[], limit=10)
+        assert empty_res["onnx_available"] is False
+        assert empty_res["total_bad_cases"] == 0
+
+        pop_res = replay_mod.run_bad_case_replay(sdb_corrupt, real_ddb, bad_cfg, limit=10)
+        assert pop_res["onnx_available"] is False
+        assert pop_res["duckdb_available"] is True
+        assert pop_res["total_bad_cases"] == 1
+        assert pop_res["replayed_with_duckdb"] == 0
+        assert pop_res["skipped_missing_wafer"] == 1
+        assert pop_res["pitfall_injected_count"] == 1
+        item0 = pop_res["items"][0]
+        assert item0["replay_top_suspect"]["tool_id"] == "ETCH-03"
+        assert item0["replay_top_suspect"]["chamber_id"] == "CH-B"
+        json.dumps(pop_res, allow_nan=False)
+
+    # Write -> Read-Back via FastAPI with corrupt ONNX (must return HTTP 200, never 500)
+    corrupt_api_cfg = replace(get_settings(), sqlite_path=db_corrupt, onnx_model_path=corrupt_onnx)
+    monkeypatch.setattr(main_mod, "get_settings", lambda: corrupt_api_cfg)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _c=None: sdb_corrupt)
+    monkeypatch.setattr(main_mod.YmsDuckDBStore, "from_settings", lambda _c=None: real_ddb)
+
+    client = TestClient(app)
+    lot05_wafers = real_ddb.list_wafers("LOT-202612-05")
+    comp_wafer = next(w for w in lot05_wafers if "+" in str(w.get("true_pattern") or ""))
+    comp_wid = comp_wafer["wafer_id"]
+    comp_truth = str(comp_wafer["true_pattern"])
+
+    sdb_corrupt.save_analysis(
+        analysis_id="YMS-R95-COMP-API",
+        wafer_id=comp_wid,
+        lot_id="LOT-202612-05",
+        vision_route="vlm_reviewed",
+        final_pattern=comp_truth,
+        yield_pct=73.0,
+        status="pending_review",
+        report={
+            "defect_pattern": comp_truth,
+            "is_composite": True,
+            "severity": "critical",
+            "executive_summary": "复合缺陷测试样本",
+            "root_cause_hypotheses": [],
+            "cited_evidence_ids": ["ONNX-01"],
+        },
+        trace=[],
+        usage={},
+    )
+    assert client.post(
+        "/api/yms/analyses/YMS-R95-COMP-API/review",
+        json={"decision": "rejected", "rejection_reason": "工艺建议不准确"},
+    ).status_code == 200
+
+    corrupt_http = client.get("/api/yms/analyses/bad-cases/replay?limit=10")
+    assert corrupt_http.status_code == 200
+    corrupt_body = corrupt_http.json()
+    assert corrupt_body["onnx_available"] is False
+    assert corrupt_body["total_bad_cases"] == 2
+    assert any(it["analysis_id"] == "YMS-R95-COMP-API" for it in corrupt_body["items"])
+
+    # Healthy ONNX read-back: composite original_pattern == true_pattern -> pattern_changed strictly mirrors (not onnx_matches_truth)
+    healthy_api_cfg = replace(get_settings(), sqlite_path=db_corrupt)
+    monkeypatch.setattr(main_mod, "get_settings", lambda: healthy_api_cfg)
+    healthy_http = client.get("/api/yms/analyses/bad-cases/replay?limit=10")
+    assert healthy_http.status_code == 200
+    healthy_body = healthy_http.json()
+    assert healthy_body["onnx_available"] is True
+    comp_item = next(it for it in healthy_body["items"] if it["analysis_id"] == "YMS-R95-COMP-API")
+    assert comp_item["original_pattern"] == comp_truth
+    assert comp_item["true_pattern"] == comp_truth
+    assert comp_item["truth_is_composite"] is True
+    assert comp_item["pattern_changed"] is (not comp_item["onnx_matches_truth"])
+
+
+
 

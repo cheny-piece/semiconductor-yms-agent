@@ -66,6 +66,43 @@ def _onnx_matches_ground_truth(replay_pattern: str | None, true_pattern: str | N
     return matched, truth_is_composite
 
 
+def _has_pattern_changed(replay_pattern: str | None, orig_pattern: str | None) -> bool:
+    """Compare single-label ONNX replay prediction against original single or composite ('A+B') pattern.
+
+    Mirrors `_onnx_matches_ground_truth` component semantics so composite originals ('Edge-Ring+Scratch')
+    are not falsely flagged as changed when single-label ONNX reproduces a constituent component:
+    - Empty or separator-only original/replay pattern -> False.
+    - Single original pattern: changed iff replay differs case-insensitively.
+    - Composite original pattern: changed iff replay matches NONE of the constituent components
+      (never partial substrings like 'Loc' matching 'Edge-Loc').
+    """
+    orig_components = _split_pattern_components(orig_pattern)
+    if not orig_components:
+        return False
+    pred_clean = str(replay_pattern or "").strip()
+    if not pred_clean:
+        return False
+    pred_lower = pred_clean.lower()
+    return not any(pred_lower == comp.lower() for comp in orig_components)
+
+
+def _load_onnx_classifier_safe(cfg: Settings) -> tuple[WaferOnnxClassifier | None, bool]:
+    """Safely load/probe the ONNX classifier, degrading cleanly on missing, 0-byte, or corrupted models."""
+    model_path = getattr(cfg, "onnx_model_path", None)
+    if model_path is not None:
+        try:
+            p = Path(model_path)
+            if not p.is_file() or p.stat().st_size <= 0:
+                return None, False
+        except OSError:
+            return None, False
+    try:
+        clf = WaferOnnxClassifier.get_instance(cfg)
+        return clf, clf is not None
+    except Exception:
+        return None, False
+
+
 def _format_suspect_entry(suspect: dict[str, Any]) -> dict[str, Any]:
     """Serialize one commonality suspect cleanly for bad-case replay output."""
     entry: dict[str, Any] = {
@@ -154,13 +191,7 @@ def run_bad_case_replay(
     )
     cases = [bc for bc in raw_cases if isinstance(bc, dict)]
 
-    clf: WaferOnnxClassifier | None = None
-    if cases:
-        try:
-            clf = WaferOnnxClassifier.get_instance(cfg)
-        except FileNotFoundError:
-            clf = None
-    onnx_available = clf is not None if cases else cfg.onnx_model_path.exists()
+    clf, onnx_available = _load_onnx_classifier_safe(cfg)
     unique_wids = list(
         dict.fromkeys(str(bc.get("wafer_id") or "").strip() for bc in cases if str(bc.get("wafer_id") or "").strip())
     )
@@ -258,7 +289,7 @@ def run_bad_case_replay(
                     wm = np.asarray(raw_map, dtype=np.uint8)
                     pred = clf.predict(wm, settings=cfg)
                     replayed_ok = True
-                except (ValueError, TypeError, RuntimeError):
+                except Exception:
                     replayed_ok = False
                     pred = None
                 wafer_pred_cache[wafer_id] = pred
@@ -270,7 +301,7 @@ def run_bad_case_replay(
                 replay_pattern = pred.top1_label
                 replay_confidence = round(float(pred.top1_prob), 4)
                 needs_vlm_review = bool(pred.needs_vlm_review)
-                pattern_changed = bool(orig_pattern and replay_pattern != orig_pattern)
+                pattern_changed = _has_pattern_changed(replay_pattern, orig_pattern)
                 if pattern_changed:
                     pattern_changed_count += 1
                 onnx_matches_truth, truth_is_composite = _onnx_matches_ground_truth(replay_pattern, true_pattern)

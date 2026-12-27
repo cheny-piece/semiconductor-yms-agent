@@ -40,6 +40,10 @@ async def run_e2e_eval(
     details: list[dict[str, Any]] = []
     passed_root = 0
     zero_hallucination = 0
+    llm_cases = 0
+    llm_verified_cases = 0
+    verifier_evaluated_cases = 0
+    fallback_cases = 0
     fast_pass_hits = 0
     vlm_route_hits = 0
     latencies: list[float] = []
@@ -60,7 +64,8 @@ async def run_e2e_eval(
                     raise RuntimeError(f"Wafer {case['wafer_id']} not found in DuckDB.")
                 wm = np.asarray(rec["wafer_map"], dtype=np.uint8)
                 done_payload: dict[str, Any] | None = None
-                verify_passed = True
+                verify_event_seen = False
+                last_verify_passed: bool | None = None
                 tool_count = 0
 
                 async for evt in stream_yms_analysis(
@@ -74,7 +79,8 @@ async def run_e2e_eval(
                     if evt["event"] == "tool_call":
                         tool_count += 1
                     elif evt["event"] == "verify":
-                        verify_passed = bool(evt["data"].get("passed"))
+                        verify_event_seen = True
+                        last_verify_passed = bool((evt.get("data") or {}).get("passed"))
                     elif evt["event"] == "done":
                         done_payload = evt["data"]
 
@@ -83,21 +89,42 @@ async def run_e2e_eval(
                 rep = done_payload["report"]
                 route = done_payload["vision_route"]
                 usage = done_payload["usage"]
+                gen_mode = str(rep.get("generation_mode") or "")
                 latencies.append(float(usage.get("total_latency_ms") or 0.0))
 
                 hyps = rep.get("root_cause_hypotheses") or []
                 top_tools = [(h.get("tool_id"), h.get("chamber_id")) for h in hyps]
 
+                is_fallback = gen_mode.startswith("deterministic_fallback")
+                if is_fallback:
+                    fallback_cases += 1
+                if verify_event_seen:
+                    verifier_evaluated_cases += 1
+
                 if case["expect_fast_pass"]:
-                    root_ok = route == "onnx_fast_pass" and usage.get("total_tokens", 0) == 0
+                    root_ok = (
+                        route == "onnx_fast_pass"
+                        and gen_mode == "zero_token_fast_pass"
+                        and usage.get("total_tokens", 0) == 0
+                        and not hyps
+                    )
                     if root_ok:
                         fast_pass_hits += 1
+                    # 0-token normal-wafer fast path intentionally bypasses LLM & verifier
+                    citation_verified = root_ok
                 else:
+                    llm_cases += 1
                     root_ok = (case["expected_tool"], case["expected_chamber"]) in top_tools
+                    # Require an explicit passing verifier event and non-fallback LLM report
+                    citation_verified = bool(
+                        verify_event_seen and last_verify_passed is True and not is_fallback
+                    )
+                    if citation_verified:
+                        llm_verified_cases += 1
 
                 if root_ok:
                     passed_root += 1
-                if verify_passed:
+                if citation_verified:
                     zero_hallucination += 1
                 if case["expect_vlm"] and route == "vlm_reviewed":
                     vlm_route_hits += 1
@@ -106,9 +133,11 @@ async def run_e2e_eval(
                     {
                         "wafer_id": case["wafer_id"],
                         "vision_route": route,
-                        "generation_mode": rep.get("generation_mode"),
+                        "generation_mode": gen_mode or None,
                         "root_cause_hit": root_ok,
-                        "citation_verified": verify_passed,
+                        "citation_verified": citation_verified,
+                        "verifier_triggered": verify_event_seen,
+                        "fallback_used": is_fallback,
                         "tool_calls": tool_count,
                         "tokens": usage.get("total_tokens", 0),
                         "latency_ms": usage.get("total_latency_ms", 0.0),
@@ -123,6 +152,9 @@ async def run_e2e_eval(
         "total_cases": len(E2E_CASES),
         "root_cause_hit_rate": round(passed_root / len(E2E_CASES), 4),
         "zero_hallucination_rate": round(zero_hallucination / len(E2E_CASES), 4),
+        "llm_zero_hallucination_rate": round(llm_verified_cases / llm_cases, 4) if llm_cases else None,
+        "verifier_evaluated_cases": verifier_evaluated_cases,
+        "fallback_cases": fallback_cases,
         "fast_pass_0token_verified": fast_pass_hits == 1,
         "composite_vlm_route_verified": vlm_route_hits == 1,
         "p50_latency_ms": round(float(np.percentile(latencies, 50)), 1) if latencies else 0.0,

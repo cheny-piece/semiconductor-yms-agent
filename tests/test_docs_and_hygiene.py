@@ -1128,3 +1128,362 @@ def test_round86_p2_22_sql_guard_hygiene_adversarial_eval_suite_and_readme_sync(
     assert sql_bench["security_guard"]["leaked_queries"] == []
 
 
+def test_round95_p2_23_eval_e2e_vision_ablation_and_train_wafer_model_precedence(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Round 95 (YMS-P2-23): honest eval_e2e zero_hallucination_rate, eval_vision_ablation VLM gating/counting, and train_wafer_model --wm811k-path precedence."""
+    import asyncio
+    from dataclasses import replace
+    import numpy as np
+    import pandas as pd
+    import pytest
+
+    from app.config import get_settings
+    from app.vision.features import DEFECT_CLASSES
+    from app.vision.onnx_infer import VisionPrediction, WaferOnnxClassifier
+    from app.vision.synthetic import generate_synthetic_wafer
+    from scripts import eval_e2e, eval_vision_ablation, train_wafer_model
+
+    async def _noop_async() -> None:
+        return None
+
+    monkeypatch.setattr(eval_e2e, "close_shared_async_clients", _noop_async)
+    monkeypatch.setattr(eval_e2e, "close_shared_sync_client", lambda: None)
+    monkeypatch.setattr(eval_vision_ablation, "close_shared_async_clients", _noop_async)
+
+    base_cfg = replace(
+        get_settings(),
+        sqlite_path=tmp_path / "untouched_prod.db",
+        deepseek_api_key="",
+        vlm_api_key="",
+        vision_vlm_enabled=False,
+    )
+
+    # --- 1. scripts/eval_e2e.py: never falsely report zero_hallucination_rate=1.0 on fallback / unverified runs ---
+    # 1a. Offline / deterministic_fallback (no verify events emitted)
+    async def _stream_offline_fallback(**kwargs):
+        wid = kwargs["wafer_id"]
+        if wid == "LOT-202612-06-W01":
+            yield {
+                "event": "done",
+                "data": {
+                    "vision_route": "onnx_fast_pass",
+                    "report": {
+                        "generation_mode": "zero_token_fast_pass",
+                        "root_cause_hypotheses": [],
+                    },
+                    "usage": {"total_tokens": 0, "total_latency_ms": 2.0},
+                },
+            }
+            return
+        yield {
+            "event": "done",
+            "data": {
+                "vision_route": "onnx_only",
+                "report": {
+                    "generation_mode": "deterministic_fallback:no_deepseek_api_key",
+                    "root_cause_hypotheses": [{"tool_id": "ETCH-03", "chamber_id": "CH-B"}],
+                },
+                "usage": {"total_tokens": 0, "total_latency_ms": 12.0},
+            },
+        }
+
+    monkeypatch.setattr(eval_e2e, "stream_yms_analysis", _stream_offline_fallback)
+    off_rep = asyncio.run(eval_e2e.run_e2e_eval(settings=base_cfg, write_report=False))
+    assert off_rep["total_cases"] == 6
+    assert off_rep["zero_hallucination_rate"] == round(1 / 6, 4)
+    assert off_rep["llm_zero_hallucination_rate"] == 0.0
+    assert off_rep["verifier_evaluated_cases"] == 0
+    assert off_rep["fallback_cases"] == 5
+    assert off_rep["fast_pass_0token_verified"] is True
+    for row in off_rep["details"]:
+        if row["wafer_id"] == "LOT-202612-06-W01":
+            assert row["citation_verified"] is True
+            assert row["fallback_used"] is False
+        else:
+            assert row["citation_verified"] is False
+            assert row["verifier_triggered"] is False
+            assert row["fallback_used"] is True
+
+    # 1b. Mixed live run: retry False->True passes, False->False fallback fails, missing verify fails, failed fast-pass fails
+    async def _stream_mixed_verify(**kwargs):
+        wid = kwargs["wafer_id"]
+        if wid == "LOT-202612-01-W01":
+            # Passes on attempt 1
+            yield {"event": "verify", "data": {"passed": True, "errors": []}}
+            gen = "deepseek_verified:deepseek-chat"
+        elif wid == "LOT-202612-02-W01":
+            # Fails attempt 1, succeeds on retry attempt 2
+            yield {"event": "verify", "data": {"passed": False, "attempt": 1, "errors": ["bad cite"]}}
+            yield {"event": "verify", "data": {"passed": True, "errors": []}}
+            gen = "deepseek_verified:deepseek-chat"
+        elif wid == "LOT-202612-03-W01":
+            # Fails both attempts and falls back
+            yield {"event": "verify", "data": {"passed": False, "attempt": 1, "errors": ["bad cite"]}}
+            yield {"event": "verify", "data": {"passed": False, "attempt": 2, "errors": ["still bad"]}}
+            gen = "deterministic_fallback:verification_failed:still bad"
+        elif wid == "LOT-202612-04-W01":
+            # Negative: non-fallback mode but no verify event ever emitted -> MUST NOT pass
+            gen = "deepseek_verified:deepseek-chat"
+        elif wid == "LOT-202612-05-W01":
+            # Negative: verify passed=True emitted earlier, but report still fell back -> MUST NOT pass
+            yield {"event": "verify", "data": {"passed": True, "errors": []}}
+            gen = "deterministic_fallback:unexpected"
+        else:
+            # LOT-202612-06-W01 expected fast-pass, but mistakenly routed to fallback -> MUST NOT pass
+            yield {
+                "event": "done",
+                "data": {
+                    "vision_route": "onnx_only",
+                    "report": {
+                        "generation_mode": "deterministic_fallback:no_deepseek_api_key",
+                        "root_cause_hypotheses": [],
+                    },
+                    "usage": {"total_tokens": 0, "total_latency_ms": 5.0},
+                },
+            }
+            return
+        yield {
+            "event": "done",
+            "data": {
+                "vision_route": "vlm_reviewed" if wid == "LOT-202612-05-W01" else "onnx_only",
+                "report": {
+                    "generation_mode": gen,
+                    "root_cause_hypotheses": [{"tool_id": "ETCH-03", "chamber_id": "CH-B"}],
+                },
+                "usage": {"total_tokens": 100, "total_latency_ms": 50.0},
+            },
+        }
+
+    monkeypatch.setattr(eval_e2e, "stream_yms_analysis", _stream_mixed_verify)
+    mix_rep = asyncio.run(eval_e2e.run_e2e_eval(settings=base_cfg, write_report=False))
+    mix_by_wid = {d["wafer_id"]: d for d in mix_rep["details"]}
+    assert mix_by_wid["LOT-202612-01-W01"]["citation_verified"] is True
+    assert mix_by_wid["LOT-202612-02-W01"]["citation_verified"] is True
+    assert mix_by_wid["LOT-202612-03-W01"]["citation_verified"] is False
+    assert mix_by_wid["LOT-202612-04-W01"]["citation_verified"] is False
+    assert mix_by_wid["LOT-202612-05-W01"]["citation_verified"] is False
+    assert mix_by_wid["LOT-202612-06-W01"]["citation_verified"] is False
+    assert mix_rep["zero_hallucination_rate"] == round(2 / 6, 4)
+    assert mix_rep["llm_zero_hallucination_rate"] == round(2 / 5, 4)
+    assert mix_rep["verifier_evaluated_cases"] == 4
+    assert mix_rep["fallback_cases"] == 3
+    assert mix_rep["fast_pass_0token_verified"] is False
+
+    # 1c. Happy path + Write -> Read-Back into isolated output_path
+    async def _stream_all_verified(**kwargs):
+        wid = kwargs["wafer_id"]
+        case = next(c for c in eval_e2e.E2E_CASES if c["wafer_id"] == wid)
+        if case["expect_fast_pass"]:
+            yield {
+                "event": "done",
+                "data": {
+                    "vision_route": "onnx_fast_pass",
+                    "report": {"generation_mode": "zero_token_fast_pass", "root_cause_hypotheses": []},
+                    "usage": {"total_tokens": 0, "total_latency_ms": 1.5},
+                },
+            }
+            return
+        yield {"event": "tool_call", "data": {"tool": "run_readonly_sql"}}
+        yield {"event": "verify", "data": {"passed": True, "errors": []}}
+        yield {
+            "event": "done",
+            "data": {
+                "vision_route": "vlm_reviewed" if case["expect_vlm"] else "onnx_only",
+                "report": {
+                    "generation_mode": "deepseek_verified:deepseek-chat",
+                    "root_cause_hypotheses": [
+                        {"tool_id": case["expected_tool"], "chamber_id": case["expected_chamber"]}
+                    ],
+                },
+                "usage": {"total_tokens": 1200, "total_latency_ms": 300.0},
+            },
+        }
+
+    monkeypatch.setattr(eval_e2e, "stream_yms_analysis", _stream_all_verified)
+    e2e_out = tmp_path / "reports" / "eval_e2e_out.json"
+    ok_rep = asyncio.run(eval_e2e.run_e2e_eval(settings=base_cfg, write_report=True, output_path=e2e_out))
+    assert ok_rep["root_cause_hit_rate"] == 1.0
+    assert ok_rep["zero_hallucination_rate"] == 1.0
+    assert ok_rep["llm_zero_hallucination_rate"] == 1.0
+    assert ok_rep["verifier_evaluated_cases"] == 5
+    assert ok_rep["fallback_cases"] == 0
+    assert ok_rep["fast_pass_0token_verified"] is True
+    assert ok_rep["composite_vlm_route_verified"] is True
+    assert json.loads(e2e_out.read_text(encoding="utf-8")) == ok_rep
+
+    # --- 2. scripts/eval_vision_ablation.py: honor vision_vlm_enabled & count actual composite_live_vlm_checked ---
+    monkeypatch.setattr(eval_vision_ablation, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(eval_vision_ablation.asyncio, "sleep", lambda _s: _noop_async())
+
+    # 2a. vision_vlm_enabled=False even with vlm_api_key configured -> ZERO VLM calls, model='disabled', checked=0
+    vlm_disabled_calls = 0
+
+    async def _must_not_call_vlm(*_a, **_kw):
+        nonlocal vlm_disabled_calls
+        vlm_disabled_calls += 1
+        raise AssertionError("review_wafer_with_vlm must not be called when vision_vlm_enabled=False")
+
+    monkeypatch.setattr(eval_vision_ablation, "review_wafer_with_vlm", _must_not_call_vlm)
+    disabled_cfg = replace(base_cfg, vlm_api_key="sk-configured-but-disabled", vision_vlm_enabled=False)
+    vis_disabled = asyncio.run(
+        eval_vision_ablation.run_vision_ablation(
+            samples_per_class=1,
+            composite_samples=6,
+            vlm_live_sample_size=3,
+            settings=disabled_cfg,
+            write_report=False,
+        )
+    )
+    assert vlm_disabled_calls == 0
+    assert vis_disabled["pure_vlm_live_sample"]["model"] == "disabled"
+    assert vis_disabled["pure_vlm_live_sample"]["tested_wafers"] == 0
+    assert vis_disabled["hybrid_onnx_plus_vlm"]["composite_live_vlm_checked"] == 0
+    assert vis_disabled["hybrid_onnx_plus_vlm"]["composite_live_vlm_confirmed"] == 0
+
+    # 2b. Routed composites start at idx>=4 (idx=0..3 NOT routed) AND 2 of 4 live VLM calls fall back -> checked==2 (not 4!)
+    class _LateRoutingStubClf:
+        def __init__(self, single_total: int) -> None:
+            self._single_total = single_total
+            self._seen = 0
+
+        def predict(self, _wm, settings=None):
+            idx = self._seen
+            self._seen += 1
+            if idx < self._single_total:
+                cls = DEFECT_CLASSES[idx % len(DEFECT_CLASSES)]
+                needs_vlm = False
+            else:
+                comp_idx = idx - self._single_total
+                cls = "Edge-Ring"
+                # First 4 composite wafers do NOT route; composite wafers #4..#9 (6 wafers) DO route
+                needs_vlm = comp_idx >= 4
+            return VisionPrediction(
+                top1_label=cls,
+                top1_prob=0.92 if not needs_vlm else 0.55,
+                top2_label="Scratch",
+                top2_prob=0.05 if not needs_vlm else 0.35,
+                margin=0.87 if not needs_vlm else 0.20,
+                probabilities={cls: 0.92 if not needs_vlm else 0.55},
+                needs_vlm_review=needs_vlm,
+                vlm_trigger_reasons=["composite_pattern"] if needs_vlm else [],
+                inference_ms=1.2,
+                feature_summary={},
+                feature_vector=[0.0] * 28,
+            )
+
+    comp_vlm_calls = 0
+    pure_vlm_calls = 0
+
+    async def _stub_live_vlm(_wm, pred, settings=None):
+        nonlocal comp_vlm_calls, pure_vlm_calls
+        if pred.top1_label == "Unknown":
+            pure_vlm_calls += 1
+            return {
+                "route": "vlm_reviewed",
+                "final_label": DEFECT_CLASSES[(pure_vlm_calls - 1) % len(DEFECT_CLASSES)],
+                "latency_ms": 400.0,
+                "usage": {"total_tokens": 250},
+            }
+        comp_vlm_calls += 1
+        # Calls 1 & 3 succeed as vlm_reviewed (only call 1 confirms is_composite=True); calls 2 & 4 fall back
+        if comp_vlm_calls in (1, 3):
+            return {
+                "route": "vlm_reviewed",
+                "final_label": "Edge-Ring",
+                "is_composite": comp_vlm_calls == 1,
+                "latency_ms": 500.0,
+                "usage": {"total_tokens": 300},
+            }
+        return {"route": "text_feature_fallback", "final_label": "Edge-Ring", "is_composite": False}
+
+    monkeypatch.setattr(
+        WaferOnnxClassifier,
+        "get_instance",
+        classmethod(lambda _cls, _cfg=None: _LateRoutingStubClf(single_total=len(DEFECT_CLASSES))),
+    )
+    monkeypatch.setattr(eval_vision_ablation, "review_wafer_with_vlm", _stub_live_vlm)
+
+    enabled_cfg = replace(base_cfg, vlm_api_key="sk-live-test", vision_vlm_enabled=True, vlm_model="glm-4v-flash")
+    vis_out = tmp_path / "reports" / "eval_vision_out.json"
+    vis_live = asyncio.run(
+        eval_vision_ablation.run_vision_ablation(
+            samples_per_class=1,
+            composite_samples=10,
+            vlm_live_sample_size=2,
+            settings=enabled_cfg,
+            write_report=True,
+            output_path=vis_out,
+        )
+    )
+    assert comp_vlm_calls == 4  # capped at 4 routed composites even though idx 0..3 were not routed
+    assert pure_vlm_calls == 2
+    assert vis_live["pure_vlm_live_sample"]["model"] == "glm-4v-flash"
+    assert vis_live["pure_vlm_live_sample"]["tested_wafers"] == 2
+    assert vis_live["hybrid_onnx_plus_vlm"]["composite_trigger_rate"] == 0.6
+    assert vis_live["hybrid_onnx_plus_vlm"]["composite_live_vlm_checked"] == 2
+    assert vis_live["hybrid_onnx_plus_vlm"]["composite_live_vlm_confirmed"] == 1
+    assert json.loads(vis_out.read_text(encoding="utf-8")) == vis_live
+
+    # --- 3. scripts/train_wafer_model.py: --wm811k-path never shadowed by default --wm811k-dir ---
+    monkeypatch.setattr(train_wafer_model, "BASE_DIR", tmp_path)
+    default_dir = tmp_path / "data" / "raw" / "wm811k"
+    default_dir.mkdir(parents=True, exist_ok=True)
+    # Seed valid tiny pickles in both default_dir AND an explicit custom pickle path (>=5/class for 0.2 stratified split)
+    rng = np.random.default_rng(7)
+    tiny_rows = [
+        {"failureType": cls, "waferMap": generate_synthetic_wafer(cls, rng=rng, size=24)}
+        for cls in DEFECT_CLASSES
+        for _ in range(6)
+    ]
+    tiny_df = pd.DataFrame(tiny_rows)
+    tiny_df.to_pickle(default_dir / "train.pkl")
+    tiny_df.to_pickle(default_dir / "test.pkl")
+
+    custom_pkl = tmp_path / "custom_LSWMD.pkl"
+    tiny_df.to_pickle(custom_pkl)
+
+    # 3a. CLI with --wm811k-path while default data/raw/wm811k/{train,test}.pkl exist -> MUST use custom_pkl
+    out_custom = tmp_path / "models" / "custom_from_path.onnx"
+    meta_custom = train_wafer_model.main(
+        ["--wm811k-path", str(custom_pkl), "--samples-per-class", "6", "--output", str(out_custom)]
+    )
+    assert meta_custom["data_source"] == "real_wm811k:custom_LSWMD.pkl"
+    assert out_custom.is_file() and out_custom.stat().st_size > 0
+    assert json.loads(out_custom.with_suffix(".meta.json").read_text(encoding="utf-8")) == meta_custom
+
+    # 3b. Direct train_and_export passing BOTH wm811k_dir and wm811k_path -> wm811k_path wins
+    out_both = tmp_path / "models" / "both_args.onnx"
+    meta_both = train_wafer_model.train_and_export(
+        output_path=out_both,
+        wm811k_dir=default_dir,
+        wm811k_path=custom_pkl,
+        samples_per_class=6,
+    )
+    assert meta_both["data_source"] == "real_wm811k:custom_LSWMD.pkl"
+
+    # 3c. Negative: explicit nonexistent --wm811k-path MUST raise FileNotFoundError (no silent fallback)
+    with pytest.raises(FileNotFoundError, match="missing_lswmd.pkl"):
+        train_wafer_model.main(
+            ["--wm811k-path", str(tmp_path / "missing_lswmd.pkl"), "--output", str(tmp_path / "unused.onnx")]
+        )
+
+    # 3d. Boundary: default CLI (no --wm811k-path) still uses default_dir; --wm811k-dir "" forces synthetic
+    out_dir = tmp_path / "models" / "from_default_dir.onnx"
+    meta_dir = train_wafer_model.main(["--samples-per-class", "6", "--output", str(out_dir)])
+    assert meta_dir["data_source"] == "real_wm811k(train.pkl->test.pkl)"
+
+    out_synth = tmp_path / "models" / "forced_synth.onnx"
+    meta_synth = train_wafer_model.main(
+        ["--wm811k-dir", "", "--samples-per-class", "6", "--output", str(out_synth)]
+    )
+    assert meta_synth["data_source"].startswith("synthetic_wm811k_v1")
+
+    # 3e. Negative: empty/invalid pickle raises clear ValueError
+    empty_pkl = tmp_path / "empty_wm811k.pkl"
+    pd.DataFrame([{"failureType": "NotAClass", "waferMap": np.zeros((4, 4), dtype=np.uint8)}]).to_pickle(empty_pkl)
+    with pytest.raises(ValueError, match="No valid wafer maps"):
+        train_wafer_model.load_wm811k_pickle(empty_pkl)
+
+
+
