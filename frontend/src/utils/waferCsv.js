@@ -16,6 +16,55 @@ function parseStrictNumber(cleaned) {
   return Number(cleaned);
 }
 
+const COORD_X_HEADERS = new Set([
+  "x",
+  "die_x",
+  "diex",
+  "col",
+  "col_x",
+  "col_idx",
+  "column",
+  "x_coord",
+  "x_pos",
+]);
+const COORD_Y_HEADERS = new Set([
+  "y",
+  "die_y",
+  "diey",
+  "row",
+  "row_y",
+  "row_idx",
+  "y_coord",
+  "y_pos",
+]);
+const NON_WAFER_HEADERS = new Set([
+  "time",
+  "pressure",
+  "rf pwr",
+  "rf_pwr",
+  "rf_power",
+  "vat valve",
+  "vat_valve",
+  "bcl3 flow",
+  "bcl3_flow",
+]);
+const NON_WAFER_STATUS_HEADERS = new Set([
+  "pressure",
+  "power",
+  "rf_power",
+  "rf_pwr",
+  "temp",
+  "temperature",
+  "flow",
+  "voltage",
+  "current",
+]);
+const MAX_ABS_COORD = 1000000;
+
+function normalizeCsvHeader(cell) {
+  return cleanCsvCell(cell).toLowerCase().replace(/[\s-]+/g, "_");
+}
+
 export function parseWaferCsvLocal(csvText, maxDim = 128, maxCoordRows = maxDim * maxDim) {
   if (typeof csvText !== "string" || maxDim < 1 || maxCoordRows < 1) return null;
   const lines = csvText
@@ -27,18 +76,23 @@ export function parseWaferCsvLocal(csvText, maxDim = 128, maxCoordRows = maxDim 
   if (!lines.length) return null;
 
   const firstParts = lines[0].split(",").map((p) => cleanCsvCell(p).toLowerCase());
-  const nonWaferHeaders = new Set(["time", "pressure", "rf pwr", "vat valve", "bcl3 flow"]);
-  if (firstParts.some((h) => nonWaferHeaders.has(h))) {
+  const firstNorm = lines[0].split(",").map((p) => normalizeCsvHeader(p));
+  if (
+    firstParts.some((h) => NON_WAFER_HEADERS.has(h)) ||
+    firstNorm.some((h) => NON_WAFER_HEADERS.has(h))
+  ) {
     return null;
   }
 
   let grid = null;
 
-  // Case 1: coordinate table (x, y, status)
+  // Case 1: coordinate table (x, y, status) with strict canonical X/Y column headers
   if (
-    firstParts.length >= 3 &&
-    ["x", "col", "die_x"].some((kw) => firstParts[0].includes(kw))
+    firstNorm.length >= 3 &&
+    COORD_X_HEADERS.has(firstNorm[0]) &&
+    COORD_Y_HEADERS.has(firstNorm[1])
   ) {
+    if (NON_WAFER_STATUS_HEADERS.has(firstNorm[2])) return null;
     if (lines.length - 1 > maxCoordRows) return null;
     const coords = [];
     let minX = 0;
@@ -50,7 +104,16 @@ export function parseWaferCsvLocal(csvText, maxDim = 128, maxCoordRows = maxDim 
       if (parts.length < 3) continue;
       const fx = parseStrictNumber(parts[0]);
       const fy = parseStrictNumber(parts[1]);
-      if (!Number.isFinite(fx) || !Number.isFinite(fy)) return null;
+      if (
+        !Number.isFinite(fx) ||
+        !Number.isFinite(fy) ||
+        !Number.isInteger(fx) ||
+        !Number.isInteger(fy) ||
+        Math.abs(fx) > MAX_ABS_COORD ||
+        Math.abs(fy) > MAX_ABS_COORD
+      ) {
+        return null;
+      }
       const x = Math.trunc(fx);
       const y = Math.trunc(fy);
 
@@ -62,7 +125,7 @@ export function parseWaferCsvLocal(csvText, maxDim = 128, maxCoordRows = maxDim 
         v = 1;
       } else {
         const fv = parseStrictNumber(valRaw);
-        if (!Number.isFinite(fv)) return null;
+        if (!Number.isFinite(fv) || !Number.isInteger(fv)) return null;
         const iv = Math.trunc(fv);
         v = iv >= 2 ? 2 : iv === 1 ? 1 : 0;
       }

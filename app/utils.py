@@ -73,6 +73,25 @@ def safe_nonneg_int(val: Any) -> int:
     return 0
 
 
+def normalize_message_content(content: Any) -> str:
+    """Normalize OpenAI-compatible string or multimodal content-part lists into plain text."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                txt = item.get("text")
+                if isinstance(txt, str):
+                    parts.append(txt)
+        return "\n".join(parts)
+    if content is None:
+        return ""
+    return str(content)
+
+
 def extract_json_object(text: Any, *, max_depth: int = DEFAULT_MAX_JSON_DEPTH) -> dict[str, Any] | None:
     """Extract a JSON object from LLM/VLM text, prioritizing fenced blocks before raw/brace fallbacks."""
     if not isinstance(text, str):

@@ -333,7 +333,11 @@ def _side_table_possibilities(
     if rhs_alias:
         if rhs_alias in qual_tables:
             can_rhs = True
-        if qual_tables - {rhs_alias}:
+        if prior_views is not None:
+            prior_aliases = set(prior_views.keys())
+            if qual_tables & prior_aliases:
+                can_prior = True
+        elif qual_tables - {rhs_alias}:
             can_prior = True
 
         if unq_names:
@@ -675,10 +679,13 @@ def _is_cross_table_join_predicate(
         if len(left_tables | right_tables) < 2 or left_tables == right_tables:
             return False
         if rhs_alias:
-            return (rhs_alias in left_tables and rhs_alias not in right_tables) or (
-                rhs_alias in right_tables and rhs_alias not in left_tables
-            )
-        return True
+            prior_aliases = set(prior_views.keys()) if prior_views is not None else None
+            if rhs_alias in left_tables and rhs_alias not in right_tables:
+                return prior_aliases is None or bool(right_tables & prior_aliases)
+            if rhs_alias in right_tables and rhs_alias not in left_tables:
+                return prior_aliases is None or bool(left_tables & prior_aliases)
+            return False
+        return prior_views is None
 
     left_names = {(c.name or "").lower() for c in left_cols}
     right_names = {(c.name or "").lower() for c in right_cols}
@@ -784,6 +791,10 @@ def _validate_single_join(
             "Implicit or unconditioned JOIN (Cartesian product) is forbidden; provide an explicit ON or USING clause."
         )
     if isinstance(on_expr, exp.Expression):
+        if not rhs_alias:
+            raise SqlGuardError(
+                "JOIN ... ON target must have a table name or explicit alias (Cartesian product guard)."
+            )
         _validate_join_on_condition(
             on_expr,
             rhs_alias=rhs_alias,

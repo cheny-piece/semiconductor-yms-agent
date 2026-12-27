@@ -11,7 +11,11 @@ import numpy as np
 
 from app.config import Settings, get_settings
 from app.http_pool import borrow_async_client
-from app.utils import extract_json_object as _extract_json_object, sanitize_json_value
+from app.utils import (
+    extract_json_object as _extract_json_object,
+    normalize_message_content as _normalize_message_content,
+    sanitize_json_value,
+)
 from app.vision.features import DEFECT_CLASSES, render_wafer_png_base64
 from app.vision.onnx_infer import VisionPrediction
 
@@ -155,25 +159,6 @@ def _parse_vlm_labels(
         is_composite = False
 
     return final_label, secondary_label, is_composite
-
-
-def _normalize_message_content(content: Any) -> str:
-    """Normalize OpenAI-compatible string or multimodal content-part lists into plain text."""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for item in content:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, dict):
-                txt = item.get("text")
-                if isinstance(txt, str):
-                    parts.append(txt)
-        return "\n".join(parts)
-    if content is None:
-        return ""
-    return str(content)
 
 
 async def review_wafer_with_vlm(

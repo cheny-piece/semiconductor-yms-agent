@@ -41,6 +41,7 @@ from app.utils import (
     CUSTOM_UPLOAD_LOT_ID,
     exceeds_json_nesting_depth,
     normalize_lot_id,
+    normalize_message_content,
     safe_nonneg_int,
     sanitize_json_value,
 )
@@ -923,26 +924,72 @@ async def hub_fdc_restore_case(chunk_id: str, request: Request) -> dict[str, Any
             raise HTTPException(status_code=404, detail=f"归档库中未找到 FDC 案例 {chunk_id}。")
         if str(archived.get("status") or "").strip() != "revoked":
             raise HTTPException(status_code=409, detail=f"FDC 案例 {chunk_id} 当前已处于生效状态，无需重复恢复。")
+        async def _mark_restored_local() -> None:
+            try:
+                await asyncio.to_thread(sdb.mark_fdc_case_restored, chunk_id)
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"FDC 上游已恢复写入，但本地归档状态同步失败：{exc}",
+                ) from exc
+
         try:
             async with borrow_async_client(timeout=httpx.Timeout(30.0, connect=3.0)) as client:
                 post_headers = {"X-API-Key": cfg.fdc_admin_api_key} if cfg.fdc_admin_api_key else {}
-                resp = await client.post(
-                    f"{base}/api/knowledge/chunks",
-                    headers=post_headers,
-                    json={
-                        "chunk_id": archived["chunk_id"],
-                        "title": archived["title"],
-                        "subsystem": archived["subsystem"] or "vacuum_pressure",
-                        "body": archived["body"],
-                    },
-                )
+                try:
+                    resp = await client.post(
+                        f"{base}/api/knowledge/chunks",
+                        headers=post_headers,
+                        json={
+                            "chunk_id": archived["chunk_id"],
+                            "title": archived["title"],
+                            "subsystem": archived["subsystem"] or "vacuum_pressure",
+                            "body": archived["body"],
+                        },
+                    )
+                except (
+                    httpx.ConnectError,
+                    httpx.ConnectTimeout,
+                    httpx.UnsupportedProtocol,
+                    httpx.InvalidURL,
+                ) as exc:
+                    raise HTTPException(status_code=502, detail=f"FDC 案例恢复失败：{exc}") from exc
+                except Exception as exc:
+                    # Ambiguous transport failure (e.g. ReadTimeout / RemoteProtocolError): upstream may have created it.
+                    reconcile_state = await _probe_fdc_chunk_presence(client, base, chunk_id)
+                    if reconcile_state == "present":
+                        await _mark_restored_local()
+                        return {"restored": chunk_id, "status": "active", "reconciled": True}
+                    if reconcile_state == "absent":
+                        raise HTTPException(status_code=502, detail=f"FDC 案例恢复失败：{exc}") from exc
+                    raise HTTPException(
+                        status_code=502,
+                        detail=(
+                            f"FDC 案例恢复结果未知（上游通信中断：{type(exc).__name__}），"
+                            "已保留本地归档快照，请刷新核对后按需重试。"
+                        ),
+                    ) from exc
+
                 if resp.status_code not in (200, 201):
                     err_status = resp.status_code if 400 <= resp.status_code < 600 else 502
+                    if resp.status_code == 409 or 500 <= resp.status_code < 600:
+                        reconcile_state = await _probe_fdc_chunk_presence(client, base, chunk_id)
+                        if reconcile_state == "present":
+                            await _mark_restored_local()
+                            return {"restored": chunk_id, "status": "active", "reconciled": True}
+                        if reconcile_state == "unknown" and 500 <= resp.status_code < 600:
+                            raise HTTPException(
+                                status_code=err_status,
+                                detail=(
+                                    f"FDC 案例恢复写入返回 HTTP {resp.status_code} 且核验不可达，"
+                                    "已保留本地归档快照，请刷新核对后按需重试。"
+                                ),
+                            )
                     raise HTTPException(
                         status_code=err_status,
                         detail=f"FDC 案例恢复写入失败：{resp.text[:200]}",
                     )
-            await asyncio.to_thread(sdb.mark_fdc_case_restored, chunk_id)
+            await _mark_restored_local()
             return {"restored": chunk_id, "status": "active"}
         except HTTPException:
             raise
@@ -1263,7 +1310,7 @@ async def yms_followup(analysis_id: str, req: FollowupRequest, request: Request)
         choices = raw_choices if isinstance(raw_choices, list) else []
         first_choice = choices[0] if choices and isinstance(choices[0], dict) else {}
         msg_obj = first_choice.get("message") if isinstance(first_choice.get("message"), dict) else {}
-        answer = str(msg_obj.get("content") or "").strip()
+        answer = normalize_message_content(msg_obj.get("content")).strip()
         if not answer:
             return {
                 "analysis_id": analysis_id,

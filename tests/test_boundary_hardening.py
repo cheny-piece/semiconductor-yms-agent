@@ -4499,6 +4499,366 @@ def test_round91_p0_11_sql_lossy_unnest_bypass_json_depth_and_fdc_revoke_timeout
     assert arch_e is not None and arch_e["status"] == "revoked" and "OES" in arch_e["body"]
 
 
+def test_round97_sql_subquery_correlated_join_fdc_restore_reconcile_csv_and_multimodal_content(
+    tmp_path, monkeypatch
+) -> None:
+    """Round 97 (Perspective B): block unaliased-subquery & outer-correlated Cartesian JOIN bypasses,
+    reconcile hub_fdc_restore_case ambiguous timeout/5xx/409 + suppress split-brain dual-presence,
+    harden wafer CSV header/integer coordinate validation across Python & JS, and normalize multimodal LLM content."""
+    from dataclasses import replace
+    import shutil
+    import subprocess
+
+    from app.config import get_settings
+    from app.utils import normalize_message_content
+    from app.vision.features import parse_wafer_csv
+
+    # 1. SQL Guard: block unaliased subquery JOIN ... ON and outer-correlated JOIN bypasses
+    blocked_r97_sqls = [
+        # Unaliased subquery joined with ON referencing two prior tables (leaves subquery completely unlinked)
+        "SELECT a.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON a.wafer_id = b.wafer_id JOIN (SELECT wafer_id FROM v_wafer_summary) ON a.wafer_id = b.wafer_id",
+        "SELECT a.wafer_id FROM v_wafer_summary a JOIN (SELECT wafer_id FROM v_lot_routing) ON a.wafer_id = a.lot_id",
+        # Correlated outer-alias JOIN bypass: inner b x c has no join predicate between b and c
+        "SELECT a.wafer_id FROM v_wafer_summary a WHERE EXISTS (SELECT 1 FROM v_lot_routing b JOIN v_wat_metrics c ON c.wafer_id = a.wafer_id)",
+        "SELECT a.wafer_id FROM v_wafer_summary a WHERE EXISTS (SELECT 1 FROM v_lot_routing b JOIN v_wat_metrics c ON a.wafer_id = c.wafer_id)",
+        "SELECT a.wafer_id FROM v_wafer_summary a WHERE EXISTS (SELECT 1 FROM v_lot_routing b JOIN v_wat_metrics c ON c.wafer_id = a.wafer_id OR c.lot_id = a.lot_id)",
+        "SELECT a.wafer_id FROM v_wafer_summary a WHERE EXISTS (SELECT 1 FROM v_lot_routing b JOIN v_wat_metrics c ON edge_cd_nm = a.yield_pct)",
+    ]
+    for bad_sql in blocked_r97_sqls:
+        try:
+            validate_and_rewrite_sql(bad_sql)
+        except SqlGuardError:
+            continue
+        pytest.fail(f"Expected SqlGuardError for: {bad_sql}")
+
+    # Positive real DuckDB execution for valid aliased subquery, correlated inner equi-join, and USING
+    ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    benign_r97_sqls = [
+        "SELECT a.wafer_id FROM v_wafer_summary a JOIN (SELECT wafer_id FROM v_lot_routing) s ON a.wafer_id = s.wafer_id LIMIT 5",
+        "SELECT a.wafer_id FROM v_wafer_summary a WHERE EXISTS (SELECT 1 FROM v_lot_routing b JOIN v_wat_metrics c ON c.wafer_id = b.wafer_id AND c.lot_id = a.lot_id) LIMIT 5",
+        "SELECT a.wafer_id FROM v_wafer_summary a JOIN (SELECT wafer_id FROM v_lot_routing) USING (wafer_id) LIMIT 5",
+    ]
+    for ok_sql in benign_r97_sqls:
+        validated = validate_and_rewrite_sql(ok_sql, max_limit=10)
+        assert validated.enforced_limit == 5
+        exec_res = ddb.execute_readonly_sql(ok_sql, max_limit=10)
+        assert isinstance(exec_res["rows"], list)
+
+    # 2. FDC case restore ambiguous timeout/5xx/409 reconciliation & split-brain suppression
+    db_path = tmp_path / "r97_fdc_restore.db"
+    sdb = YmsSqliteStore(db_path)
+    cfg = replace(
+        get_settings(),
+        sqlite_path=db_path,
+        fdc_base_url="http://fdc.invalid:8001",
+        fdc_admin_api_key="fdc-secret-r97",
+        deepseek_api_key="test-key",
+        deepseek_base_url="https://example.invalid/v1",
+        deepseek_model="deepseek-chat",
+        vlm_api_key="",
+        vision_vlm_enabled=False,
+        max_daily_llm_calls=50,
+    )
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _c=None: sdb)
+
+    for cid, title in (
+        ("case-r97-timeout-present", "超时但上游已写"),
+        ("case-r97-504-present", "504但上游已写"),
+        ("case-r97-409-present", "409上游已存在"),
+        ("case-r97-timeout-absent", "超时且未写入"),
+        ("case-r97-timeout-unknown", "超时且核验不可达"),
+        ("case-r97-504-unknown", "504且核验不可达"),
+        ("case-r97-connect-err", "建连失败"),
+        ("case-r97-sqlite-err", "本地同步失败"),
+    ):
+        sdb.archive_fdc_case(
+            chunk_id=cid,
+            title=title,
+            subsystem="vacuum_pressure",
+            body=f"body for {cid}",
+            reason="测试归档",
+        )
+
+    remote_chunks: dict[str, dict] = {
+        "case-r97-409-present": {
+            "chunk_id": "case-r97-409-present",
+            "title": "409上游已存在",
+            "subsystem": "vacuum_pressure",
+            "text": "already upstream",
+        },
+    }
+    post_behavior = {"mode": "normal"}
+    get_fail_next = {"fail": False}
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload=None, text: str = "") -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text
+            self.headers = {"content-type": "application/json"}
+            self.content = (
+                json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                if payload is not None
+                else text.encode("utf-8")
+            )
+
+        def json(self):
+            return self._payload
+
+    class _RestoreReconcileClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url: str, **kwargs):
+            if get_fail_next["fail"]:
+                get_fail_next["fail"] = False
+                raise httpx.ReadTimeout("reconcile probe timed out")
+            return _FakeResp(200, list(remote_chunks.values()))
+
+        async def post(self, url: str, headers=None, json=None, **kwargs):
+            mode = post_behavior["mode"]
+            cid = str((json or {}).get("chunk_id") or "")
+            if mode == "write_then_timeout":
+                remote_chunks[cid] = {"chunk_id": cid, "title": json.get("title", ""), "subsystem": json.get("subsystem", ""), "text": json.get("body", "")}
+                raise httpx.ReadTimeout("upstream created then response timed out")
+            if mode == "write_then_504":
+                remote_chunks[cid] = {"chunk_id": cid, "title": json.get("title", ""), "subsystem": json.get("subsystem", ""), "text": json.get("body", "")}
+                return _FakeResp(504, text="gateway timeout")
+            if mode == "conflict_409":
+                return _FakeResp(409, text="already exists")
+            if mode == "timeout_absent":
+                raise httpx.ReadTimeout("timed out before write")
+            if mode == "timeout_unknown":
+                get_fail_next["fail"] = True
+                raise httpx.ReadTimeout("timed out and probe unreachable")
+            if mode == "504_unknown":
+                get_fail_next["fail"] = True
+                return _FakeResp(504, text="gateway timeout")
+            if mode == "connect_error":
+                raise httpx.ConnectError("connection refused")
+            remote_chunks[cid] = {"chunk_id": cid, "title": json.get("title", ""), "subsystem": json.get("subsystem", ""), "text": json.get("body", "")}
+            return _FakeResp(201, {"created": True})
+
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", _RestoreReconcileClient)
+    client = TestClient(app)
+
+    # Case A: POST timed out AFTER upstream wrote -> reconciled to 200 + local marked active
+    post_behavior["mode"] = "write_then_timeout"
+    r_ta = client.post("/api/hub/fdc/cases/case-r97-timeout-present/restore")
+    assert r_ta.status_code == 200
+    assert r_ta.json() == {"restored": "case-r97-timeout-present", "status": "active", "reconciled": True}
+    assert sdb.get_archived_fdc_case("case-r97-timeout-present")["status"] == "active"
+
+    # Case B: HTTP 504 AFTER upstream wrote -> reconciled to 200 + local marked active
+    post_behavior["mode"] = "write_then_504"
+    r_tb = client.post("/api/hub/fdc/cases/case-r97-504-present/restore")
+    assert r_tb.status_code == 200 and r_tb.json()["reconciled"] is True
+    assert sdb.get_archived_fdc_case("case-r97-504-present")["status"] == "active"
+
+    # Case C: HTTP 409 when chunk already exists upstream -> reconciled to 200 + local marked active
+    post_behavior["mode"] = "conflict_409"
+    r_tc = client.post("/api/hub/fdc/cases/case-r97-409-present/restore")
+    assert r_tc.status_code == 200 and r_tc.json()["reconciled"] is True
+    assert sdb.get_archived_fdc_case("case-r97-409-present")["status"] == "active"
+
+    # Case D: POST timed out & probe confirms absent -> 502 and archive stays revoked
+    post_behavior["mode"] = "timeout_absent"
+    r_td = client.post("/api/hub/fdc/cases/case-r97-timeout-absent/restore")
+    assert r_td.status_code == 502
+    assert sdb.get_archived_fdc_case("case-r97-timeout-absent")["status"] == "revoked"
+
+    # Case E: POST timed out / 504 & probe unreachable -> 502 / 504 preserving local archive
+    post_behavior["mode"] = "timeout_unknown"
+    r_te1 = client.post("/api/hub/fdc/cases/case-r97-timeout-unknown/restore")
+    assert r_te1.status_code == 502 and "保留本地归档" in r_te1.json()["detail"]
+    assert sdb.get_archived_fdc_case("case-r97-timeout-unknown")["status"] == "revoked"
+
+    post_behavior["mode"] = "504_unknown"
+    r_te2 = client.post("/api/hub/fdc/cases/case-r97-504-unknown/restore")
+    assert r_te2.status_code == 504 and "保留本地归档" in r_te2.json()["detail"]
+    assert sdb.get_archived_fdc_case("case-r97-504-unknown")["status"] == "revoked"
+
+    # Case F: ConnectError -> 502 without touching archive
+    post_behavior["mode"] = "connect_error"
+    r_tf = client.post("/api/hub/fdc/cases/case-r97-connect-err/restore")
+    assert r_tf.status_code == 502
+    assert sdb.get_archived_fdc_case("case-r97-connect-err")["status"] == "revoked"
+
+    # Case G: Local SQLite mark_fdc_case_restored failure after upstream 201 -> HTTP 500 (not 502),
+    #         and subsequent retry against upstream 409 self-heals local archive to active
+    post_behavior["mode"] = "normal"
+    orig_mark = sdb.mark_fdc_case_restored
+    monkeypatch.setattr(sdb, "mark_fdc_case_restored", lambda _cid: (_ for _ in ()).throw(RuntimeError("disk locked")))
+    r_tg = client.post("/api/hub/fdc/cases/case-r97-sqlite-err/restore")
+    assert r_tg.status_code == 500 and "本地归档状态同步失败" in r_tg.json()["detail"]
+    monkeypatch.setattr(sdb, "mark_fdc_case_restored", orig_mark)
+    post_behavior["mode"] = "conflict_409"
+    r_tg_retry = client.post("/api/hub/fdc/cases/case-r97-sqlite-err/restore")
+    assert r_tg_retry.status_code == 200 and r_tg_retry.json()["reconciled"] is True
+    assert sdb.get_archived_fdc_case("case-r97-sqlite-err")["status"] == "active"
+
+    # Write -> Read-Back closed loop via GET /api/hub/fdc/cases: reconciled cases are strictly active, never dual-listed
+    cases_after = client.get("/api/hub/fdc/cases").json()
+    active_after = {c["chunk_id"] for c in cases_after["active"]}
+    revoked_after = {c["chunk_id"] for c in cases_after["revoked"]}
+    assert {
+        "case-r97-timeout-present",
+        "case-r97-504-present",
+        "case-r97-409-present",
+        "case-r97-sqlite-err",
+    }.issubset(active_after)
+    assert active_after.isdisjoint(revoked_after)
+
+    # 3. Wafer CSV strict coordinate header & integer coordinate validation (Python + API + Frontend JS parity)
+    bad_csv_cases = [
+        "index,step,rf_power\n0,1,25.3\n1,1,25.4\n",
+        "idx,sec,temp\n0,1,42.5\n1,1,43.0\n",
+        "color,val,score\n0,1,2\n1,1,2\n",
+        "x,y,pressure\n0,0,12\n1,0,14\n",
+        "x,y,status\n0.5,1.5,2\n1.5,1.5,1\n",
+        "x,y,status\n1e30,1e30,2\n",
+        "x,y,status\n0,0,2.5\n",
+    ]
+    for bad_csv in bad_csv_cases:
+        with pytest.raises(ValueError):
+            parse_wafer_csv(bad_csv)
+        resp_bad_csv = client.post("/api/yms/analyses/stream", json={"csv_text": bad_csv})
+        assert resp_bad_csv.status_code == 422
+
+    good_csv_cases = [
+        ("x,y,status\n0,0,1\n1,0,2\n0,1,pass\n1,1,fail\n", [[1, 2], [1, 2]]),
+        ('"Die X","Die Y","Status"\n0,0,1\n1,0,2\n', [[1, 2]]),
+        ("col,row,val\n0,0,1.0\n1,0,2.0\n", [[1, 2]]),
+    ]
+    for good_csv, expected_grid in good_csv_cases:
+        parsed_grid = parse_wafer_csv(good_csv)
+        assert parsed_grid.tolist() == expected_grid
+
+    node_bin = shutil.which("node")
+    if node_bin:
+        wafer_csv_js = (BASE_DIR / "frontend" / "src" / "utils" / "waferCsv.js").as_uri()
+        js_check = (
+            f"import {{ parseWaferCsvLocal }} from '{wafer_csv_js}';"
+            f"const bads = {json.dumps(bad_csv_cases)};"
+            "for (const b of bads) { if (parseWaferCsvLocal(b) !== null) throw new Error('Expected null for: ' + b); }"
+            f"const goods = {json.dumps(good_csv_cases)};"
+            "for (const [csv, exp] of goods) {"
+            "  const res = parseWaferCsvLocal(csv);"
+            "  if (!res || JSON.stringify(res.waferMap) !== JSON.stringify(exp)) throw new Error('Mismatch for: ' + csv);"
+            "}"
+            "console.log('OK');"
+        )
+        proc = subprocess.run([node_bin, "--input-type=module", "-e", js_check], capture_output=True, text=True, check=True)
+        assert "OK" in proc.stdout
+
+    # 4. Multimodal list `message.content` normalization across utils, graph.py (initial + retry), and yms_followup
+    assert normalize_message_content([{"type": "text", "text": "hello"}, "world", {"type": "image_url"}]) == "hello\nworld"
+    assert normalize_message_content(None) == ""
+
+    valid_report = {
+        "defect_pattern": "Edge-Ring",
+        "is_composite": False,
+        "severity": "high",
+        "executive_summary": "独立上传晶圆边缘环失效，多模态列表内容解析成功。",
+        "root_cause_hypotheses": [],
+        "cited_evidence_ids": ["ONNX-01"],
+        "eight_d_draft": {
+            "d2_problem": "边缘环异常。",
+            "d3_containment": ["隔离上传晶圆待复核。"],
+            "d4_root_cause": "疑似聚焦环磨损，需补充 MES 路由核查。",
+            "d5_corrective_actions": ["核查刻蚀腔室聚焦环 RF 时长。"],
+            "d6_verification": ["控片验证良率恢复 >= 96%。"],
+        },
+    }
+    llm_turn = {"n": 0}
+
+    async def _fake_multimodal_llm(messages, settings, with_tools=True, json_mode=False):
+        llm_turn["n"] += 1
+        if llm_turn["n"] == 1:
+            # First turn returns an invalid report inside multimodal list content -> triggers reflection retry
+            bad_rep = {**valid_report, "cited_evidence_ids": ["FAKE-99"]}
+            return {
+                "choices": [{"message": {"role": "assistant", "content": [{"type": "text", "text": json.dumps(bad_rep, ensure_ascii=False)}]}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 15, "total_tokens": 35},
+            }
+        # Retry turn returns valid report inside multimodal list content
+        return {
+            "choices": [{"message": {"role": "assistant", "content": [{"type": "text", "text": json.dumps(valid_report, ensure_ascii=False)}]}}],
+            "usage": {"prompt_tokens": 25, "completion_tokens": 20, "total_tokens": 45},
+        }
+
+    monkeypatch.setattr(graph_mod, "_call_deepseek_chat", _fake_multimodal_llm)
+    wm = np.array([[2, 2, 2, 2], [2, 1, 1, 2], [2, 1, 1, 2], [2, 2, 2, 2]], dtype=np.uint8)
+
+    async def _run_mm_stream():
+        out = []
+        async for ev in graph_mod.stream_yms_analysis(
+            wafer_map=wm,
+            wafer_id="R97-MM-WAFER",
+            lot_id="CUSTOM_UPLOAD",
+            force_deep=True,
+            include_wafer_snapshot=True,
+            settings=cfg,
+            duckdb_store=ddb,
+            sqlite_store=sdb,
+        ):
+            out.append(ev)
+        return out
+
+    mm_evts = asyncio.run(_run_mm_stream())
+    done_mm = next(e["data"] for e in mm_evts if e["event"] == "done")
+    assert done_mm["report"]["generation_mode"].startswith("deepseek_verified:")
+    mm_aid = done_mm["analysis_id"]
+    read_mm = client.get(f"/api/yms/analyses/{mm_aid}")
+    assert read_mm.status_code == 200
+    assert read_mm.json()["report"]["executive_summary"] == valid_report["executive_summary"]
+
+    # Follow-up endpoint with multimodal list content returns clean text (not Python list repr)
+    class _FollowupListClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url: str, headers=None, json=None, **kwargs):
+            resp = _FakeResp(
+                200,
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": [
+                                    {"type": "text", "text": "基于 ONNX-01 判定边缘环异常，建议优先核查聚焦环。"}
+                                ]
+                            }
+                        }
+                    ],
+                    "usage": {"total_tokens": 30},
+                },
+            )
+            resp.raise_for_status = lambda: None  # type: ignore[attr-defined]
+            return resp
+
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", _FollowupListClient)
+    fu_resp = client.post(f"/api/yms/analyses/{mm_aid}/followup", json={"question": "优先排查什么？"})
+    assert fu_resp.status_code == 200
+    fu_body = fu_resp.json()
+    assert fu_body["fallback"] is False
+    assert fu_body["answer"] == "基于 ONNX-01 判定边缘环异常，建议优先核查聚焦环。"
+
+
+
 
 
 

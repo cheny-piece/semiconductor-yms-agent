@@ -34,6 +34,7 @@ from app.utils import (
     extract_json_object as _extract_json_obj,
     is_custom_upload_lot,
     normalize_lot_id,
+    normalize_message_content,
     safe_nonneg_int as _safe_nonneg_int,
     sanitize_json_value,
 )
@@ -180,12 +181,7 @@ def _normalize_assistant_tool_call_message(
         )
         parsed_calls.append((tc_id, fn_name, raw_args))
 
-    raw_content = msg.get("content")
-    content_val = (
-        raw_content
-        if isinstance(raw_content, str)
-        else ("" if raw_content is None else str(raw_content))
-    )
+    content_val = normalize_message_content(msg.get("content"))
     assistant_msg: dict[str, Any] = {
         "role": "assistant",
         "content": content_val,
@@ -854,7 +850,7 @@ async def stream_yms_analysis(
                         )
                     continue
 
-                raw_text = str(msg.get("content") or "")
+                raw_text = normalize_message_content(msg.get("content"))
                 last_assistant_draft = raw_text
                 raw_report_obj = _extract_json_obj(raw_text)
                 break
@@ -923,7 +919,7 @@ async def stream_yms_analysis(
                         retry_choices = raw_retry_choices if isinstance(raw_retry_choices, list) else []
                         first_retry = retry_choices[0] if retry_choices and isinstance(retry_choices[0], dict) else {}
                         retry_msg = first_retry.get("message") if isinstance(first_retry.get("message"), dict) else {}
-                        retry_obj = _extract_json_obj(str(retry_msg.get("content") or ""))
+                        retry_obj = _extract_json_obj(normalize_message_content(retry_msg.get("content")))
                         parsed, errors = verify_report(
                             retry_obj,
                             executor.valid_evidence_ids,

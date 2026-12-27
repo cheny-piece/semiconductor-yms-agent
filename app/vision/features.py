@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import io
 import math
+import re
 from typing import Any
 
 import numpy as np
@@ -61,6 +62,35 @@ def _clean_csv_cell(cell: str) -> str:
     return val
 
 
+_COORD_X_HEADERS: frozenset[str] = frozenset(
+    {"x", "die_x", "diex", "col", "col_x", "col_idx", "column", "x_coord", "x_pos"}
+)
+_COORD_Y_HEADERS: frozenset[str] = frozenset(
+    {"y", "die_y", "diey", "row", "row_y", "row_idx", "y_coord", "y_pos"}
+)
+_NON_WAFER_HEADER_TERMS: frozenset[str] = frozenset(
+    {
+        "time",
+        "pressure",
+        "rf pwr",
+        "rf_pwr",
+        "rf_power",
+        "vat valve",
+        "vat_valve",
+        "bcl3 flow",
+        "bcl3_flow",
+    }
+)
+_NON_WAFER_STATUS_HEADERS: frozenset[str] = frozenset(
+    {"pressure", "power", "rf_power", "rf_pwr", "temp", "temperature", "flow", "voltage", "current"}
+)
+_MAX_ABS_COORD = 1_000_000
+
+
+def _normalize_csv_header(cell: str) -> str:
+    return re.sub(r"[\s\-]+", "_", _clean_csv_cell(cell).lower())
+
+
 def parse_wafer_csv(
     csv_text: str,
     max_dim: int = 128,
@@ -83,12 +113,15 @@ def parse_wafer_csv(
         raise ValueError("Empty wafer CSV input.")
 
     first_parts = [_clean_csv_cell(p).lower() for p in lines[0].split(",")]
+    first_norm = [_normalize_csv_header(p) for p in lines[0].split(",")]
     # Reject non-wafer-map CSV headers cleanly
-    if any(h in first_parts for h in ("time", "pressure", "rf pwr", "vat valve", "bcl3 flow")):
+    if any(h in _NON_WAFER_HEADER_TERMS for h in first_parts) or any(h in _NON_WAFER_HEADER_TERMS for h in first_norm):
         raise ValueError("CSV 文件格式不符合要求，请上传晶圆图 CSV（0/1/2 矩阵或 x,y,status 坐标表）。")
 
-    # Case 1: coordinate table (x, y, status)
-    if len(first_parts) >= 3 and any(h in first_parts[0] for h in ("x", "col", "die_x")):
+    # Case 1: coordinate table (x, y, status) with strict canonical X/Y column headers
+    if len(first_norm) >= 3 and first_norm[0] in _COORD_X_HEADERS and first_norm[1] in _COORD_Y_HEADERS:
+        if first_norm[2] in _NON_WAFER_STATUS_HEADERS:
+            raise ValueError("CSV 文件格式不符合要求，请上传晶圆图 CSV（0/1/2 矩阵或 x,y,status 坐标表）。")
         if len(lines) - 1 > coord_limit:
             raise ValueError(f"Wafer coordinate rows ({len(lines) - 1}) exceed max allowed {coord_limit}.")
         coords: list[tuple[int, int, int]] = []
@@ -99,8 +132,15 @@ def parse_wafer_csv(
                 continue
             try:
                 fx, fy = float(parts[0]), float(parts[1])
-                if not (math.isfinite(fx) and math.isfinite(fy)):
-                    raise ValueError("Non-finite coordinate")
+                if not (
+                    math.isfinite(fx)
+                    and math.isfinite(fy)
+                    and fx.is_integer()
+                    and fy.is_integer()
+                    and abs(fx) <= _MAX_ABS_COORD
+                    and abs(fy) <= _MAX_ABS_COORD
+                ):
+                    raise ValueError("Invalid coordinate")
                 x, y = int(fx), int(fy)
                 val_raw = parts[2].lower()
                 if val_raw in {"fail", "f", "defect", "2"}:
@@ -109,8 +149,8 @@ def parse_wafer_csv(
                     v = 1
                 else:
                     fv = float(val_raw)
-                    if not math.isfinite(fv):
-                        raise ValueError("Non-finite die status")
+                    if not (math.isfinite(fv) and fv.is_integer()):
+                        raise ValueError("Invalid die status")
                     iv = int(fv)
                     v = 2 if iv >= 2 else (1 if iv == 1 else 0)
             except (ValueError, OverflowError) as exc:
