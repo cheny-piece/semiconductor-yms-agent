@@ -141,8 +141,61 @@ def _compact_related_cases_for_llm(
     return out
 
 
+def _normalize_assistant_tool_call_message(
+    msg: dict[str, Any],
+    step: int,
+) -> tuple[dict[str, Any], list[tuple[str, str, Any]]]:
+    """Sanitize LLM assistant tool_calls so every entry has a matching id/type/function paired 1:1 with tool replies."""
+    raw_tool_calls = msg.get("tool_calls")
+    tool_calls_list = raw_tool_calls if isinstance(raw_tool_calls, list) else []
+    normalized_tool_calls: list[dict[str, Any]] = []
+    parsed_calls: list[tuple[str, str, Any]] = []
+
+    for tc_idx, tc in enumerate(tool_calls_list):
+        tc_dict = tc if isinstance(tc, dict) else {}
+        tc_id = str(tc_dict.get("id") or f"tc-fallback-{step + 1}-{tc_idx + 1}").strip() or f"tc-fallback-{step + 1}-{tc_idx + 1}"
+        fn_block = tc_dict.get("function") if isinstance(tc_dict.get("function"), dict) else {}
+        fn_name = str(fn_block.get("name") or "").strip()
+        raw_args = fn_block.get("arguments")
+        if isinstance(raw_args, str):
+            serialized_args = raw_args
+        elif raw_args is None:
+            serialized_args = "{}"
+        else:
+            serialized_args = json.dumps(
+                sanitize_json_value(raw_args),
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+        normalized_tool_calls.append(
+            {
+                "id": tc_id,
+                "type": "function",
+                "function": {
+                    "name": fn_name or "unknown",
+                    "arguments": serialized_args,
+                },
+            }
+        )
+        parsed_calls.append((tc_id, fn_name, raw_args))
+
+    raw_content = msg.get("content")
+    content_val = (
+        raw_content
+        if isinstance(raw_content, str)
+        else ("" if raw_content is None else str(raw_content))
+    )
+    assistant_msg: dict[str, Any] = {
+        "role": "assistant",
+        "content": content_val,
+        "tool_calls": normalized_tool_calls,
+    }
+    return assistant_msg, parsed_calls
+
+
 def _format_tool_result_for_llm(tool_res: dict[str, Any], max_chars: int = 2400) -> str:
-    """Condense tool payloads cleanly without breaking JSON or losing evidence_id/causal_summary."""
+    """Condense tool payloads cleanly without breaking JSON, emitting NaN/Inf, or overflowing max_chars."""
+    safe_max = max(256, int(max_chars))
     ordered: dict[str, Any] = {}
     for key in ("ok", "evidence_id", "purpose", "step_id", "tool_id", "chamber_id", "connected"):
         if key in tool_res:
@@ -152,8 +205,8 @@ def _format_tool_result_for_llm(tool_res: dict[str, Any], max_chars: int = 2400)
             continue
         ordered[k] = v
 
-    raw = json.dumps(ordered, ensure_ascii=False)
-    if len(raw) <= max_chars:
+    raw = json.dumps(sanitize_json_value(ordered), ensure_ascii=False, allow_nan=False)
+    if len(raw) <= safe_max:
         return raw
 
     compact = dict(ordered)
@@ -189,8 +242,8 @@ def _format_tool_result_for_llm(tool_res: dict[str, Any], max_chars: int = 2400)
         if len(orig_cases) > len(compact["related_cases"]):
             compact["related_cases_truncated"] = True
 
-    raw = json.dumps(compact, ensure_ascii=False)
-    if len(raw) <= max_chars:
+    raw = json.dumps(sanitize_json_value(compact), ensure_ascii=False, allow_nan=False)
+    if len(raw) <= safe_max:
         return raw
 
     for list_key in ("rows", "recent_records", "matches", "alarms", "top_sensors", "root_cause_sensors", "downstream_sensors"):
@@ -207,7 +260,53 @@ def _format_tool_result_for_llm(tool_res: dict[str, Any], max_chars: int = 2400)
         )
         if orig_len > len(compact["related_cases"]):
             compact["related_cases_truncated"] = True
-    return json.dumps(compact, ensure_ascii=False)
+    final_raw = json.dumps(sanitize_json_value(compact), ensure_ascii=False, allow_nan=False)
+    hard_cap = max(safe_max * 2, 4800)
+    if len(final_raw) <= hard_cap:
+        return final_raw
+
+    # In-place string leaf truncation preserves all structured keys (documents, pca, causal_summary, related_cases)
+    str_cap = min(300, max(120, safe_max // 3))
+    truncated_any = False
+
+    def _shrink_strings(obj: Any) -> Any:
+        nonlocal truncated_any
+        if isinstance(obj, str):
+            if len(obj) > str_cap:
+                truncated_any = True
+                return obj[:str_cap] + "...[truncated]"
+            return obj
+        if isinstance(obj, dict):
+            return {k: _shrink_strings(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [_shrink_strings(item) for item in obj]
+        return obj
+
+    shrunk = _shrink_strings(compact)
+    if truncated_any and isinstance(shrunk, dict):
+        shrunk["fields_truncated"] = True
+    shrunk_raw = json.dumps(sanitize_json_value(shrunk), ensure_ascii=False, allow_nan=False)
+    if len(shrunk_raw) <= hard_cap:
+        return shrunk_raw
+
+    # Final hard cap for pathological payloads (e.g., hundreds of unexpected keys)
+    summary_stub: dict[str, Any] = {"truncated": True}
+    for key in ("ok", "evidence_id", "error_type", "step_id", "tool_id", "chamber_id", "connected", "status", "row_count"):
+        if key in compact and compact[key] is not None:
+            val = compact[key]
+            summary_stub[key] = val[:120] if isinstance(val, str) else val
+    stub_base = json.dumps(sanitize_json_value(summary_stub), ensure_ascii=False, allow_nan=False)
+    preview_budget = hard_cap - len(stub_base) - 32
+    if preview_budget > 32:
+        preview_text = shrunk_raw[:preview_budget]
+        while preview_text:
+            candidate = dict(summary_stub)
+            candidate["preview"] = preview_text
+            encoded = json.dumps(sanitize_json_value(candidate), ensure_ascii=False, allow_nan=False)
+            if len(encoded) <= hard_cap:
+                return encoded
+            preview_text = preview_text[: max(0, len(preview_text) - max(32, (len(encoded) - hard_cap)))]
+    return stub_base
 
 
 async def _call_deepseek_chat(
@@ -693,13 +792,9 @@ async def stream_yms_analysis(
                 raw_tool_calls = msg.get("tool_calls")
                 tool_calls = raw_tool_calls if isinstance(raw_tool_calls, list) else []
                 if tool_calls and allow_tools:
-                    messages.append(msg)
-                    for tc_idx, tc in enumerate(tool_calls):
-                        tc_dict = tc if isinstance(tc, dict) else {}
-                        tc_id = str(tc_dict.get("id") or f"tc-fallback-{step + 1}-{tc_idx + 1}")
-                        fn_block = tc_dict.get("function") if isinstance(tc_dict.get("function"), dict) else {}
-                        fn_name = str(fn_block.get("name") or "").strip()
-                        raw_args = fn_block.get("arguments")
+                    assistant_msg, parsed_calls = _normalize_assistant_tool_call_message(msg, step)
+                    messages.append(assistant_msg)
+                    for tc_idx, (tc_id, fn_name, raw_args) in enumerate(parsed_calls):
                         fn_args, args_error = _parse_tool_call_arguments(fn_name, raw_args)
 
                         t_tool = time.perf_counter()

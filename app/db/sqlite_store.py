@@ -780,6 +780,19 @@ class YmsSqliteStore:
                             """,
                             (case_id, analysis_id, now),
                         )
+                        # Purge non-confirmed or orphan ghost links before computing exact hit_count
+                        conn.execute(
+                            """
+                            DELETE FROM verified_case_analyses
+                            WHERE case_id = ?
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM analyses a
+                                  WHERE a.analysis_id = verified_case_analyses.analysis_id
+                                    AND a.status = 'confirmed'
+                              )
+                            """,
+                            (case_id,),
+                        )
                         linked_cnt = int(
                             conn.execute(
                                 "SELECT COUNT(*) AS cnt FROM verified_case_analyses WHERE case_id = ?",
@@ -829,13 +842,15 @@ class YmsSqliteStore:
                             """,
                             (case_id, analysis_id, now),
                         )
-                        # Remove any non-confirmed stale links on this restored case and compute exact hit_count
+                        # Remove any non-confirmed or orphan ghost links on this restored case and compute exact hit_count
                         conn.execute(
                             """
                             DELETE FROM verified_case_analyses
                             WHERE case_id = ?
-                              AND analysis_id IN (
-                                  SELECT analysis_id FROM analyses WHERE status != 'confirmed'
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM analyses a
+                                  WHERE a.analysis_id = verified_case_analyses.analysis_id
+                                    AND a.status = 'confirmed'
                               )
                             """,
                             (case_id,),
@@ -1228,11 +1243,15 @@ class YmsSqliteStore:
                 "revoked_count": counts["revoked_count"],
             }
 
-    def revoke_verified_case(self, case_id: str, reason: str = "误操作或结论已过时") -> dict[str, Any]:
+    def revoke_verified_case(self, case_id: str, reason: str | None = "误操作或结论已过时") -> dict[str, Any]:
         now = _utc_now()
-        with self._session() as conn:
+        safe_reason = reason.strip() if isinstance(reason, str) and reason.strip() else "误操作或结论已过时"
+        conn = self._connect_autocommit()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT case_id FROM verified_cases WHERE case_id = ?", (case_id,)).fetchone()
             if row is None:
+                conn.execute("ROLLBACK")
                 raise KeyError(f"Case '{case_id}' not found.")
             conn.execute(
                 """
@@ -1240,10 +1259,19 @@ class YmsSqliteStore:
                 SET status = 'revoked', revoked_reason = ?, revoked_at = ?
                 WHERE case_id = ?
                 """,
-                (reason.strip() or "误操作或结论已过时", now, case_id),
+                (safe_reason, now, case_id),
             )
             updated = conn.execute("SELECT * FROM verified_cases WHERE case_id = ?", (case_id,)).fetchone()
+            conn.execute("COMMIT")
             return dict(updated)
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
 
     def restore_verified_case(self, case_id: str) -> dict[str, Any]:
         conn = self._connect_autocommit()

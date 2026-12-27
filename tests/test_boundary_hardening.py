@@ -3831,6 +3831,380 @@ def test_round83_p1_30_restore_non_confirmed_guard_and_corrupt_duckdb_upload_deg
     assert done_llm["commonality"]["duckdb_unavailable"] is True
 
 
+def test_round89_perspective_b_sql_join_tautology_fdc_revoke_race_sqlite_immediate_and_llm_tool_protocol(
+    tmp_path, monkeypatch
+) -> None:
+    """Round 89 (Perspective B): block tautological JOIN ON bypasses, serialize concurrent FDC revoke/restore,
+    harden SQLite revoke BEGIN IMMEDIATE + ghost-link pruning, and normalize malformed LLM tool_calls & oversized tool JSON."""
+    from dataclasses import replace
+    import sqlite3
+
+    from app.config import get_settings
+
+    # 1. SQL Guard: reject tautological / boolean / CASE / zero-fold / constant-COALESCE Cartesian JOIN ON bypasses
+    tautological_join_sqls = [
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON (a.wafer_id IS NOT NULL) = (b.wafer_id IS NOT NULL)",
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON (a.slot_no >= 0) = (b.step_seq >= 0)",
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON (CASE WHEN a.wafer_id IS NOT NULL THEN 1 ELSE 1 END) = (CASE WHEN b.wafer_id IS NOT NULL THEN 1 ELSE 1 END)",
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON IF(a.wafer_id IS NOT NULL, 1, 1) = IF(b.wafer_id IS NOT NULL, 1, 1)",
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON (0 * a.slot_no) = (0 * b.step_seq)",
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON (a.slot_no - a.slot_no) = (b.step_seq - b.step_seq)",
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON COALESCE('x', a.wafer_id) = COALESCE('x', b.wafer_id)",
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON (a.wafer_id = a.wafer_id) = (b.wafer_id = b.wafer_id)",
+        "SELECT a.wafer_id, b.wafer_id FROM v_wafer_summary a JOIN v_lot_routing b ON COALESCE(a.wafer_id IS NOT NULL, TRUE) = COALESCE(b.wafer_id IS NOT NULL, TRUE)",
+    ]
+    for bad_sql in tautological_join_sqls:
+        with pytest.raises(SqlGuardError):
+            validate_and_rewrite_sql(bad_sql)
+
+    # Positive sanity: legitimate equi-joins (bare cols, LOWER/TRIM, CAST, non-constant COALESCE, concat, slot offset) pass & execute
+    benign_join_sqls = [
+        "SELECT a.wafer_id, b.chamber_id FROM v_wafer_summary a JOIN v_lot_routing b ON a.wafer_id = b.wafer_id LIMIT 5",
+        "SELECT a.wafer_id, b.chamber_id FROM v_wafer_summary a JOIN v_lot_routing b ON LOWER(TRIM(a.wafer_id)) = LOWER(TRIM(b.wafer_id)) LIMIT 5",
+        "SELECT r.step_id, h.avg_yield_pct FROM v_lot_routing r JOIN v_tool_history h ON COALESCE(r.chamber_id, '') = COALESCE(h.chamber_id, '') AND r.tool_id = h.tool_id LIMIT 5",
+        "SELECT r.wafer_id, h.avg_yield_pct FROM v_lot_routing r JOIN v_tool_history h ON r.step_id || ':' || r.tool_id = h.step_id || ':' || h.tool_id LIMIT 5",
+        "SELECT a.wafer_id, b.wafer_id AS next_wid FROM v_wafer_summary a JOIN v_wafer_summary b ON a.lot_id = b.lot_id AND a.slot_no + 1 = b.slot_no LIMIT 5",
+        "SELECT a.wafer_id, h.avg_yield_pct FROM v_wafer_summary a JOIN v_tool_history h ON CAST(a.created_date AS DATE) = CAST(h.stat_date AS DATE) LIMIT 5",
+    ]
+    ddb = YmsDuckDBStore(BASE_DIR / "data" / "yms_analytics.duckdb")
+    for ok_sql in benign_join_sqls:
+        validated = validate_and_rewrite_sql(ok_sql, max_limit=10)
+        assert validated.enforced_limit == 5
+        exec_res = ddb.execute_readonly_sql(ok_sql, max_limit=10)
+        assert isinstance(exec_res["rows"], list)
+
+    # 2. Concurrent FDC case revoke race protection (zero archive loss) + BFF proxy response header stripping
+    db_path = tmp_path / "r89_boundary.db"
+    sdb = YmsSqliteStore(db_path)
+    cfg = replace(
+        get_settings(),
+        sqlite_path=db_path,
+        fdc_base_url="http://fdc.invalid:8001",
+        fdc_admin_api_key="fdc-secret-key",
+        deepseek_api_key="sk-test-r89",
+        vlm_api_key="",
+        vision_vlm_enabled=False,
+        max_daily_llm_calls=20,
+    )
+    monkeypatch.setattr(main_mod, "get_settings", lambda: cfg)
+    monkeypatch.setattr(main_mod.YmsSqliteStore, "from_settings", lambda _c=None: sdb)
+
+    remote_chunks: dict[str, dict] = {
+        "case-r89-race": {
+            "chunk_id": "case-r89-race",
+            "title": "RF 匹配器瞬态反射案例",
+            "subsystem": "rf_match",
+            "text": "反射功率超过阈值并伴随 Vat Valve 漂移。",
+        }
+    }
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload=None, text: str = "", headers: dict | None = None) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text
+            self.headers = headers or {"content-type": "application/json"}
+            self.content = (
+                json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                if payload is not None
+                else text.encode("utf-8")
+            )
+
+        def json(self):
+            return self._payload
+
+    class _ConcurrentFdcAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url: str, **kwargs):
+            await asyncio.sleep(0.02)
+            return _FakeResp(200, list(remote_chunks.values()))
+
+        async def delete(self, url: str, headers=None, **kwargs):
+            await asyncio.sleep(0.03)
+            cid = url.rsplit("/", 1)[-1]
+            if cid in remote_chunks:
+                remote_chunks.pop(cid)
+                return _FakeResp(200, {"deleted": cid})
+            return _FakeResp(404, {"detail": "not found"}, text="not found")
+
+        async def post(self, url: str, headers=None, json=None, **kwargs):
+            await asyncio.sleep(0.02)
+            if isinstance(json, dict) and json.get("chunk_id"):
+                remote_chunks[json["chunk_id"]] = {
+                    "chunk_id": json["chunk_id"],
+                    "title": json.get("title", ""),
+                    "subsystem": json.get("subsystem", "vacuum_pressure"),
+                    "text": json.get("body", ""),
+                }
+            return _FakeResp(201, {"created": True})
+
+        async def request(self, method: str, url: str, headers=None, content=None, **kwargs):
+            return _FakeResp(
+                200,
+                {"ok": True},
+                headers={
+                    "content-type": "application/json",
+                    "set-cookie": "fdc_session=evil; Path=/",
+                    "access-control-allow-origin": "*",
+                    "access-control-allow-credentials": "true",
+                    "keep-alive": "timeout=5",
+                    "x-custom-safe": "kept",
+                },
+            )
+
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", _ConcurrentFdcAsyncClient)
+
+    async def _run_concurrent_revokes():
+        fake_req = SimpleNamespace(
+            headers={"host": "testserver"},
+            url=SimpleNamespace(netloc="testserver", scheme="http"),
+        )
+        body = main_mod.CaseRevokeRequest(reason="并发防丢测试")
+        return await asyncio.gather(
+            main_mod.hub_fdc_revoke_case("case-r89-race", body, fake_req),  # type: ignore[arg-type]
+            main_mod.hub_fdc_revoke_case("case-r89-race", body, fake_req),  # type: ignore[arg-type]
+            return_exceptions=True,
+        )
+
+    race_results = asyncio.run(_run_concurrent_revokes())
+    ok_res = [r for r in race_results if isinstance(r, dict)]
+    err_res = [r for r in race_results if isinstance(r, main_mod.HTTPException)]
+    assert len(ok_res) == 1
+    assert len(err_res) == 1 and err_res[0].status_code == 404
+    assert "case-r89-race" not in remote_chunks
+
+    # Critical Write -> Read-Back: archive MUST remain intact (NOT wiped by 2nd request rollback) & restore cleanly
+    archived = sdb.get_archived_fdc_case("case-r89-race")
+    assert archived is not None and archived["status"] == "revoked"
+    assert "反射功率" in archived["body"]
+
+    client = TestClient(app)
+    restore_resp = client.post("/api/hub/fdc/cases/case-r89-race/restore")
+    assert restore_resp.status_code == 200
+    assert "case-r89-race" in remote_chunks
+    assert sdb.get_archived_fdc_case("case-r89-race")["status"] == "active"
+
+    # Lock table eviction bound: >256 distinct chunk_ids never grow unboundedly
+    async def _check_lock_bound() -> int:
+        loop = asyncio.get_running_loop()
+        for i in range(320):
+            main_mod._get_fdc_case_mutation_lock(f"case-evict-{i}")
+        return len(main_mod._FDC_CASE_MUTATION_LOCKS[loop])
+
+    assert asyncio.run(_check_lock_bound()) <= 256
+
+    # BFF reverse proxy strips upstream Set-Cookie, Access-Control-*, and hop-by-hop headers
+    proxy_resp = client.get("/fdc-proxy/api/settings")
+    assert proxy_resp.status_code == 200
+    hdrs_low = {k.lower(): v for k, v in proxy_resp.headers.items()}
+    assert "set-cookie" not in hdrs_low
+    assert "keep-alive" not in hdrs_low
+    assert "access-control-allow-credentials" not in hdrs_low
+    assert hdrs_low.get("x-custom-safe") == "kept"
+
+    # 3. SQLite revoke_verified_case BEGIN IMMEDIATE concurrency + None reason + submit_review ghost-link pruning
+    def _seed_r89(aid: str, chamber: str = "CH-B") -> None:
+        sdb.save_analysis(
+            analysis_id=aid,
+            wafer_id="LOT-202612-01-W01",
+            lot_id="LOT-202612-01",
+            vision_route="onnx_only",
+            final_pattern="Edge-Ring",
+            yield_pct=80.0,
+            status="pending_review",
+            report={
+                "defect_pattern": "Edge-Ring",
+                "executive_summary": f"{aid} 聚焦环边缘环失效",
+                "root_cause_hypotheses": [
+                    {"step_id": "ETCH_MAIN", "tool_id": "ETCH-03", "chamber_id": chamber}
+                ],
+                "eight_d_draft": {"d5_corrective_actions": ["更换聚焦环"]},
+            },
+            trace=[],
+            usage={},
+        )
+
+    _seed_r89("ANA-R89-1", chamber="CH-G")
+    _seed_r89("ANA-R89-2", chamber="CH-G")
+    cid_g = sdb.submit_review("ANA-R89-1", decision="confirmed")["case_id"]
+    assert cid_g is not None
+
+    # Inject ghost/orphan & non-confirmed links into verified_case_analyses
+    _seed_r89("ANA-R89-PEND", chamber="CH-G")
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO verified_case_analyses (case_id, analysis_id, linked_at) VALUES (?, ?, ?)",
+            (cid_g, "ANA-R89-GHOST", "2026-12-27T00:00:00+00:00"),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO verified_case_analyses (case_id, analysis_id, linked_at) VALUES (?, ?, ?)",
+            (cid_g, "ANA-R89-PEND", "2026-12-27T00:00:00+00:00"),
+        )
+        conn.commit()
+
+    # Merging ANA-R89-2 prunes ghost + pending links and sets exact hit_count == 2 (not 4)
+    merge_res = sdb.submit_review("ANA-R89-2", decision="confirmed")
+    assert merge_res["case_id"] == cid_g and merge_res["merged"] is True
+    active_g = next(c for c in sdb.list_verified_cases(status="active") if c["case_id"] == cid_g)
+    assert active_g["hit_count"] == 2
+
+    # Revoke with None reason safely uses default, then inject ghost link again and re-confirm ANA-R89-1
+    rev_g = sdb.revoke_verified_case(cid_g, reason=None)
+    assert rev_g["status"] == "revoked"
+    assert rev_g["revoked_reason"] == "误操作或结论已过时"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO verified_case_analyses (case_id, analysis_id, linked_at) VALUES (?, ?, ?)",
+            (cid_g, "ANA-R89-GHOST-2", "2026-12-27T00:00:00+00:00"),
+        )
+        conn.commit()
+    reconf_g = sdb.submit_review("ANA-R89-1", decision="confirmed")
+    assert reconf_g["case_id"] == cid_g
+    active_g2 = next(c for c in sdb.list_verified_cases(status="active") if c["case_id"] == cid_g)
+    assert active_g2["hit_count"] == 2
+
+    # Concurrent revoke_verified_case + submit_review under ThreadPoolExecutor never raises database is locked
+    for idx in range(6):
+        _seed_r89(f"ANA-R89-CONC-{idx}", chamber=f"CH-C{idx % 2}")
+
+    def _conc_worker(idx: int) -> str:
+        ws = YmsSqliteStore(db_path)
+        if idx % 2 == 0:
+            ws.submit_review(f"ANA-R89-CONC-{idx}", decision="confirmed")
+            return "confirmed"
+        ws.revoke_verified_case(cid_g, reason=f"并发作废-{idx}")
+        return "revoked"
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        conc_outcomes = list(pool.map(_conc_worker, range(6)))
+    assert len(conc_outcomes) == 6
+
+    # 4. Graph LLM protocol normalization (malformed tool_calls) + _format_tool_result_for_llm NaN/max_chars guard
+    def _reject_nan(token: str) -> None:
+        raise ValueError(f"Non-RFC8259 constant: {token}")
+
+    dirty_payload = {
+        "ok": True,
+        "evidence_id": "SQL-01",
+        "purpose": "验证 NaN 与超长字段",
+        "nan_val": float("nan"),
+        "inf_val": float("inf"),
+        "np_val": np.float32(12.5),
+        "giant_cell": "X" * 10000,
+    }
+    formatted = graph_mod._format_tool_result_for_llm(dirty_payload, max_chars=500)
+    assert len(formatted) <= 4800
+    parsed_fmt = json.loads(formatted, parse_constant=_reject_nan)
+    assert parsed_fmt["ok"] is True
+    assert parsed_fmt["evidence_id"] == "SQL-01"
+    assert parsed_fmt["nan_val"] is None and parsed_fmt["inf_val"] is None
+    assert abs(parsed_fmt["np_val"] - 12.5) < 1e-4
+    assert parsed_fmt["fields_truncated"] is True
+    assert len(parsed_fmt["giant_cell"]) < 300
+
+    # Pathological 400-key payload hits final hard cap while preserving valid RFC 8259 JSON & evidence_id
+    pathological = {"ok": True, "evidence_id": "SQL-02", **{f"k_{i}": f"v_{i}_" + "A" * 20 for i in range(400)}}
+    formatted_huge = graph_mod._format_tool_result_for_llm(pathological, max_chars=500)
+    assert len(formatted_huge) <= 4800
+    parsed_huge = json.loads(formatted_huge, parse_constant=_reject_nan)
+    assert parsed_huge["ok"] is True
+    assert parsed_huge["evidence_id"] == "SQL-02"
+    assert parsed_huge["truncated"] is True
+
+    # End-to-end stream_yms_analysis with malformed assistant tool_calls (missing role, missing id, non-dict item, dict args)
+    captured_step2_messages: list[dict] = []
+    call_idx = 0
+
+    async def _fake_malformed_tc_llm(messages, settings, with_tools=True, json_mode=False):
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            # Intentionally omit "role", omit "id" on first tool_call, pass dict arguments, and include non-dict noise
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "function": {
+                                        "name": "search_yms_knowledge",
+                                        "arguments": {"query": "Edge-Ring 聚焦环", "defect_type": "Edge-Ring"},
+                                    }
+                                },
+                                "corrupted-non-dict-tool-call",
+                            ],
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 20, "total_tokens": 60},
+            }
+        captured_step2_messages.extend(json.loads(json.dumps(messages, ensure_ascii=False)))
+        rep = {
+            "defect_pattern": "Edge-Ring",
+            "is_composite": False,
+            "severity": "high",
+            "executive_summary": "晶圆边缘环失效，独立上传无过站路由不强行归因机台。",
+            "root_cause_hypotheses": [],
+            "cited_evidence_ids": ["ONNX-01", "KB-01"],
+            "eight_d_draft": {
+                "d2_problem": "边缘环失效。",
+                "d3_containment": ["隔离当前上传晶圆待复核。"],
+                "d4_root_cause": "疑似聚焦环磨损引起边缘环失效，需补充 MES 路由。",
+                "d5_corrective_actions": ["核查对应刻蚀腔室聚焦环 RF 时长。"],
+                "d6_verification": ["追踪控片良率恢复 >= 96%。"],
+            },
+        }
+        return {
+            "choices": [{"message": {"role": "assistant", "content": json.dumps(rep, ensure_ascii=False)}}],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 30, "total_tokens": 80},
+        }
+
+    monkeypatch.setattr(graph_mod, "_call_deepseek_chat", _fake_malformed_tc_llm)
+    wm = np.array([[2, 2, 2, 2], [2, 1, 1, 2], [2, 1, 1, 2], [2, 2, 2, 2]], dtype=np.uint8)
+
+    async def _run_malformed_tc_stream():
+        evts = []
+        async for ev in graph_mod.stream_yms_analysis(
+            wafer_map=wm,
+            wafer_id="R89-MALFORMED-TC",
+            lot_id="CUSTOM_UPLOAD",
+            force_deep=True,
+            include_wafer_snapshot=True,
+            settings=cfg,
+            duckdb_store=ddb,
+            sqlite_store=sdb,
+        ):
+            evts.append(ev)
+        return evts
+
+    evts = asyncio.run(_run_malformed_tc_stream())
+    done_evt = next(e["data"] for e in evts if e["event"] == "done")
+    assert done_evt["report"]["generation_mode"].startswith("deepseek_verified:")
+
+    # Verify Step 2 assistant tool_calls and subsequent tool messages match OpenAI protocol 1:1
+    asst_msgs = [m for m in captured_step2_messages if m.get("role") == "assistant"]
+    tool_msgs = [m for m in captured_step2_messages if m.get("role") == "tool"]
+    assert len(asst_msgs) == 1
+    assert len(asst_msgs[0]["tool_calls"]) == 2
+    assert len(tool_msgs) == 2
+    for tc_item, tool_reply in zip(asst_msgs[0]["tool_calls"], tool_msgs):
+        assert tc_item["type"] == "function"
+        assert tc_item["id"] == tool_reply["tool_call_id"]
+        assert isinstance(tc_item["function"]["arguments"], str)
+        json.loads(tool_reply["content"], parse_constant=_reject_nan)
+    assert sdb.get_analysis(done_evt["analysis_id"]) is not None
+
+
+
 
 
 

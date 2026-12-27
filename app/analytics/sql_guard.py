@@ -342,6 +342,101 @@ def _side_table_possibilities(
     return can_rhs, can_prior
 
 
+_SINGLE_ARG_KEY_TRANSFORMS = (
+    exp.Cast,
+    exp.TryCast,
+    exp.Lower,
+    exp.Upper,
+    exp.Trim,
+    exp.Substring,
+    exp.Left,
+    exp.Right,
+    exp.Date,
+    exp.Year,
+    exp.Month,
+    exp.Day,
+)
+
+_TEMPORAL_KEY_TRANSFORMS = (
+    exp.DateTrunc,
+    exp.TimeToStr,
+    exp.StrToTime,
+    exp.StrToDate,
+)
+
+
+def _is_scalar_key_literal(expr: exp.Expression) -> bool:
+    unwrapped = _unwrap_parens(expr)
+    if isinstance(unwrapped, exp.Literal):
+        return True
+    if isinstance(unwrapped, exp.Neg) and isinstance(unwrapped.this, exp.Literal):
+        return True
+    return False
+
+
+def _is_valid_join_key_operand(expr: exp.Expression) -> bool:
+    """Return True iff expr is a real column or safe deterministic scalar key transform (never a predicate/CASE/zero-fold)."""
+    node = _unwrap_parens(expr)
+    if isinstance(node, exp.Column):
+        return True
+    if isinstance(node, _SINGLE_ARG_KEY_TRANSFORMS):
+        return isinstance(node.this, exp.Expression) and _is_valid_join_key_operand(node.this)
+    if isinstance(node, _TEMPORAL_KEY_TRANSFORMS):
+        primary_candidates = [
+            arg for arg in (node.this, node.expression) if isinstance(arg, exp.Expression)
+        ]
+        if not primary_candidates:
+            return False
+        has_valid_key = False
+        for arg in primary_candidates:
+            if _is_valid_join_key_operand(arg):
+                has_valid_key = True
+            elif not _is_scalar_key_literal(arg):
+                return False
+        return has_valid_key
+    if isinstance(node, exp.Coalesce):
+        # First argument must itself be a real key operand; leading constant literal like COALESCE('x', col)
+        # short-circuits to a constant and collapses the JOIN into a Cartesian product.
+        if not isinstance(node.this, exp.Expression) or not _is_valid_join_key_operand(node.this):
+            return False
+        for extra in node.expressions:
+            if not isinstance(extra, exp.Expression):
+                return False
+            if not (_is_valid_join_key_operand(extra) or _is_scalar_key_literal(extra) or isinstance(_unwrap_parens(extra), exp.Null)):
+                return False
+        return True
+    if isinstance(node, (exp.Concat, exp.DPipe)):
+        parts: list[exp.Expression] = []
+        if isinstance(node, exp.DPipe):
+            if isinstance(node.this, exp.Expression):
+                parts.append(node.this)
+            if isinstance(node.expression, exp.Expression):
+                parts.append(node.expression)
+        else:
+            parts.extend(e for e in node.expressions if isinstance(e, exp.Expression))
+        if not parts:
+            return False
+        has_key = False
+        for part in parts:
+            if _is_valid_join_key_operand(part):
+                has_key = True
+            elif not _is_scalar_key_literal(part):
+                return False
+        return has_key
+    if isinstance(node, (exp.Add, exp.Sub)):
+        # Allow simple offset joins like `a.slot_no + 1 = b.slot_no` while rejecting `a.slot_no - a.slot_no`.
+        if not isinstance(node.this, exp.Expression) or not isinstance(node.expression, exp.Expression):
+            return False
+        lhs_key = _is_valid_join_key_operand(node.this)
+        rhs_key = _is_valid_join_key_operand(node.expression)
+        if lhs_key and _is_scalar_key_literal(node.expression):
+            return True
+        if isinstance(node, exp.Add) and rhs_key and _is_scalar_key_literal(node.this):
+            return True
+        return False
+    return False
+
+
 def _is_cross_table_join_predicate(
     expr: exp.Expression,
     *,
@@ -369,6 +464,8 @@ def _is_cross_table_join_predicate(
     left = _unwrap_parens(node.left)
     right = _unwrap_parens(node.right)
     if left == right:
+        return False
+    if not _is_valid_join_key_operand(left) or not _is_valid_join_key_operand(right):
         return False
     left_cols = _collect_direct_columns(left)
     right_cols = _collect_direct_columns(right)
