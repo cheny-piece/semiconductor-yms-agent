@@ -26,6 +26,14 @@ from app.agent.graph import stream_yms_analysis
 from app.agent.knowledge import YMS_KNOWLEDGE_DOCS, compact_documents_for_llm, search_knowledge_and_cases
 from app.agent.verifier import render_8d_markdown
 from app.analytics.duckdb_store import YmsDuckDBStore
+from app.analytics.sim_sandbox import (
+    get_sim_sandbox_store,
+    inject_sim_lot,
+    is_sim_lot_id,
+    is_sim_wafer_id,
+    list_sim_lots,
+    reset_sim_sandbox,
+)
 from app.config import get_settings
 from app.db.sqlite_store import ReviewStateError, YmsSqliteStore
 from app.http_pool import (
@@ -154,6 +162,20 @@ class CaseRevokeRequest(BaseModel):
     reason: Optional[str] = Field(default="误操作或结论已过时", max_length=1000)
 
 
+class SimInjectLotRequest(BaseModel):
+    lot_id: str = Field(min_length=9, max_length=48)
+    mode: Literal["single_root", "confounder", "subthreshold", "composite", "abstain", "normal"]
+    pattern: str = Field(default="Edge-Ring", min_length=2, max_length=32)
+    product_code: str = Field(default="N7_LOGIC_A", min_length=2, max_length=32)
+    primary_root: Optional[list[str]] = None
+    secondary_root: Optional[list[str]] = None
+    confounder: Optional[list[str]] = None
+    secondary_pattern: Optional[str] = None
+    pm_note: str = ""
+    rf_hours: float = 385.0
+    seed: int = 20261228
+
+
 _FAVICON_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
     '<rect width="32" height="32" rx="7" fill="#4f46e5"/>'
@@ -229,9 +251,16 @@ def _open_sqlite_store_sync(cfg: Any | None = None) -> YmsSqliteStore:
 
 @app.get("/api/yms/lots")
 async def list_lots() -> dict[str, Any]:
-    ddb = YmsDuckDBStore.from_settings()
+    cfg = get_settings()
+    ddb = YmsDuckDBStore.from_settings(cfg)
+
+    def _query() -> list[dict[str, Any]]:
+        sim_lots = list_sim_lots(cfg)
+        base_lots = ddb.list_lots()
+        return sim_lots + base_lots
+
     try:
-        lots = await asyncio.to_thread(ddb.list_lots)
+        lots = await asyncio.to_thread(_query)
     except (FileNotFoundError, duckdb.Error) as exc:
         raise _duckdb_unavailable_http_error(exc) from exc
     return {"lots": lots}
@@ -239,7 +268,10 @@ async def list_lots() -> dict[str, Any]:
 
 @app.get("/api/yms/lots/{lot_id}/wafers")
 async def list_lot_wafers(lot_id: str) -> dict[str, Any]:
-    ddb = YmsDuckDBStore.from_settings()
+    cfg = get_settings()
+    ddb = get_sim_sandbox_store(cfg) if is_sim_lot_id(lot_id) else YmsDuckDBStore.from_settings(cfg)
+    if ddb is None:
+        raise HTTPException(status_code=404, detail=f"Lot '{lot_id}' not found.")
     try:
         wafers = await asyncio.to_thread(ddb.list_wafers, lot_id)
     except (FileNotFoundError, duckdb.Error) as exc:
@@ -251,7 +283,10 @@ async def list_lot_wafers(lot_id: str) -> dict[str, Any]:
 
 @app.get("/api/yms/wafers/{wafer_id}")
 async def get_wafer_detail(wafer_id: str) -> dict[str, Any]:
-    ddb = YmsDuckDBStore.from_settings()
+    cfg = get_settings()
+    ddb = get_sim_sandbox_store(cfg) if is_sim_wafer_id(wafer_id) else YmsDuckDBStore.from_settings(cfg)
+    if ddb is None:
+        raise HTTPException(status_code=404, detail=f"Wafer '{wafer_id}' not found.")
     try:
         rec = await asyncio.to_thread(ddb.get_wafer_detail_with_routing, wafer_id)
     except (FileNotFoundError, duckdb.Error) as exc:
@@ -259,6 +294,35 @@ async def get_wafer_detail(wafer_id: str) -> dict[str, Any]:
     if rec is None:
         raise HTTPException(status_code=404, detail=f"Wafer '{wafer_id}' not found.")
     return rec
+
+
+@app.post("/api/yms/sim/inject")
+async def inject_simulated_yms_lot(req: SimInjectLotRequest) -> dict[str, Any]:
+    cfg = get_settings()
+    try:
+        return await asyncio.to_thread(
+            inject_sim_lot,
+            lot_id=req.lot_id,
+            mode=req.mode,
+            pattern=req.pattern,
+            product_code=req.product_code,
+            primary_root=req.primary_root,
+            secondary_root=req.secondary_root,
+            confounder=req.confounder,
+            secondary_pattern=req.secondary_pattern,
+            pm_note=req.pm_note,
+            rf_hours=req.rf_hours,
+            seed=req.seed,
+            cfg=cfg,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.delete("/api/yms/sim/reset")
+async def reset_simulated_yms_lots() -> dict[str, Any]:
+    cfg = get_settings()
+    return await asyncio.to_thread(reset_sim_sandbox, cfg)
 
 
 _MAX_ANALYZE_STREAM_BODY_BYTES = 3 * 1024 * 1024
@@ -359,7 +423,8 @@ async def analyze_wafer_stream(request: Request) -> StreamingResponse:
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail=exc.errors()) from exc
 
-    ddb = YmsDuckDBStore.from_settings(cfg)
+    use_sim_store = is_sim_wafer_id(req.wafer_id) or is_sim_lot_id(req.lot_id)
+    ddb = (get_sim_sandbox_store(cfg) if use_sim_store else None) or YmsDuckDBStore.from_settings(cfg)
 
     force_deep = bool(req.force_deep)
     is_custom_upload = bool(req.csv_text)
@@ -1847,6 +1912,10 @@ async def fdc_reverse_proxy(request: Request, subpath: str = "") -> Response:
         media_type=content_type.split(";")[0] if content_type else None,
     )
 
+
+from app.a2a_router import router as a2a_router
+
+app.include_router(a2a_router)
 
 # Serve built React frontend when frontend/dist exists
 _cfg = get_settings()
