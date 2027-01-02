@@ -20,10 +20,9 @@ def test_health_degraded_favicon_and_index_serving(tmp_path, monkeypatch) -> Non
     assert fav.status_code == 200
     assert "image/svg+xml" in fav.headers["content-type"]
 
-    if (BASE_DIR / "frontend" / "dist" / "index.html").exists():
-        root = client.get("/")
-        assert root.status_code == 200
-        assert "text/html" in root.headers["content-type"]
+    # Backend-only service: standalone frontend "/" is unmounted (404)
+    root = client.get("/")
+    assert root.status_code == 404
 
     # Degraded health when ONNX / DuckDB / SQLite fails
     bad_cfg = replace(

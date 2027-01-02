@@ -622,18 +622,9 @@ def test_sse_safe_gzip_cache_headers_bounded_stream_body_and_concurrent_fdc(tmp_
     assert wafer_resp.headers.get("content-encoding") == "gzip"
     assert "routing" in wafer_resp.json()
 
-    # 2. Index HTML uses no-cache; hashed /assets/* gets immutable long-lived cache + gzip
-    dist_dir = BASE_DIR / "frontend" / "dist"
-    if (dist_dir / "index.html").exists():
-        root_resp = client.get("/", headers={"Accept-Encoding": "gzip"})
-        assert root_resp.status_code == 200
-        assert "no-cache" in root_resp.headers.get("cache-control", "")
-        js_files = list((dist_dir / "assets").glob("*.js")) if (dist_dir / "assets").exists() else []
-        if js_files:
-            asset_resp = client.get(f"/assets/{js_files[0].name}", headers={"Accept-Encoding": "gzip"})
-            assert asset_resp.status_code == 200
-            assert "immutable" in asset_resp.headers.get("cache-control", "")
-            assert asset_resp.headers.get("content-encoding") == "gzip"
+    # 2. Backend-only service: standalone frontend "/" and "/assets/*" are unmounted (404)
+    assert client.get("/").status_code == 404
+    assert client.get("/assets/index.js").status_code == 404
 
     # 3. SSE stream MUST bypass GZip even when client sends Accept-Encoding: gzip
     async def _tiny_stream(**_kwargs):

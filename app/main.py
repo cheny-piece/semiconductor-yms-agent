@@ -16,8 +16,7 @@ import numpy as np
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import PlainTextResponse, Response, StreamingResponse
 import httpx
 from pydantic import BaseModel, Field, ValidationError
 
@@ -1916,17 +1915,3 @@ async def fdc_reverse_proxy(request: Request, subpath: str = "") -> Response:
 from app.a2a_router import router as a2a_router
 
 app.include_router(a2a_router)
-
-# Serve built React frontend when frontend/dist exists
-_cfg = get_settings()
-if _cfg.frontend_dist_dir.exists() and (_cfg.frontend_dist_dir / "index.html").exists():
-    assets_dir = _cfg.frontend_dist_dir / "assets"
-    if assets_dir.exists():
-        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
-
-    @app.get("/", include_in_schema=False)
-    def serve_index() -> FileResponse:
-        return FileResponse(
-            str(_cfg.frontend_dist_dir / "index.html"),
-            headers={"Cache-Control": "no-cache"},
-        )
