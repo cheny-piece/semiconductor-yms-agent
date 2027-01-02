@@ -667,20 +667,22 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
             )}
             {bench.commonality && (() => {
               const comm = bench.commonality;
-              const abnLots = Number(comm.abnormal_lots);
-              const normLots = Number(comm.normal_control_lots);
-              const compLots = Number(comm.composite_dual_lots);
+              const toFiniteNum = (v) =>
+                v != null && v !== "" && typeof v !== "boolean" ? Number(v) : NaN;
+              const abnLots = toFiniteNum(comm.abnormal_lots);
+              const normLots = toFiniteNum(comm.normal_control_lots);
+              const compLots = toFiniteNum(comm.composite_dual_lots);
               const totalLots =
                 (Number.isFinite(abnLots) ? abnLots : 0) +
                 (Number.isFinite(normLots) ? normLots : 0) +
                 (Number.isFinite(compLots) ? compLots : 0);
-              const top1Val = Number(comm.top1_hit_rate);
+              const top1Val = toFiniteNum(comm.top1_hit_rate);
               const top1Pct = Number.isFinite(top1Val) ? `${(top1Val * 100).toFixed(0)}%` : "--";
-              const fprVal = comm.normal_lot_false_positive_rate != null ? Number(comm.normal_lot_false_positive_rate) : NaN;
+              const fprVal = toFiniteNum(comm.normal_lot_false_positive_rate);
               const fprPct = Number.isFinite(fprVal) ? `${(fprVal * 100).toFixed(0)}%` : "--";
-              const compVal = comm.composite_both_roots_top3_rate != null ? Number(comm.composite_both_roots_top3_rate) : NaN;
+              const compVal = toFiniteNum(comm.composite_both_roots_top3_rate);
               const compPct = Number.isFinite(compVal) ? `${(compVal * 100).toFixed(0)}%` : null;
-              const p95Val = comm.p95_latency_ms != null ? Number(comm.p95_latency_ms) : NaN;
+              const p95Val = toFiniteNum(comm.p95_latency_ms);
               const p95Text = Number.isFinite(p95Val) ? `${p95Val}ms` : "--";
               return (
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">

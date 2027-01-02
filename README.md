@@ -64,20 +64,20 @@ ONNX 小模型基于 **8,942 片真实 WM-811K 训练晶圆**（`train.pkl`）�
 ---
 
 <!-- BENCHMARK_SYNC:START -->
-<!-- BENCHMARK_META: {"service":"semiconductor-yms-agent","generated_at":"2027-01-02T10:05:59.535099+00:00","test_count":237,"cache_hit_rate":1.0,"memory_rss_mb":128.92,"eval_metrics":{"commonality_top1_hit_rate":1.0,"commonality_top3_hit_rate":1.0,"commonality_fpr":0.0,"vision_report_present":true,"ecs_rss_mb":154.8}} -->
+<!-- BENCHMARK_META: {"service":"semiconductor-yms-agent","generated_at":"2027-01-02T12:05:24.484196+00:00","test_count":243,"cache_hit_rate":1.0,"memory_rss_mb":128.62,"eval_metrics":{"commonality_top1_hit_rate":1.0,"commonality_top3_hit_rate":1.0,"commonality_fpr":0.0,"vision_report_present":true,"ecs_rss_mb":152.7}} -->
 ### 最新实测量化对照（`eval-compare` 自动同步）
-- **同步时间**：`2027-01-02T10:05:59.535099+00:00` | **回归测试**：**`237 passed`**
+- **同步时间**：`2027-01-02T12:05:24.484196+00:00` | **回归测试**：**`243 passed`**
 
 | 维度 | Before（基线/冷态） | After（当前/缓存态） | 变化量 |
 |---|---:|---:|---:|
 | 缓存命中率 | 100.0% | 100.0% | +0.0 pp |
-| P50 延迟 | 22.31 ms | 24.40 ms | +2.09 ms |
-| P95 延迟 | 29.64 ms | 33.49 ms | +3.85 ms |
-| 进程 RSS | 128.38 MB | 128.92 MB | +0.54 MB |
+| P50 延迟 | 24.40 ms | 21.19 ms | -3.21 ms |
+| P95 延迟 | 33.49 ms | 24.34 ms | -9.15 ms |
+| 进程 RSS | 128.92 MB | 128.62 MB | -0.30 MB |
 
 **真实场景评测指标**：
 - `commonality_top1_hit_rate`: `1.0`
-- `ecs_rss_mb`: `154.8`
+- `ecs_rss_mb`: `152.7`
 <!-- BENCHMARK_SYNC:END -->
 
 ## 快速启动

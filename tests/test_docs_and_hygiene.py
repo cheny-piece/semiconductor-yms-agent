@@ -71,6 +71,9 @@ def test_agent_registry_benchmark_contract_and_error_rate_formatting() -> None:
     assert "{bench.load_test.error_rate}%" not in registry_jsx
     # Ensure L2/L3/L4 subcaptions bind dynamic JSON fields instead of hardcoded static ratios
     assert "L2 30 批次共性归因" not in registry_jsx
+    assert "const top1Val = Number(comm.top1_hit_rate)" not in registry_jsx
+    assert "toFiniteNum(comm.top1_hit_rate)" in registry_jsx
+    assert "typeof v !== \"boolean\"" in registry_jsx
     assert "comm.normal_lot_false_positive_rate" in registry_jsx
     assert "comm.composite_both_roots_top3_rate" in registry_jsx
     assert "comm.composite_dual_lots" in registry_jsx
@@ -1506,6 +1509,85 @@ def test_round95_p2_23_eval_e2e_vision_ablation_and_train_wafer_model_precedence
     pd.DataFrame([{"failureType": "NotAClass", "waferMap": np.zeros((4, 4), dtype=np.uint8)}]).to_pickle(empty_pkl)
     with pytest.raises(ValueError, match="No valid wafer maps"):
         train_wafer_model.load_wm811k_pickle(empty_pkl)
+
+
+def test_round99_deploy_reports_json_whitelist_and_top1_null_guard(tmp_path) -> None:
+    import importlib.util
+    import shutil
+    import subprocess
+    import tarfile
+
+    # 1. Frontend L2 top1_hit_rate null/empty/bool guard behavior verified via Node when available
+    node_exe = shutil.which("node")
+    if node_exe:
+        js_probe = (
+            "const toFiniteNum = (v) => (v != null && v !== '' && typeof v !== 'boolean' ? Number(v) : NaN);"
+            "const fmt = (v) => { const n = toFiniteNum(v); return Number.isFinite(n) ? `${(n * 100).toFixed(0)}%` : '--'; };"
+            "console.log(JSON.stringify({"
+            "  null_v: fmt(null), undef_v: fmt(undefined), empty_v: fmt(''),"
+            "  false_v: fmt(false), true_v: fmt(true), nan_v: fmt('bad'),"
+            "  zero_v: fmt(0), one_v: fmt(1.0), str_v: fmt('0.95')"
+            "}));"
+        )
+        proc = subprocess.run([node_exe, "-e", js_probe], capture_output=True, text=True, check=True)
+        res = json.loads(proc.stdout.strip())
+        assert res["null_v"] == "--"
+        assert res["undef_v"] == "--"
+        assert res["empty_v"] == "--"
+        assert res["false_v"] == "--"
+        assert res["true_v"] == "--"
+        assert res["nan_v"] == "--"
+        assert res["zero_v"] == "0%"
+        assert res["one_v"] == "100%"
+        assert res["str_v"] == "95%"
+
+    # 2. Workspace auto_iterate.py deploy tarball whitelist (when running inside workspace/worktree)
+    script_candidates = [
+        p / ".agents" / "scripts" / "auto_iterate.py"
+        for p in PROJECT_ROOT.parents
+    ]
+    auto_iter_path = next((p for p in script_candidates if p.is_file()), None)
+    if auto_iter_path is None:
+        return
+
+    spec = importlib.util.spec_from_file_location("_test_auto_iterate", str(auto_iter_path))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    pkg_root = tmp_path / "svc"
+    (pkg_root / "app").mkdir(parents=True)
+    (pkg_root / "app" / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    (pkg_root / "reports").mkdir(parents=True)
+    (pkg_root / "reports" / "eval_commonality.json").write_text('{"top1_hit_rate": 1.0}\n', encoding="utf-8")
+    (pkg_root / "reports" / "eval_e2e.json").write_text('{"total_cases": 10}\n', encoding="utf-8")
+    # Negative files under reports/ that MUST remain excluded
+    (pkg_root / "reports" / "chart.png").write_bytes(b"\x89PNG\r\n")
+    (pkg_root / "reports" / "summary.html").write_text("<html></html>", encoding="utf-8")
+    (pkg_root / "reports" / ".env.json").write_text('{"secret": 1}', encoding="utf-8")
+    (pkg_root / "reports" / "nested").mkdir(parents=True)
+    (pkg_root / "reports" / "nested" / "leak.json").write_text('{"nested": true}', encoding="utf-8")
+    (pkg_root / "data").mkdir(parents=True)
+    (pkg_root / "data" / "yms.duckdb").write_bytes(b"duck")
+
+    tar_out = tmp_path / "deploy.tgz"
+    count = mod.build_deploy_tarball(pkg_root, tar_out)
+    assert count == 3
+    with tarfile.open(tar_out, "r:gz") as tf:
+        members = sorted(tf.getnames())
+    assert members == [
+        "app/main.py",
+        "reports/eval_commonality.json",
+        "reports/eval_e2e.json",
+    ]
+    # Verify ECS rollback command also backs up reports/*.json
+    auto_iter_src = auto_iter_path.read_text(encoding="utf-8")
+    assert "reports/*.json" in auto_iter_src
+    # Verify parse_config accurately detects backend_only for YMS/FDC even when line contains backticked URL
+    assert mod.parse_config("semiconductor-yms-agent")["backend_only"] is True
+    assert mod.parse_config("semiconductor-fdc-agent")["backend_only"] is True
+    assert mod.parse_config("semiconductor-fab-supervisor")["backend_only"] is False
+
 
 
 
