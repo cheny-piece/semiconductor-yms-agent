@@ -20,8 +20,8 @@ def test_readme_metrics_match_model_and_eval_reports() -> None:
     e2e = json.loads((PROJECT_ROOT / "reports" / "eval_e2e.json").read_text(encoding="utf-8"))
     load_test = json.loads((PROJECT_ROOT / "reports" / "load_test.json").read_text(encoding="utf-8"))
 
-    # Negative: stale contradictory figures from earlier model versions must not reappear
-    for stale in ("862KB", "861.9 KB", "1.33 ms", "9.9%"):
+    # Negative: stale contradictory figures from earlier model/eval versions must not reappear
+    for stale in ("862KB", "861.9 KB", "1.33 ms", "9.9%", "10.0% (1/10)", "22.01 ms"):
         assert stale not in readme
 
     # Happy path / Docs-to-report alignment
@@ -30,7 +30,20 @@ def test_readme_metrics_match_model_and_eval_reports() -> None:
     assert str(meta["val_macro_f1"]) in readme
     assert str(vision["onnx_only"]["p50_latency_ms"]) in readme
     assert f"{round(vision['hybrid_onnx_plus_vlm']['overall_vlm_routing_rate'] * 100, 1)}%" in readme
+    assert commonality["fdr_method"] == "benjamini_hochberg"
+    assert commonality["normal_lot_false_positive_rate"] == 0.0
+    assert commonality["composite_dual_lots"] == 10
+    assert commonality["composite_both_roots_top3_rate"] == 1.0
+    assert commonality["composite_undiluted_delta_rate"] == 1.0
+    total_comm_lots = (
+        int(commonality["abnormal_lots"])
+        + int(commonality["normal_control_lots"])
+        + int(commonality["composite_dual_lots"])
+    )
+    assert f"{total_comm_lots} 批次" in readme
+    assert "0.0% (0/10)" in readme
     assert str(commonality["p50_latency_ms"]) in readme
+    assert str(commonality["p95_latency_ms"]) in readme
     assert f"{sql_eval['security_guard']['blocked_cases']}/{sql_eval['security_guard']['total_adversarial_cases']}" in readme
     non_empty_pct = round(float(sql_eval["live_text2sql"]["non_empty_result_rate"]) * 100.0, 1)
     assert f"{non_empty_pct}%" in readme
@@ -56,7 +69,11 @@ def test_agent_registry_benchmark_contract_and_error_rate_formatting() -> None:
     # Ensure error_rate ratio (0..1) is converted to percentage rather than raw "{error_rate}%"
     assert "* 100" in registry_jsx
     assert "{bench.load_test.error_rate}%" not in registry_jsx
-    # Ensure L3/L4 subcaptions bind dynamic JSON fields instead of hardcoded static ratios
+    # Ensure L2/L3/L4 subcaptions bind dynamic JSON fields instead of hardcoded static ratios
+    assert "L2 30 批次共性归因" not in registry_jsx
+    assert "comm.normal_lot_false_positive_rate" in registry_jsx
+    assert "comm.composite_both_roots_top3_rate" in registry_jsx
+    assert "comm.composite_dual_lots" in registry_jsx
     assert "bench.sql.security_guard?.blocked_cases" in registry_jsx
     assert "bench.sql.live_text2sql?.valid_execution_rate" in registry_jsx
     assert "onnx_fast_pass" in registry_jsx
@@ -68,6 +85,11 @@ def test_agent_registry_benchmark_contract_and_error_rate_formatting() -> None:
     data = resp.json()
     for key in ("vision", "commonality", "sql", "e2e", "load_test"):
         assert isinstance(data.get(key), dict), f"Missing benchmark section: {key}"
+    assert data["commonality"]["fdr_method"] == "benjamini_hochberg"
+    assert data["commonality"]["normal_lot_false_positive_rate"] == 0.0
+    assert data["commonality"]["composite_dual_lots"] == 10
+    assert data["commonality"]["composite_both_roots_top3_rate"] == 1.0
+    assert data["commonality"]["composite_undiluted_delta_rate"] == 1.0
     assert 0.0 <= float(data["load_test"]["error_rate"]) <= 1.0
 
 

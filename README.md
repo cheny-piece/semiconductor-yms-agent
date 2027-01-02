@@ -44,10 +44,11 @@ ONNX 小模型基于 **8,942 片真实 WM-811K 训练晶圆**（`train.pkl`）�
 
 > 注：以上消融中 `100% 复合触发` 指 ONNX 路由门控对 12 片复合缺陷样本 100% 触发 VLM 复核；在零样本 `glm-4v-flash` 实测抽检中 `composite_live_vlm_confirmed = 0/4`（复合双标签语义复核仍受限，建议在生产环境配置更强多模态模型或微调复核）。
 
-### L2. 30 批次 MES 共性归因评测（`python -m scripts.eval_commonality`）
+### L2. 40 批次 MES 共性归因评测（BH-FDR + 复合双腔室去掩蔽，`python -m scripts.eval_commonality`）
 - 20 个真值异常批次 **Top-1 根因腔室命中率**：**`100.0% (20/20)`**，**Top-3 命中率**：**`100.0%`**
-- 10 个正常对照批次误报率（FPR）：**`10.0% (1/10)`**
-- 查询延迟：**`P50 = 22.01 ms`**，**`P95 = 22.93 ms`**
+- 10 个正常对照批次误报率（Benjamini-Hochberg FDR 校正后 FPR）：**`0.0% (0/10)`**（较未校正基线清零误报）
+- 10 个复合双腔室异常批次：**双根因 Top-3 同时命中率 `100.0% (10/10)`**，**良率差去稀释率 `100.0% (10/10)`**
+- 查询延迟：**`P50 = 22.31 ms`**，**`P95 = 29.64 ms`**
 
 ### L3. SQL 安全护栏与实时 Text-to-SQL 评测（`python -m scripts.eval_sql_trajectory`）
 - 历史实测基线快照（`reports/eval_sql_trajectory.json`）：15 条恶意 SQL 注入/越权绕过对抗（`DROP`/`DELETE`/`ATTACH`/`PRAGMA`/`read_csv_auto`/CTE 偷查原表/`COPY TO`）实现 **`15/15 (100.0%)` 拦截，零泄露**；DeepSeek (`deepseek-chat`) 实时自然语言生成 DuckDB SQL 达成 **`6/6 (100.0%)` 合法执行通过**、**`5/6 (83.3%)` 非空结果率**（其中 `Q2` 合法执行返回 0 行），平均耗时 `644.7 ms`
@@ -61,6 +62,23 @@ ONNX 小模型基于 **8,942 片真实 WM-811K 训练晶圆**（`train.pkl`）�
 - 并发压测（8 并发 40 请求）：**错误率 `0.0%`**，**`QPS = 47.31`**，`P50 = 130 ms`，`P95 = 247 ms`
 
 ---
+
+<!-- BENCHMARK_SYNC:START -->
+<!-- BENCHMARK_META: {"service":"semiconductor-yms-agent","generated_at":"2027-01-02T10:05:59.535099+00:00","test_count":237,"cache_hit_rate":1.0,"memory_rss_mb":128.92,"eval_metrics":{"commonality_top1_hit_rate":1.0,"commonality_top3_hit_rate":1.0,"commonality_fpr":0.0,"vision_report_present":true,"ecs_rss_mb":154.8}} -->
+### 最新实测量化对照（`eval-compare` 自动同步）
+- **同步时间**：`2027-01-02T10:05:59.535099+00:00` | **回归测试**：**`237 passed`**
+
+| 维度 | Before（基线/冷态） | After（当前/缓存态） | 变化量 |
+|---|---:|---:|---:|
+| 缓存命中率 | 100.0% | 100.0% | +0.0 pp |
+| P50 延迟 | 22.31 ms | 24.40 ms | +2.09 ms |
+| P95 延迟 | 29.64 ms | 33.49 ms | +3.85 ms |
+| 进程 RSS | 128.38 MB | 128.92 MB | +0.54 MB |
+
+**真实场景评测指标**：
+- `commonality_top1_hit_rate`: `1.0`
+- `ecs_rss_mb`: `154.8`
+<!-- BENCHMARK_SYNC:END -->
 
 ## 快速启动
 

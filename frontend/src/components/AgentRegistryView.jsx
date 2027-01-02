@@ -665,17 +665,39 @@ export default function AgentRegistryView({ hub, loading, error, onRefresh, onSe
                 </div>
               </div>
             )}
-            {bench.commonality && (
-              <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                <div className="text-[11px] text-slate-600 dark:text-slate-400">L2 30 批次共性归因</div>
-                <div className="text-lg font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">
-                  Top-1 {(Number(bench.commonality.top1_hit_rate || 0) * 100).toFixed(0)}%
+            {bench.commonality && (() => {
+              const comm = bench.commonality;
+              const abnLots = Number(comm.abnormal_lots);
+              const normLots = Number(comm.normal_control_lots);
+              const compLots = Number(comm.composite_dual_lots);
+              const totalLots =
+                (Number.isFinite(abnLots) ? abnLots : 0) +
+                (Number.isFinite(normLots) ? normLots : 0) +
+                (Number.isFinite(compLots) ? compLots : 0);
+              const top1Val = Number(comm.top1_hit_rate);
+              const top1Pct = Number.isFinite(top1Val) ? `${(top1Val * 100).toFixed(0)}%` : "--";
+              const fprVal = comm.normal_lot_false_positive_rate != null ? Number(comm.normal_lot_false_positive_rate) : NaN;
+              const fprPct = Number.isFinite(fprVal) ? `${(fprVal * 100).toFixed(0)}%` : "--";
+              const compVal = comm.composite_both_roots_top3_rate != null ? Number(comm.composite_both_roots_top3_rate) : NaN;
+              const compPct = Number.isFinite(compVal) ? `${(compVal * 100).toFixed(0)}%` : null;
+              const p95Val = comm.p95_latency_ms != null ? Number(comm.p95_latency_ms) : NaN;
+              const p95Text = Number.isFinite(p95Val) ? `${p95Val}ms` : "--";
+              return (
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                    L2 {totalLots > 0 ? `${totalLots} 批次` : ""}共性归因{comm.fdr_method === "benjamini_hochberg" ? " · BH-FDR" : ""}
+                  </div>
+                  <div className="text-lg font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">
+                    Top-1 {top1Pct}
+                  </div>
+                  <div className="text-[10px] text-slate-600 dark:text-slate-400 mt-0.5">
+                    FPR {fprPct}
+                    {compPct != null ? ` · 双腔室 ${compPct}` : ""}
+                    {" · "}P95 {p95Text}
+                  </div>
                 </div>
-                <div className="text-[10px] text-slate-600 dark:text-slate-400 mt-0.5">
-                  P95 延迟 {bench.commonality.p95_latency_ms}ms
-                </div>
-              </div>
-            )}
+              );
+            })()}
             {bench.sql && (
               <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
                 <div className="text-[11px] text-slate-600 dark:text-slate-400">L3 SQL 安全护栏</div>

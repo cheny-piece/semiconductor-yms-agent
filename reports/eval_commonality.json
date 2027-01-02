@@ -1,10 +1,14 @@
 {
   "eval_name": "L2_commonality_analysis",
+  "fdr_method": "benjamini_hochberg",
   "abnormal_lots": 20,
   "normal_control_lots": 10,
+  "composite_dual_lots": 10,
   "top1_hit_rate": 1.0,
   "top3_hit_rate": 1.0,
-  "normal_lot_false_positive_rate": 0.1,
-  "p50_latency_ms": 22.01,
-  "p95_latency_ms": 22.93
+  "normal_lot_false_positive_rate": 0.0,
+  "composite_both_roots_top3_rate": 1.0,
+  "composite_undiluted_delta_rate": 1.0,
+  "p50_latency_ms": 22.31,
+  "p95_latency_ms": 29.64
 }
